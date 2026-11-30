@@ -17,8 +17,8 @@ crossterm = { git = "https://github.com/openai-oss-forks/crossterm", rev = "37ca
 crossterm = "0.29"
 git2 = { version = "0.21", default-features = false, features = ["vendored-libgit2"] }
 memchr = "2"
-libz-sys = { version = "1.1.33", features = ["libc", "stock-zlib"] }
-ratatui = { version = "0.30", features = ["unstable-backend-writer"] }
+libz-sys = "1.1.33"
+ratatui = { version = "0.30", default-features = false, features = ["crossterm", "layout-cache", "underline-color", "unstable-backend-writer"] }
 # Image preview: decoders kept to the formats the preview whitelists
 # (img::is_image_name); ratatui-image's default features are OFF because they
 # pull `image/default` (every format) and dynamically link system libchafa.

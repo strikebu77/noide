@@ -15,10 +15,10 @@ build:
 	docker build -t $(IMAGE) .
 
 dev: build
-	$(RUN) zsh -c "claude install 2>/dev/null; cargo watch -x run"
+	$(RUN) cargo watch -x run
 
 shell: build
-	$(RUN) zsh -lc "claude install 2>/dev/null; exec zsh"
+	$(RUN) zsh -l
 
 run: build
 	$(RUN) cargo run --release

@@ -27,7 +27,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # Rust tooling (pre-built binaries)
 RUN curl -L --proto '=https' --tlsv1.2 -sSf \
       https://raw.githubusercontent.com/cargo-bins/cargo-binstall/main/install-from-binstall-release.sh | bash && \
-    cargo binstall --no-confirm cargo-nextest sccache bacon cargo-watch
+    cargo binstall --no-confirm sccache cargo-watch
 
 ARG USERNAME=dev
 RUN useradd -m -s /bin/zsh $USERNAME
@@ -42,13 +42,6 @@ RUN mkdir -p /workspace /home/dev/.claude && \
   chown -R dev:dev /workspace /home/dev/.claude
 
 WORKDIR /workspace
-
-# Install git-delta
-ARG GIT_DELTA_VERSION=0.18.2
-RUN ARCH=$(dpkg --print-architecture) && \
-  wget -q "https://github.com/dandavison/delta/releases/download/${GIT_DELTA_VERSION}/git-delta_${GIT_DELTA_VERSION}_${ARCH}.deb" && \
-  dpkg -i "git-delta_${GIT_DELTA_VERSION}_${ARCH}.deb" && \
-  rm "git-delta_${GIT_DELTA_VERSION}_${ARCH}.deb"
 
 USER dev
 
