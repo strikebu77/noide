@@ -1,0 +1,58 @@
+# noide
+
+noide is a Git-first terminal file manager. Move through a directory tree to preview text and images. In a Git repository, select a changed file to see its diff and stage just the hunks you want.
+
+## Install
+
+The only release channel is [nightly](https://github.com/strikebu77/noide/releases/tag/nightly). The same prerelease is updated after a successful build from `main`. Run `noide --version` to identify your build when reporting a bug.
+
+**macOS 11 or later (Apple Silicon and Intel).** Install or update the nightly build with one command.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/strikebu77/noide/main/install.sh | sh
+```
+
+The installer verifies the signed checksum, installs `noide` and its `ni` shortcut in `~/.local/bin`, and updates your zsh or Bash `PATH` if needed. Open a new terminal to use them.
+
+**From the nightly source with stable Rust**
+
+```sh
+cargo install --locked --git https://github.com/strikebu77/noide.git --tag nightly
+```
+
+If you share `CARGO_TARGET_DIR` across checkouts, unset it for this command so Cargo builds the tagged revision in a fresh directory.
+
+## Browse and review
+
+Run `noide` in the directory you want to explore. The preview follows your selection. Text files get syntax highlighting, large files stream as you scroll, and images use terminal graphics when available.
+
+| In the browser | Action |
+| --- | --- |
+| `↑` / `↓` | Select a file or directory |
+| `→` | Expand or collapse a directory in place |
+| `Enter` | Enter a directory as the new root, or expand or collapse it in the staged tree |
+| `←` / `Backspace` | Collapse the parent or go up a directory |
+| `Shift+↑` / `Shift+↓` | Scroll the preview |
+| `F` | Search file names, directory names, and file contents |
+| `e` | Open the selected file in your editor |
+| `G` | Browse the Git log |
+| `b` | Switch branches |
+| `q` | Quit |
+
+In a changed file, use `n` and `N` to jump to the next or previous diff hunk. Press `s` to stage the hunk, `u` to unstage a staged hunk, or `Space` to stage or unstage the whole file. Press `d` to switch between the diff and the file.
+
+You can also click folders to expand them, scroll either pane with the mouse wheel, and drag across preview text to select it for copying with `Ctrl+C`. See the [full key bindings](AGENTS.md#key-bindings).
+
+## Quit to the current directory
+
+To make `t` quit and change your shell to the directory you browsed to, add the matching line to your shell configuration. Start a new shell and launch the browser with `noide`.
+
+| Shell configuration | Line to add |
+| --- | --- |
+| zsh (`~/.zshrc`) | `eval "$(noide init zsh)"` |
+| Bash (`~/.bashrc`) | `eval "$(noide init bash)"` |
+| fish (`~/.config/fish/config.fish`) | `noide init fish \| source` |
+
+## License
+
+[MIT](LICENSE)

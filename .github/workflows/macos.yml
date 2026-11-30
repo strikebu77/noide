@@ -1,0 +1,205 @@
+name: macOS nightly
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Finish an active publication before starting the next run.
+concurrency:
+  group: macos-nightly-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  MACOSX_DEPLOYMENT_TARGET: "11.0"
+
+jobs:
+  checks:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Check installer
+        run: |
+          sh -n install.sh
+          python3 tests/install_test.py
+      - name: Test with stable Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          cargo +stable test --locked
+
+  build:
+    needs: checks
+    if: github.repository == 'strikebu77/noide' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+
+      - name: Build both architectures
+        run: |
+          cargo build --locked --release --target aarch64-apple-darwin
+          cargo build --locked --release --target x86_64-apple-darwin
+
+      - name: Assemble and verify the universal binary
+        run: |
+          mkdir -p dist
+          lipo -create \
+            target/aarch64-apple-darwin/release/noide \
+            target/x86_64-apple-darwin/release/noide \
+            -output dist/noide
+          chmod 755 dist/noide
+          codesign --force --sign - dist/noide
+          codesign --verify --strict dist/noide
+          lipo dist/noide -verify_arch arm64 x86_64
+          version=$(dist/noide --version)
+          echo "$version"
+          [[ "$version" == *-nightly+*."$(git rev-parse --short HEAD)" ]]
+          otool -L dist/noide
+          CARGO_TARGET_DIR=target/aarch64-apple-darwin python3 tests/image_terminal.py
+
+      - name: Package binary and license notices
+        run: |
+          cargo install --locked --version 0.9.2 --features cli cargo-about
+          mkdir -p dist/licenses
+          cargo about generate --locked --fail .github/licenses.hbs -o dist/licenses/crates.txt
+          cargo run --locked --release --target aarch64-apple-darwin --example syntax_licenses > dist/licenses/syntaxes-and-themes.md
+
+          cargo metadata --locked --format-version 1 > "$RUNNER_TEMP/metadata.json"
+          crate_dir() {
+            dirname "$(jq -er --arg name "$1" '.packages[] | select(.name == $name) | .manifest_path' "$RUNNER_TEMP/metadata.json")"
+          }
+          libgit2="$(crate_dir libgit2-sys)/libgit2"
+          cp "$libgit2/COPYING" dist/licenses/libgit2.txt
+          cp "$libgit2/AUTHORS" dist/licenses/libgit2-authors.txt
+          cp "$(crate_dir libz-sys)/src/zlib/LICENSE" dist/licenses/zlib.txt
+          cp LICENSE dist/
+          tar -czf dist/noide-macos-universal.tar.gz -C dist noide LICENSE licenses
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: noide-macos-universal
+          path: dist/noide-macos-universal.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+
+  sign:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: noide-macos-universal
+          path: dist
+
+      - name: Sign the archive checksum with this workflow's GitHub identity
+        working-directory: dist
+        shell: bash
+        run: |
+          cosign="$RUNNER_TEMP/cosign"
+          curl --fail --silent --show-error --location --retry 3 --proto '=https' --proto-redir '=https' \
+            --output "$cosign" https://github.com/sigstore/cosign/releases/download/v3.1.6/cosign-linux-amd64
+          printf '%s  %s\n' '318a99ade4156a0c4113aa983b46c0a0830fa7896a096c63121ee47b610a94c6' "$cosign" | sha256sum --check --strict
+          chmod 700 "$cosign"
+          archive=noide-macos-universal.tar.gz
+          manifest=$archive.sha256
+          sha256sum "$archive" > "$manifest"
+          "$cosign" sign-blob --yes --bundle "$manifest.sigstore.json" "$manifest"
+          "$cosign" verify-blob --bundle "$manifest.sigstore.json" \
+            --certificate-identity "$GITHUB_SERVER_URL/$GITHUB_WORKFLOW_REF" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com "$manifest"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: signed-noide-macos-universal
+          path: |
+            dist/noide-macos-universal.tar.gz
+            dist/noide-macos-universal.tar.gz.sha256
+            dist/noide-macos-universal.tar.gz.sha256.sigstore.json
+          if-no-files-found: error
+          compression-level: 0
+
+  verify-install:
+    needs: sign
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: signed-noide-macos-universal
+          path: ${{ runner.temp }}/signed-dist
+      - name: Verify and install this run's signed archive
+        env:
+          NOIDE_SIGNED_DIST: ${{ runner.temp }}/signed-dist
+        run: python3 tests/install_test.py SignedNightlyTest
+
+  publish:
+    needs: verify-install
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: signed-noide-macos-universal
+          path: dist
+
+      - name: Update the nightly prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          # A delayed run or an old manual rerun must not replace a newer build.
+          main_sha=$(gh api "repos/$GH_REPO/commits/main" --jq .sha)
+          if [ "$main_sha" != "$GITHUB_SHA" ]; then
+            echo "main has moved; keeping this build as a workflow artifact."
+            exit 0
+          fi
+
+          cd dist
+          sha256sum --check noide-macos-universal.tar.gz.sha256
+          printf 'Latest development build from main.\n\nCommit: %s\nBuild: %s/%s/actions/runs/%s\n\nUniversal macOS binary for Apple Silicon and Intel, targeting macOS 11+.\n' \
+            "$GITHUB_SHA" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" > notes.md
+
+          if gh api "repos/$GH_REPO/git/ref/tags/nightly" > /dev/null 2>&1; then
+            gh api --method PATCH "repos/$GH_REPO/git/refs/tags/nightly" \
+              -f sha="$GITHUB_SHA" -F force=true
+          else
+            gh api --method POST "repos/$GH_REPO/git/refs" \
+              -f ref=refs/tags/nightly -f sha="$GITHUB_SHA"
+          fi
+
+          assets=(noide-macos-universal.tar.gz noide-macos-universal.tar.gz.sha256 noide-macos-universal.tar.gz.sha256.sigstore.json)
+          if gh release view nightly > /dev/null 2>&1; then
+            gh release upload nightly "${assets[@]}" --clobber
+            gh release edit nightly --title "Nightly (main)" --notes-file notes.md --prerelease --latest=false
+          else
+            gh release create nightly "${assets[@]}" \
+              --verify-tag --title "Nightly (main)" --notes-file notes.md --prerelease --latest=false
+          fi

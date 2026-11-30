@@ -1,0 +1,993 @@
+use std::path::PathBuf;
+use std::sync::{LazyLock, Mutex};
+
+use ratatui::buffer::Buffer;
+use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{ListItem, Widget};
+
+use crate::tree::Entry;
+use crate::{
+    App, GitFileStatus, C_ACCENT, C_BTN_DISCARD_BG, C_BTN_DISCARD_FG, C_DIR, C_FG, C_FG_DIM,
+    C_FG_MUTED, C_GIT_ADD, C_GIT_DEL, C_SEARCH_HL_BG, TAB_WIDTH,
+};
+
+/// `HOME` is constant for the process lifetime; the render path used to
+/// re-read the env var on every frame via `format_breadcrumbs`.
+static HOME: LazyLock<Option<PathBuf>> =
+    LazyLock::new(|| std::env::var("HOME").ok().map(PathBuf::from));
+
+/// Memo for [`format_breadcrumbs`], which the header redraws every frame but
+/// whose output only changes with the cwd, the available width, or HOME.
+/// Keyed by (cwd, max_width): a cwd or width change simply misses and
+/// replaces — that is the invalidation.
+static BREADCRUMB_MEMO: Mutex<Option<(PathBuf, usize, (String, String))>> = Mutex::new(None);
+
+/// Tree-indent prefixes for depths 0..=MAX_INDENT_DEPTH. The list renderer
+/// used to `"  ".repeat(depth)` per visible row per frame.
+static INDENT_PREFIXES: LazyLock<Vec<String>> =
+    LazyLock::new(|| (0..=MAX_INDENT_DEPTH).map(|d| "  ".repeat(d)).collect());
+/// Mirrors main.rs's `MAX_TREE_DEPTH` — tree rows can never be deeper.
+const MAX_INDENT_DEPTH: usize = 20;
+
+/// Run of spaces for right-aligned stat padding, sliced instead of
+/// `" ".repeat(pad)` per padded row per frame. Wider pads are emitted as
+/// consecutive chunks of this run (adjacent same-style spans render
+/// identically to one span).
+static PAD_SPACES: LazyLock<String> = LazyLock::new(|| " ".repeat(256));
+
+pub(crate) struct PaneLayout {
+    pub list: Rect,
+    pub separator: Rect,
+    pub preview: Rect,
+    pub stacked: bool,
+}
+
+/// Below 90 columns, the file browser shows up to eight list rows above a
+/// full-width preview.
+pub(crate) fn split_list_preview(content: Rect, list_percent: u16) -> PaneLayout {
+    let stacked = content.width < 90;
+    let (direction, list_constraint) = if stacked {
+        (Direction::Vertical, Constraint::Length((content.height / 2).min(8)))
+    } else {
+        (Direction::Horizontal, Constraint::Percentage(list_percent))
+    };
+    let parts = Layout::default()
+        .direction(direction)
+        .constraints([list_constraint, Constraint::Length(1), Constraint::Min(0)])
+        .split(content);
+    PaneLayout {
+        list: parts[0],
+        separator: parts[1],
+        preview: parts[2],
+        stacked,
+    }
+}
+
+/// Push `pad` spaces as spans of `style`, slicing [`PAD_SPACES`].
+fn push_padding(spans: &mut Vec<Span<'_>>, pad: usize, style: Style) {
+    let mut remaining = pad;
+    while remaining > 0 {
+        let take = remaining.min(PAD_SPACES.len());
+        spans.push(Span::styled(&PAD_SPACES[..take], style));
+        remaining -= take;
+    }
+}
+
+/// Scroll offset for a uniform-height (1 row per item) list so `selected` stays
+/// visible with `pad` rows of breathing room above and below, preferring to keep
+/// the previous `offset` for stable scrolling. Mirrors ratatui's `scroll_padding`
+/// semantics for single-line items — letting `draw_list` build only the on-screen
+/// `ListItem`s instead of all `total` of them on every frame.
+pub(crate) fn list_scroll_offset(
+    prev: usize,
+    selected: usize,
+    total: usize,
+    height: usize,
+    pad: usize,
+) -> usize {
+    if total == 0 || height == 0 {
+        return 0;
+    }
+    let height = height.min(total);
+    // Padding can't exceed the room around the cursor in the window.
+    let pad = pad.min(height.saturating_sub(1) / 2);
+    let max_offset = total - height;
+    let mut offset = prev.min(max_offset);
+    // Pull the window up if the cursor is at/above the top padding band.
+    if selected < offset + pad {
+        offset = selected.saturating_sub(pad);
+    }
+    // Push the window down if the cursor is at/past the bottom padding band.
+    if selected + pad >= offset + height {
+        offset = (selected + pad + 1).saturating_sub(height);
+    }
+    offset.min(max_offset)
+}
+
+/// Last viewport start that fills the available height.
+pub(crate) fn max_list_offset(total: usize, height: usize, row_height: impl Fn(usize) -> usize) -> usize {
+    if height == 0 { return 0; }
+    let mut used = 0;
+    for i in (0..total).rev() {
+        used += row_height(i);
+        if used >= height { return i; }
+    }
+    0
+}
+
+/// Scroll a list of variable-height entries, keeping the selected item visible.
+pub(crate) fn wrapped_scroll_offset(
+    prev: usize, selected: usize, total: usize, height: usize,
+    row_height: impl Fn(usize) -> usize,
+) -> usize {
+    if total == 0 || height == 0 { return 0; }
+    let selected = selected.min(total - 1);
+    let mut pad = 3;
+    while pad > 0 && (selected.saturating_sub(pad)..=(selected + pad).min(total - 1))
+        .map(&row_height).sum::<usize>() > height { pad -= 1; }
+    let mut max_offset = 0;
+    let mut used = 0;
+    for i in (0..total).rev() {
+        used += row_height(i);
+        if used >= height { max_offset = i; break; }
+    }
+    let mut offset = prev.min(max_offset);
+    if selected < offset + pad { offset = selected.saturating_sub(pad); }
+    let target = (selected + pad).min(total - 1);
+    let mut fit_from = target;
+    used = 0;
+    for i in (0..=target).rev() {
+        used += row_height(i);
+        if used > height { break; }
+        fit_from = i;
+    }
+    offset.max(fit_from).min(max_offset.max(fit_from))
+}
+
+/// Wrap styled graphemes without losing spaces, Unicode clusters or highlights.
+/// Continuations align with the name; deep indentation yields room to the name.
+pub(crate) fn wrap_file_spans<'a>(
+    spans: Vec<Span<'a>>, prefix_spans: usize, width: usize,
+) -> Vec<Line<'a>> {
+    wrap_file_spans_with_atomic_tail(spans, prefix_spans, width, usize::MAX)
+}
+
+/// Keep the metadata tail together (e.g. +123 -431), preserving span colors.
+/// Reduce continuation indentation to fit the group. Only when the group is
+/// wider than the entire pane, fall back to keeping individual values intact.
+pub(crate) fn wrap_file_spans_with_atomic_tail<'a>(
+    spans: Vec<Span<'a>>, prefix_spans: usize, width: usize, atomic_start: usize,
+) -> Vec<Line<'a>> {
+    if width == 0 { return vec![Line::default()]; }
+    if spans.iter().map(Span::width).sum::<usize>() <= width {
+        return vec![Line::from(spans)];
+    }
+    let prefix_width: usize = spans[..prefix_spans].iter().map(Span::width).sum();
+    let indent = prefix_width.min(width.saturating_sub(2));
+    let mut lines = Vec::new();
+    let mut line = Vec::new();
+    let mut col = 0;
+    for span in &spans[..prefix_spans] {
+        for g in span.styled_graphemes(Style::default()) {
+            let w = Span::raw(g.symbol).width();
+            if col + w > indent { break; }
+            line.push(Span::styled(g.symbol.to_owned(), g.style));
+            col += w;
+        }
+    }
+    for (index, span) in spans.iter().enumerate().skip(prefix_spans) {
+        if index == atomic_start {
+            let tail = &spans[atomic_start..];
+            let group_width = tail.iter().map(Span::width).sum::<usize>();
+            if group_width <= width {
+                if col + group_width > width {
+                    lines.push(Line::from(std::mem::take(&mut line)));
+                    let continuation_indent = indent.min(width - group_width);
+                    line.push(Span::raw(" ".repeat(continuation_indent)));
+                }
+                line.extend_from_slice(tail);
+                break;
+            }
+        }
+        if index >= atomic_start {
+            if span.content.trim().is_empty() && col >= width { continue; }
+            if !span.content.trim().is_empty() {
+                let w = span.width();
+                if col + w > width {
+                    lines.push(Line::from(std::mem::take(&mut line)));
+                    col = indent.min(width.saturating_sub(w));
+                    line.push(Span::raw(" ".repeat(col)));
+                }
+                line.push(span.clone());
+                col += w;
+                continue;
+            }
+        }
+        for g in span.styled_graphemes(Style::default()) {
+            let w = Span::raw(g.symbol).width();
+            if col + w > width && col > indent {
+                lines.push(Line::from(std::mem::take(&mut line)));
+                line.push(Span::raw(" ".repeat(indent)));
+                col = indent;
+            }
+            line.push(Span::styled(g.symbol.to_owned(), g.style));
+            col += w;
+        }
+    }
+    lines.push(Line::from(line));
+    lines
+}
+
+/// Reserve the right edge of the first row for diff statistics. Subsequent
+/// name rows use the full width, with their usual tree indentation.
+pub(crate) fn wrap_file_spans_with_right_info<'a>(
+    spans: Vec<Span<'a>>, prefix_spans: usize, width: usize,
+    name_end: usize, right_start: usize,
+) -> Vec<Line<'a>> {
+    let Some(info) = spans.get(right_start..) else {
+        return wrap_file_spans(spans, prefix_spans, width);
+    };
+    let info_width = info.iter().map(Span::width).sum::<usize>();
+    if width == 0 || info_width > width {
+        return wrap_file_spans_with_atomic_tail(spans, prefix_spans, width, right_start);
+    }
+    let first_width = width.saturating_sub(info_width + 1);
+    let prefix_width = spans[..prefix_spans].iter().map(Span::width).sum::<usize>();
+    let indent = prefix_width.min(width.saturating_sub(2));
+    let mut line = Vec::new();
+    let mut col = 0;
+    for span in &spans[..prefix_spans] {
+        for g in span.styled_graphemes(Style::default()) {
+            let w = Span::raw(g.symbol).width();
+            if col + w > indent.min(first_width) { break; }
+            line.push(Span::styled(g.symbol.to_owned(), g.style));
+            col += w;
+        }
+    }
+    let mut lines = Vec::new();
+    let mut limit = first_width;
+    for span in &spans[prefix_spans..name_end] {
+        for g in span.styled_graphemes(Style::default()) {
+            let w = Span::raw(g.symbol).width();
+            if col + w > limit && (lines.is_empty() || col > indent) {
+                lines.push(Line::from(std::mem::take(&mut line)));
+                line.push(Span::raw(" ".repeat(indent)));
+                col = indent;
+                limit = width;
+            }
+            line.push(Span::styled(g.symbol.to_owned(), g.style));
+            col += w;
+        }
+    }
+    lines.push(Line::from(line));
+    let first = &mut lines[0];
+    let padding = width - info_width - first.width();
+    first.spans.push(Span::raw(" ".repeat(padding)));
+    first.spans.extend_from_slice(info);
+    lines
+}
+
+/// List normally omits a partially visible last item. Render into a tall buffer
+/// first so wrapped names can continue down to the viewport's bottom edge.
+pub(crate) fn render_clipped_list(f: &mut ratatui::Frame, area: Rect, items: Vec<ListItem<'_>>) {
+    if area.is_empty() { return; }
+    let height = items.iter().map(ListItem::height).sum::<usize>().max(area.height as usize);
+    let full = Rect::new(0, 0, area.width, height.min(u16::MAX as usize) as u16);
+    let mut buffer = Buffer::empty(full);
+    buffer.set_style(full, Style::default().fg(C_FG));
+    ratatui::widgets::List::new(items).render(full, &mut buffer);
+    for y in 0..area.height {
+        for x in 0..area.width {
+            f.buffer_mut()[(area.x + x, area.y + y)] = buffer[(x, y)].clone();
+        }
+    }
+}
+
+pub(crate) fn button_style(fg: Color, bg: Color, pressed: bool) -> Style {
+    if pressed {
+        Style::default().fg(bg).bg(fg)
+    } else {
+        Style::default().fg(fg).bg(bg)
+    }
+}
+
+/// Returns (prefix, last) where prefix includes separators and
+/// last is the active directory name to be highlighted.
+///
+/// Memoized by (cwd, max_width) — see [`BREADCRUMB_MEMO`]. The output is a
+/// pure function of those two plus the (constant) HOME, so a hit returns an
+/// identical pair without the env read, component walk, and per-frame
+/// `join`/`format!` allocations.
+pub(crate) fn format_breadcrumbs(cwd: &std::path::Path, max_width: usize) -> (String, String) {
+    if let Ok(memo) = BREADCRUMB_MEMO.lock() {
+        if let Some((memo_cwd, memo_w, out)) = &*memo {
+            if *memo_w == max_width && memo_cwd.as_path() == cwd {
+                return out.clone();
+            }
+        }
+    }
+    let computed = format_breadcrumbs_uncached(cwd, max_width);
+    if let Ok(mut memo) = BREADCRUMB_MEMO.lock() {
+        *memo = Some((cwd.to_path_buf(), max_width, computed.clone()));
+    }
+    computed
+}
+
+/// The original per-frame breadcrumb computation, now only run on a memo
+/// miss (cd, first frame, width change).
+fn format_breadcrumbs_uncached(cwd: &std::path::Path, max_width: usize) -> (String, String) {
+    let (home_prefix, rel): (&str, &std::path::Path) = if let Some(h) = HOME.as_deref() {
+        if let Ok(stripped) = cwd.strip_prefix(h) {
+            ("~", stripped)
+        } else {
+            ("", cwd.as_ref())
+        }
+    } else {
+        ("", cwd.as_ref())
+    };
+
+    let mut parts: Vec<&str> = Vec::new();
+    if !home_prefix.is_empty() {
+        parts.push(home_prefix);
+    }
+    for comp in rel.components() {
+        if let std::path::Component::Normal(s) = comp {
+            if let Some(s) = s.to_str() {
+                parts.push(s);
+            }
+        }
+    }
+
+    if parts.is_empty() {
+        return (String::new(), "/".to_string());
+    }
+
+    let sep = " \u{203a} ";
+    let last = parts.pop().unwrap_or("").to_string();
+
+    let prefix = if parts.is_empty() {
+        String::new()
+    } else {
+        format!("{}{}", parts.join(sep), sep)
+    };
+    if prefix.chars().count() + last.chars().count() <= max_width {
+        return (prefix, last);
+    }
+
+    // Truncate from the left
+    let ellipsis = "\u{2026}";
+    for start in 1..parts.len() {
+        let truncated_prefix = format!("{}{}{}", ellipsis, sep, parts[start..].join(sep));
+        let full_prefix = format!("{}{}", truncated_prefix, sep);
+        if full_prefix.chars().count() + last.chars().count() <= max_width {
+            return (full_prefix, last);
+        }
+    }
+    (String::new(), last)
+}
+pub(crate) fn footer_hints(app: &App) -> Vec<(&'static str, &'static str)> {
+    let selected = app.selected_entry();
+    let in_staged = app.in_staged_section();
+    let mut hints = Vec::new();
+
+    if app.total_list_len() > 0 {
+        hints.push(("\u{2191}\u{2193}", "navigate"));
+    }
+    if let Some(entry) = selected {
+        if entry.is_dir {
+            if !in_staged {
+                hints.push(("\u{23ce}", "open"));
+            }
+            hints.push(("\u{2192}", if entry.expanded { "collapse" } else { "expand" }));
+        }
+        if entry.depth > 0 {
+            hints.push(("\u{2190}", "parent"));
+        } else if !in_staged {
+            hints.push(("\u{2190}", "back"));
+        }
+        if !entry.is_dir {
+            hints.push(("Shift+\u{2191}\u{2193}", "scroll"));
+        }
+        if entry.can_diff() {
+            if app.preview.diff_mode {
+                hints.push(("d", "show file"));
+                if !app.preview.diff.hunk_starts.is_empty() {
+                    hints.push(("n/N", "next/prev hunk"));
+                }
+            } else {
+                hints.push(("d", "show diff"));
+            }
+        }
+    } else if !in_staged {
+        hints.push(("\u{2190}", "back"));
+    }
+    if !in_staged {
+        if let Some(entry) = selected {
+            if entry.git_status != GitFileStatus::Deleted {
+                hints.push(("D", "delete"));
+            }
+        }
+    }
+    if app.sel.selection.is_some() {
+        hints.push(("Ctrl+C", "copy"));
+    }
+    if app.git.branch.is_some() {
+        hints.push(("b", "branch"));
+    }
+    if app.git.repo_root.is_some() {
+        hints.push(("f", "auto-fetch"));
+    }
+    hints.push(("q", "quit"));
+    hints
+}
+
+/// Display untrusted text as inert cells. Terminal protocols are emitted only
+/// by the dedicated image and clipboard paths, never by text renderers.
+pub(crate) fn safe_char(ch: char) -> char {
+    if ch.is_control() { '�' } else { ch }
+}
+
+pub(crate) fn safe_text(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.chars().any(char::is_control) {
+        std::borrow::Cow::Owned(text.chars().map(safe_char).collect())
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    }
+}
+
+/// Write `text` into the buffer at (x, y), returning the new x position.
+pub(crate) fn put_str(
+    f: &mut ratatui::Frame,
+    mut x: u16,
+    y: u16,
+    max_x: u16,
+    text: &str,
+    style: Style,
+) -> u16 {
+    let area = f.area();
+    if y < area.top() || y >= area.bottom() {
+        return x;
+    }
+    let max_x = max_x.min(area.right());
+    x = x.max(area.left());
+    let mut char_buf = [0u8; 4];
+    for ch in text.chars() {
+        if x >= max_x { break; }
+        let s = safe_char(ch).encode_utf8(&mut char_buf);
+        f.buffer_mut()[(x, y)].set_symbol(s).set_style(style);
+        x += 1;
+    }
+    x
+}
+
+pub(crate) fn render_hline(f: &mut ratatui::Frame, area: Rect) {
+    let area = area.intersection(f.area());
+    if area.is_empty() { return; }
+    let style = Style::default().fg(C_FG_MUTED);
+    for x in area.left()..area.right() {
+        f.buffer_mut()[(x, area.y)].set_symbol("\u{2500}").set_style(style);
+    }
+}
+
+pub(crate) struct VLine(pub(crate) Style);
+
+impl Widget for VLine {
+    fn render(self, area: Rect, buf: &mut Buffer) {
+        let area = area.intersection(buf.area);
+        if area.is_empty() { return; }
+        for y in area.top()..area.bottom() {
+            buf[(area.x, y)].set_symbol("│").set_style(self.0);
+        }
+    }
+}
+
+/// Fill every cell in `area` with spaces and the given style.
+/// Cells must have an explicit non-reset style so ratatui's diff
+/// always sees them as changed — otherwise the terminal retains
+/// stale content from older frames.
+pub(crate) fn fill_bg(f: &mut ratatui::Frame, area: Rect, style: Style) {
+    let area = area.intersection(f.area());
+    if area.is_empty() { return; }
+    let buf = f.buffer_mut();
+    for y in area.top()..area.bottom() {
+        let start = buf.index_of(area.x, y);
+        for cell in &mut buf.content[start..start + usize::from(area.width)] {
+            // Most fills start on ratatui's blank frame. Overlays can also
+            // cover text, which still needs to be erased.
+            if cell.symbol() != " " { cell.set_symbol(" "); }
+            cell.set_style(style);
+        }
+    }
+}
+
+/// Render characters with wrapping, skipping the first `skip` visual rows.
+/// Used by both normal preview and diff rendering.
+pub(crate) fn render_line_wrapped(
+    f: &mut ratatui::Frame,
+    chars: impl Iterator<Item = (char, Style)>,
+    content_x: u16,
+    right: u16,
+    y: &mut u16,
+    skip: usize,
+    bottom: u16,
+) {
+    let area = f.area();
+    let right = right.min(area.right());
+    let bottom = bottom.min(area.bottom());
+    if content_x < area.x || content_x >= right || *y < area.y || *y >= bottom {
+        return;
+    }
+    let mut x = content_x;
+    let mut vrow: usize = 0;
+    let mut char_buf = [0u8; 4];
+    for (ch, style) in chars {
+        if ch == '\t' {
+            let tab_stop = TAB_WIDTH - (x - content_x) % TAB_WIDTH;
+            for _ in 0..tab_stop {
+                if x >= right {
+                    if vrow >= skip { *y += 1; }
+                    x = content_x;
+                    vrow += 1;
+                    if *y >= bottom { return; }
+                }
+                if vrow >= skip {
+                    f.buffer_mut()[(x, *y)].set_symbol(" ").set_style(style);
+                }
+                x += 1;
+            }
+        } else {
+            if x >= right {
+                if vrow >= skip { *y += 1; }
+                x = content_x;
+                vrow += 1;
+                if *y >= bottom { return; }
+            }
+            if vrow >= skip {
+                f.buffer_mut()[(x, *y)]
+                    .set_symbol(safe_char(ch).encode_utf8(&mut char_buf))
+                    .set_style(style);
+            }
+            x += 1;
+        }
+        if *y >= bottom { return; }
+    }
+    if vrow >= skip { *y += 1; }
+}
+
+pub(crate) fn render_centered(f: &mut ratatui::Frame, area: Rect, text: &str) {
+    let y = area.y + area.height / 2;
+    if y < area.bottom() {
+        let x = area.x + area.width.saturating_sub(text.len() as u16) / 2;
+        put_str(f, x, y, area.right(), text, Style::default().fg(C_FG_MUTED));
+    }
+}
+
+pub(crate) fn render_entry_item<'a>(
+    e: &'a Entry,
+    is_selected: bool,
+    list_w: usize,
+    name_hl: Option<(usize, usize)>,
+) -> ListItem<'a> {
+    let bold = if is_selected { Modifier::BOLD } else { Modifier::empty() };
+
+    let name_color = match e.git_status {
+        GitFileStatus::Ignored | GitFileStatus::Deleted => e.git_status.color().unwrap(),
+        _ if e.is_dir => C_DIR,
+        _ => C_FG,
+    };
+    let strikethrough = if e.git_status == GitFileStatus::Deleted {
+        Modifier::CROSSED_OUT
+    } else {
+        Modifier::empty()
+    };
+    let name_style = Style::default().fg(name_color).add_modifier(bold | strikethrough);
+    let hl_style = Style::default()
+        .fg(name_color)
+        .bg(C_SEARCH_HL_BG)
+        .add_modifier(bold | strikethrough | Modifier::BOLD);
+
+    let gs = e.git_status;
+    let status_char = gs.char();
+    let mut spans: Vec<Span<'a>> = Vec::new();
+
+    // Accent bar or space
+    if is_selected {
+        spans.push(Span::styled("\u{258c}", Style::default().fg(C_ACCENT)));
+    } else {
+        spans.push(Span::styled(" ", Style::default().fg(C_FG)));
+    }
+
+    // Git status char
+    if let Some(color) = gs.color() {
+        spans.push(Span::styled(
+            format!("{status_char} "),
+            Style::default().fg(color).add_modifier(gs.modifier()),
+        ));
+    } else {
+        spans.push(Span::styled("  ", Style::default().fg(C_FG)));
+    }
+
+    // Tree indentation: cached prefix table + static indicator, two spans
+    // (same style) instead of a per-row `format!` over a fresh `"  ".repeat`.
+    let tree_indicator: &str = if e.is_dir {
+        if e.expanded { "\u{25be} " } else { "\u{25b8} " }
+    } else {
+        "- "
+    };
+    spans.push(Span::styled(
+        INDENT_PREFIXES[e.depth.min(MAX_INDENT_DEPTH)].as_str(),
+        Style::default().fg(C_FG_DIM),
+    ));
+    spans.push(Span::styled(tree_indicator, Style::default().fg(C_FG_DIM)));
+
+    // Name + "/" suffix as borrowed spans (the suffix folds into the tail in
+    // the highlight branch) — no per-row `format!`.
+    match name_hl {
+        Some((ms, me)) if ms < me && me <= e.name.len() => {
+            spans.push(Span::styled(safe_text(&e.name[..ms]), name_style));
+            spans.push(Span::styled(safe_text(&e.name[ms..me]), hl_style));
+            spans.push(Span::styled(safe_text(&e.name[me..]), name_style));
+            if e.is_dir {
+                spans.push(Span::styled("/", name_style));
+            }
+        }
+        _ => {
+            spans.push(Span::styled(safe_text(e.name.as_str()), name_style));
+            if e.is_dir {
+                spans.push(Span::styled("/", name_style));
+            }
+        }
+    }
+
+    // Git dir summary: the leading space is its own span, so the summary
+    // itself is borrowed instead of `format!`-ed into a fresh String.
+    if let Some(summary) = &e.git_dir_summary {
+        spans.push(Span::styled(" ", Style::default().fg(C_FG_DIM).add_modifier(bold)));
+        spans.push(Span::styled(safe_text(summary.as_str()), Style::default().fg(C_FG_DIM).add_modifier(bold)));
+    }
+
+    // Right-aligned info: byte length computed without materializing the
+    // joined string; the "+N"/"-M" pieces are formatted once and pushed as
+    // owned spans (they outlive the &Entry borrow like the rest).
+    let (plus, minus) = match e.diff_stat {
+        Some((added, removed)) => (
+            (added > 0).then(|| format!("+{added}")),
+            (removed > 0).then(|| format!("-{removed}")),
+        ),
+        None => (None, None),
+    };
+    let empty_tag = e.diff_stat.is_none() && e.is_dir && e.item_count == Some(0);
+    let right_len = match (&plus, &minus) {
+        (Some(p), Some(m)) => p.len() + 1 + m.len(),
+        (Some(p), None) => p.len(),
+        (None, Some(m)) => m.len(),
+        (None, None) => usize::from(empty_tag) * "empty".len(),
+    };
+    let name_end = spans.len();
+    let mut atomic_start = usize::MAX;
+    if right_len > 0 {
+        let used = spans.iter().map(Span::width).sum::<usize>() + 1 + right_len;
+        let pad = if list_w > used { list_w - used } else { 1 };
+        push_padding(&mut spans, pad, Style::default().fg(C_FG));
+        atomic_start = spans.len();
+        // Move the formatted pieces in as owned spans (len already taken).
+        match (plus, minus) {
+            (Some(p), Some(m)) => {
+                spans.push(Span::styled(p, Style::default().fg(C_GIT_ADD).add_modifier(bold)));
+                spans.push(Span::styled(" ", Style::default().fg(C_FG)));
+                spans.push(Span::styled(m, Style::default().fg(C_GIT_DEL).add_modifier(bold)));
+            }
+            (Some(p), None) => {
+                spans.push(Span::styled(p, Style::default().fg(C_GIT_ADD).add_modifier(bold)));
+            }
+            (None, Some(m)) => {
+                spans.push(Span::styled(m, Style::default().fg(C_GIT_DEL).add_modifier(bold)));
+            }
+            (None, None) => {
+                spans.push(Span::styled(
+                    "empty",
+                    Style::default().fg(C_FG_DIM).add_modifier(bold),
+                ));
+            }
+        }
+    }
+    if right_len > 0 && !empty_tag {
+        ListItem::new(wrap_file_spans_with_right_info(spans, 4, list_w, name_end, atomic_start))
+    } else {
+        ListItem::new(wrap_file_spans_with_atomic_tail(spans, 4, list_w, atomic_start))
+    }
+}
+
+/// Standardized modal frame — the one primitive every modal overlay
+/// (confirmation/error dialogs, the branch picker, future pickers) builds on,
+/// so centering, background fill, and the rounded border live in one place.
+/// Centers a `box_w`×`box_h` box in `area`, fills it with `bg` (explicit
+/// non-reset style — rendering invariant #2), draws the border in `border_fg`,
+/// and returns the modal's Rect. Returns None when the terminal is too small
+/// to show the full box (callers skip their content, same as dialogs always
+/// did).
+pub(crate) fn render_modal_frame(
+    f: &mut ratatui::Frame,
+    area: Rect,
+    box_w: u16,
+    box_h: u16,
+    border_fg: Color,
+    bg: Color,
+) -> Option<Rect> {
+    let x = area.x + area.width.saturating_sub(box_w) / 2;
+    let y = area.y + area.height.saturating_sub(box_h) / 2;
+    let modal = Rect::new(x, y, box_w.min(area.width), box_h.min(area.height));
+    let mr = modal.right();
+    let mb = modal.bottom();
+    if modal.width < 10 || modal.height < box_h {
+        return None;
+    }
+
+    let border_s = Style::default().fg(border_fg).bg(bg);
+    fill_bg(f, modal, border_s);
+
+    // Top border
+    f.buffer_mut()[(modal.x, modal.y)].set_symbol("╭").set_style(border_s);
+    for bx in modal.x + 1..mr - 1 {
+        f.buffer_mut()[(bx, modal.y)].set_symbol("─").set_style(border_s);
+    }
+    f.buffer_mut()[(mr - 1, modal.y)].set_symbol("╮").set_style(border_s);
+
+    // Bottom border
+    f.buffer_mut()[(modal.x, mb - 1)].set_symbol("╰").set_style(border_s);
+    for bx in modal.x + 1..mr - 1 {
+        f.buffer_mut()[(bx, mb - 1)].set_symbol("─").set_style(border_s);
+    }
+    f.buffer_mut()[(mr - 1, mb - 1)].set_symbol("╯").set_style(border_s);
+
+    // Side borders
+    for by in modal.y + 1..mb - 1 {
+        f.buffer_mut()[(modal.x, by)].set_symbol("│").set_style(border_s);
+        f.buffer_mut()[(mr - 1, by)].set_symbol("│").set_style(border_s);
+    }
+
+    Some(modal)
+}
+
+/// Reusable centered confirmation dialog, built on `render_modal_frame`.
+/// `title`: main question line, `subtitle`: warning/detail line,
+/// `hints`: key/description pairs for the bottom row,
+/// `border_fg`/`bg`: dialog colors.
+pub(crate) fn render_confirm_dialog(
+    f: &mut ratatui::Frame,
+    area: Rect,
+    title: &str,
+    subtitle: &str,
+    hints: &[(&str, &str)],
+    border_fg: Color,
+    bg: Color,
+) {
+    let inner_w = title.chars().count().max(subtitle.chars().count()).max(30);
+    let box_w = (inner_w as u16) + 4;
+    let box_h: u16 = 6;
+
+    let Some(dialog) = render_modal_frame(f, area, box_w, box_h, border_fg, bg) else {
+        return;
+    };
+
+    let text_s = Style::default().fg(C_FG).bg(bg);
+    let warn_s = Style::default().fg(C_GIT_DEL).bg(bg);
+    let key_s = Style::default().fg(C_FG).bg(bg).add_modifier(Modifier::BOLD);
+    let dim_s = Style::default().fg(C_FG_DIM).bg(bg);
+
+    // Content
+    let cx = dialog.x + 2;
+    let cw = dialog.right() - 1;
+    put_str(f, cx, dialog.y + 1, cw, title, text_s);
+    put_str(f, cx, dialog.y + 2, cw, subtitle, warn_s);
+
+    let mut hx = cx;
+    for (key, desc) in hints {
+        hx = put_str(f, hx, dialog.y + 4, cw, key, key_s);
+        hx = put_str(f, hx, dialog.y + 4, cw, desc, dim_s);
+    }
+}
+
+pub(crate) fn truncate_name(name: &str, max_len: usize) -> String {
+    let char_count = name.chars().count();
+    if char_count > max_len {
+        let skip = char_count - max_len + 3;
+        let truncated: String = name.chars().skip(skip).collect();
+        format!("...{truncated}")
+    } else {
+        name.to_string()
+    }
+}
+
+pub(crate) fn render_confirm_discard(f: &mut ratatui::Frame, area: Rect, filename: &str) {
+    let display_name = truncate_name(filename, 40);
+    let title = format!("Discard all changes to {}?", display_name);
+    render_confirm_dialog(
+        f, area, &title, "This cannot be undone.",
+        &[("y", " confirm  "), ("Esc", " cancel")],
+        C_BTN_DISCARD_FG, C_BTN_DISCARD_BG,
+    );
+}
+
+pub(crate) fn render_confirm_delete(f: &mut ratatui::Frame, area: Rect, name: &str, is_dir: bool) {
+    let display_name = truncate_name(name, 40);
+    let title = if is_dir {
+        format!("Move directory {} to Trash?", display_name)
+    } else {
+        format!("Move {} to Trash?", display_name)
+    };
+    render_confirm_dialog(
+        f, area, &title, "Can be restored from Trash.",
+        &[("y", " confirm  "), ("Esc", " cancel")],
+        C_BTN_DISCARD_FG, C_BTN_DISCARD_BG,
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::GitFileStatus;
+
+    fn entry(name: &str, is_dir: bool, depth: usize) -> Entry {
+        Entry {
+            path: name.into(),
+            name: name.to_string(),
+            rel_path: name.to_string(),
+            is_dir,
+            depth,
+            expanded: false,
+            item_count: None,
+            diff_stat: None,
+            git_status: GitFileStatus::Clean,
+            git_dir_summary: None,
+        }
+    }
+
+    /// Renders one list row through the real Widget path into a 1-row buffer
+    /// and returns the row's symbols — the byte-identity check works on what
+    /// the terminal would actually receive, not on internal spans.
+    fn rendered_row(item: &ListItem<'_>, width: u16) -> String {
+        let area = ratatui::layout::Rect::new(0, 0, width, 1);
+        let mut buf = ratatui::buffer::Buffer::empty(area);
+        // Same path draw_list uses: List::new(items) rendered by Widget.
+        ratatui::widgets::List::new(vec![item.clone()]).render(area, &mut buf);
+        (0..width).map(|x| buf[(x, 0)].symbol()).collect()
+    }
+
+    #[test]
+    fn wrapped_unicode_names_preserve_graphemes_and_highlights() {
+        let name = "目录e\u{301}оченьдлинноеимя.txt";
+        let style = Style::default().fg(C_DIR).bg(C_SEARCH_HL_BG);
+        let lines = wrap_file_spans(vec![Span::raw("     "), Span::styled(name, style)], 1, 12);
+        assert!(lines.len() > 1);
+        assert!(lines.iter().all(|line| line.width() <= 12));
+        let restored: String = lines.iter().flat_map(|line| &line.spans)
+            .filter(|span| span.style == style).map(|span| span.content.as_ref()).collect();
+        assert_eq!(restored, name);
+        assert!(lines.iter().flat_map(|line| &line.spans).any(|span| span.content == "e\u{301}"));
+        let deep = wrap_file_spans(vec![Span::raw("                    "), Span::raw("abc.txt/")], 1, 6);
+        assert_eq!(deep.iter().map(|line| line.to_string()[4..].to_owned()).collect::<String>(), "abc.txt/");
+    }
+
+    #[test]
+    fn diff_counts_stay_on_first_row_in_both_file_lists() {
+        for width in 4..25 {
+            for depth in [0, 4] {
+                for stats in [(123, 431), (123, 0), (0, 431)] {
+                    let mut e = entry("long_filename.txt", false, depth);
+                    e.diff_stat = Some(stats);
+                    for item in [
+                        render_entry_item(&e, true, width, None),
+                        crate::ui::git_mode::render_file_row(&e, true, width),
+                    ] {
+                        let area = Rect::new(0, 0, width as u16, item.height() as u16);
+                        let mut buffer = Buffer::empty(area);
+                        ratatui::widgets::List::new(vec![item]).render(area, &mut buffer);
+                        let rows: Vec<String> = (0..area.height).map(|y| {
+                            (0..area.width).map(|x| buffer[(x, y)].symbol()).collect()
+                        }).collect();
+                        let info = match stats {
+                            (123, 431) => "+123 -431",
+                            (123, 0) => "+123",
+                            _ => "-431",
+                        };
+                        if width >= info.len() {
+                            assert!(rows[0].ends_with(info),
+                                "diff counts must be at the right of row one: width={width}, depth={depth}, rows={rows:?}");
+                            let name: String = rows.iter().enumerate().map(|(i, row)| {
+                                let text = if i == 0 { &row[..row.len() - info.len()] } else { row };
+                                let text = text.trim_start_matches('▌').trim();
+                                if i == 0 { text.strip_prefix('-').unwrap_or(text).trim_start().to_owned() } else { text.to_owned() }
+                            }).collect();
+                            assert_eq!(name, e.name, "wrapped filename must remain intact");
+                        }
+                        for token in ["+123", "-431"] {
+                            let expected = if token.starts_with('+') { stats.0 > 0 } else { stats.1 > 0 };
+                            assert_eq!(rows.iter().filter(|row| row.contains(token)).count(), usize::from(expected),
+                                "width={width}, depth={depth}, token={token}, rows={rows:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn entry_item_span_layout_is_pinned() {
+        // A changed, expanded directory row with summary + stats, selected.
+        // Pinned end-to-end: any span refactor must reproduce this text.
+        let mut e = entry("src", true, 1);
+        e.expanded = true;
+        e.git_status = GitFileStatus::Modified;
+        e.git_dir_summary = Some("[2M]".to_string());
+        e.diff_stat = Some((3, 1));
+        let item = render_entry_item(&e, false, 40, None);
+        let text = rendered_row(&item, 40);
+        // The List widget fills the remainder of the 40-cell row with
+        // default cells, so compare the spans' extent via trim_end.
+        assert_eq!(
+            text.trim_end(),
+            " M   \u{25be} src/ [2M]                   +3 -1",
+            "span texts must reproduce the row layout exactly"
+        );
+        assert_eq!(text.chars().count(), 40, "row fills all 40 cells");
+    }
+
+
+    #[test]
+    fn entry_item_selected_and_highlight_branch() {
+        let e = entry("abc.rs", false, 0);
+        // Selected → accent bar; name highlight [0,2) → hit styled span.
+        let item = render_entry_item(&e, true, 30, Some((0, 2)));
+        let text = rendered_row(&item, 30);
+        assert!(text.starts_with("\u{258c}  - abc.rs"), "bar + plain status + indent + name");
+        // Empty before-range produces no leading span artifacts.
+        let item2 = render_entry_item(&e, false, 30, Some((1, 3)));
+        let text2 = rendered_row(&item2, 30);
+        assert!(text2.starts_with("   - abc.rs"), "hit falls inside the intact name");
+    }
+
+    #[test]
+    fn entry_item_empty_dir_tag_and_unprobed() {
+        let mut e = entry("void", true, 0);
+        e.item_count = Some(0);
+        let item = render_entry_item(&e, false, 20, None);
+        let text = rendered_row(&item, 20);
+        assert!(text.trim_end().ends_with("empty"), "empty tag rendered right-aligned");
+        assert_eq!(text.chars().count(), 20);
+
+        e.item_count = None;
+        let text = rendered_row(&render_entry_item(&e, false, 20, None), 20);
+        assert_eq!(text.trim_end(), "   \u{25b8} void/", "unprobed dir has no tag");
+    }
+
+    #[test]
+    fn entry_item_borrowed_summary_span() {
+        let mut e = entry("f.rs", false, 0);
+        e.git_dir_summary = Some("[1A]".to_string());
+        let text = rendered_row(&render_entry_item(&e, false, 40, None), 40);
+        assert!(text.contains(" [1A]"), "summary prefixed by one space");
+    }
+
+    #[test]
+    fn breadcrumb_memo_tracks_cwd_and_width() {
+        let base = std::env::temp_dir().join("noide-bc-memo");
+        let a = base.join("a");
+        let b = a.join("sub");
+
+        let first = format_breadcrumbs(&b, 80);
+        assert_eq!(format_breadcrumbs(&b, 80), first, "memo hit is identical");
+
+        // cwd change replaces the memo, then re-misses and recomputes.
+        let a_pair = format_breadcrumbs(&a, 80);
+        assert_ne!(a_pair.1, first.1, "different leaves render differently");
+        assert_eq!(format_breadcrumbs(&b, 80), first, "recomputed after cwd change");
+
+        // Width change also invalidates; returning to the old width recomputes.
+        let narrow = format_breadcrumbs(&b, 6);
+        assert_ne!(narrow, first, "narrow width truncates the prefix");
+        assert_eq!(format_breadcrumbs(&b, 80), first);
+    }
+}

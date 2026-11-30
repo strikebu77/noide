@@ -1,0 +1,98 @@
+[package]
+name = "noide"
+version = "0.1.0-nightly"
+edition = "2024"
+description = "A Git-first terminal file manager"
+license = "MIT"
+repository = "https://github.com/strikebu77/noide"
+publish = false
+
+[workspace]
+
+[patch.crates-io]
+# Replay keystrokes through the normal parser during the optional graphics query.
+crossterm = { git = "https://github.com/openai-oss-forks/crossterm", rev = "37ca4a27a9424ec5dbe6451f48c339d7b45f8d63" }
+
+[dependencies]
+crossterm = "0.29"
+git2 = { version = "0.21", default-features = false, features = ["vendored-libgit2"] }
+memchr = "2"
+libz-sys = { version = "1.1.33", features = ["libc", "stock-zlib"] }
+ratatui = { version = "0.30", features = ["unstable-backend-writer"] }
+# Image preview: decoders kept to the formats the preview whitelists
+# (img::is_image_name); ratatui-image's default features are OFF because they
+# pull `image/default` (every format) and dynamically link system libchafa.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
+ratatui-image = { version = "11", default-features = false, features = ["crossterm"] }
+shlex = "1"
+similar = "2"
+trash = "5"
+notify = { version = "7", default-features = false, features = ["macos_fsevent"] }
+syntect = { version = "5", default-features = false, features = ["regex-fancy"] }
+two-face = { version = "0.5", default-features = false, features = ["syntect-fancy"] }
+
+[target.'cfg(unix)'.dependencies]
+# Bounded, nonblocking terminal capability queries; already used transitively
+# by crossterm / ratatui-image. No detached reader can consume later keystrokes.
+rustix = { version = "1", features = ["fs", "event"] }
+
+[target.'cfg(windows)'.dependencies]
+same-file = "1"
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
+
+[dev-dependencies]
+vt100 = "0.15"
+
+[profile.release]
+opt-level = "z"
+lto = true
+strip = true
+
+# Speed where it counts: these dependencies run hot per keystroke (syntax
+# highlighting, regex engines, line/word diffing, libgit2's status & diff C
+# code, zlib object decompression). The app crate itself stays at "z".
+[profile.release.package.syntect]
+opt-level = 3
+[profile.release.package.fancy-regex]
+opt-level = 3
+[profile.release.package.regex-automata]
+opt-level = 3
+[profile.release.package.regex-syntax]
+opt-level = 3
+[profile.release.package.bit-set]
+opt-level = 3
+[profile.release.package.similar]
+opt-level = 3
+[profile.release.package.libgit2-sys]
+opt-level = 3
+[profile.release.package.libz-sys]
+opt-level = 3
+[profile.release.package.miniz_oxide]
+opt-level = 3
+[profile.release.package.flate2]
+opt-level = 3
+[profile.release.package.bincode]
+opt-level = 3
+[profile.release.package.memchr]
+opt-level = 3
+# Every redraw compares the visible cells in ratatui-core.
+[profile.release.package.ratatui-core]
+opt-level = 3
+# Image decode + downscale + protocol encode run once per previewed image but
+# are pixel loops; "z" makes a multi-MB photo visibly slower to open.
+[profile.release.package.image]
+opt-level = 3
+[profile.release.package.zune-jpeg]
+opt-level = 3
+[profile.release.package.png]
+opt-level = 3
+[profile.release.package.fdeflate]
+opt-level = 3
+[profile.release.package.gif]
+opt-level = 3
+[profile.release.package.image-webp]
+opt-level = 3
+[profile.release.package.icy_sixel]
+opt-level = 3
+[profile.release.package.base64-simd]
+opt-level = 3
