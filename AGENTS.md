@@ -7,6 +7,7 @@
 - `cargo run` starts the app. `cargo build --release` builds `target/release/noide`. `cargo test` runs the Rust tests.
 - `make install` and `make uninstall` manage the local Cargo installation. `make build` builds the Docker dev image. Use `make run`, `make dev`, or `make shell` to work in it.
 - To measure diff performance, use `cargo test --release diff_refresh_measurement -- --ignored --nocapture` for refreshes or substitute `diff_navigation_measurement` for navigation. `python3 tests/search_latency.py target/release/noide` measures search latency.
+- `python3 tests/history_latency.py target/release/noide` measures Git log opening time on large linear and merged histories. Pass two release binaries to compare them on the same repository.
 - After a release build, `python3 tests/image_terminal.py` checks graphics negotiation and keyboard input in a Unix pseudo-terminal.
 - Pull requests to `main` run `cargo test --locked` and the installer tests on macOS. A passing build from `main` in the upstream repository can update the rolling `nightly` prerelease. The release archive includes the project license and third-party notices.
 
@@ -14,7 +15,7 @@
 
 - **Browse and preview.** Expand a directory in place or enter it as the new root. The live preview shows syntax-highlighted text or inline images. Large text files stream on demand. Below 90 columns, the list sits above the preview. Filesystem refreshes preserve selection and reading position.
 - **Review and edit changes.** The browser shows Git status, line counts, tracked deletions, and a separate staged tree. Deleted files appear in their parent’s sorted file list. Changed files open in a full-file diff with word highlights and hunk navigation. Comparisons ignore whitespace-only changes. Stage, unstage, or discard a file or hunk. File deletion moves the selected item to the system Trash.
-- **Explore history.** The Git log shows the latest 500 commits and any staged or unstaged changes. Expand a row to browse its files. Select a commit for a combined hunk view or a file for its full read-only diff.
+- **Explore history.** The Git log opens at the latest commit and shows up to 500 commits in topological order, alongside staged and unstaged changes. Expand a row to browse its files. Select a commit for a combined hunk view or a file for its full read-only diff.
 - **Switch and sync.** The header shows the branch, repository operation, stashes, and upstream counts when applicable. Click the branch to switch or the sync button to pull then push. Auto-fetch requires opt-in per worktree.
 - **Search.** Recursive search streams matching file and directory names before matching lines. Opening a line reveals its location in the preview. Keeping the query preserves highlights within the search root.
 - **Use the mouse.** Click a folder or commit to expand it. The wheel moves the browser or log selection over the list and scrolls the preview over the pane. Drag across preview text to select it for clipboard copy.
@@ -30,7 +31,7 @@ Uppercase letters mean Shift plus the letter. Shortcuts depend on the active vie
 | Browser | `e`, `o`, `t` | Edit the selected file, open the current directory in the system file manager, or quit and cd here with shell integration |
 | Browser | `q` / `Esc` | Quit. `Esc` clears an active text selection first |
 | Browser | `Ctrl+C`, `Ctrl+L` | Copy selected text via OSC 52, or force a redraw (`Ctrl+L` also works in search and the log) |
-| Browser | `F`, `G` | Open search or Git log |
+| Browser | `F`, `G` | Open search or browse the latest 500 commits in the Git log |
 | Browser or log | `b`, `f` | Open the branch picker or confirm toggling auto-fetch for this worktree |
 | Browser or log | `Shift+↑` / `Shift+↓`, `n` / `N` | Scroll the preview by line, or jump to the next / previous diff hunk |
 | Browser or log | `PgUp` / `PgDn` | Page the preview. On a log header, page the list |

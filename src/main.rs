@@ -2094,7 +2094,7 @@ impl App {
         // list streams in. Initial focus lands on the first real commit, not
         // the uncommitted-changes nodes (select_first_commit) — while the list
         // is still loading there is no commit row yet, so it rests on the top
-        // node and snaps to the first commit once try_finish_load fills it in.
+        // node and snaps to the first commit once finish_load fills it in.
         self.git_mode_recompute_working();
         self.git_mode.select_first_commit();
         self.git_mode.preview_dirty = true;
@@ -5196,7 +5196,7 @@ mod tests {
             test_commit(2, "second"),
             test_commit(1, "first"),
         ]).unwrap();
-        assert!(gm.try_finish_load(), "finished load must report rows rebuilt");
+        assert!(gm.finish_load(Duration::ZERO), "finished load must report rows rebuilt");
 
         assert_eq!([0, 1, 2].map(|i| gm.commit_view(i).is_some_and(|v| v.expanded)), [false, true, false],
             "expansion must follow the commit OID, not the index");
@@ -5301,7 +5301,7 @@ mod tests {
             test_commit(1, "first"),
         ])
         .unwrap();
-        assert!(gm.try_finish_load());
+        assert!(gm.finish_load(Duration::ZERO));
 
         match gm.current_row() {
             Some(GitRow::WorkingFile { staged: false, entry }) => {
@@ -5423,7 +5423,7 @@ mod tests {
         // The selected commit was amended away (new OID replaces it).
         let tx = gm.begin_load();
         tx.send(vec![test_commit(3, "amended"), test_commit(1, "first")]).unwrap();
-        assert!(gm.try_finish_load());
+        assert!(gm.finish_load(Duration::ZERO));
 
         assert_eq!(gm.state.selected(), Some(0), "selection must fall back to the top");
         assert!(gm.preview_dirty, "preview must be rebuilt when the selected commit vanished");
@@ -6299,12 +6299,12 @@ mod tests {
         app.enter_git_mode();
 
         // Drive the background commit-list load to completion synchronously,
-        // the way the other git-mode tests feed begin_load/try_finish_load.
+        // the way the other git-mode tests feed begin_load/finish_load.
         let root = app.git.repo_root.clone().expect("repo root");
         let commits = crate::git::load_commits(&root, crate::git_mode::GIT_MODE_COMMIT_LIMIT);
         let tx = app.git_mode.begin_load();
         tx.send(commits).unwrap();
-        assert!(app.git_mode.try_finish_load(), "initial commit load must populate rows");
+        assert!(app.git_mode.finish_load(Duration::ZERO), "initial commit load must populate rows");
 
         // The event loop builds this when preview_dirty; do it explicitly here.
         app.git_mode_refresh_preview();
@@ -7093,7 +7093,7 @@ mod tests {
             let tx = app.git_mode.begin_load();
             let commits = git::load_commits(&root, git_mode::GIT_MODE_COMMIT_LIMIT);
             tx.send(commits).unwrap();
-            assert!(app.git_mode.try_finish_load());
+            assert!(app.git_mode.finish_load(Duration::ZERO));
             app.git_mode_refresh_preview();
         }
     }
@@ -7109,7 +7109,7 @@ mod tests {
         let repo = git2::Repository::open(root).unwrap();
         let files = git::load_commit_files(&repo, oid);
         tx.send((oid, files)).unwrap();
-        assert!(app.git_mode.try_finish_load());
+        assert!(app.git_mode.finish_load(Duration::ZERO));
     }
 
     /// Drive one queued working-header preview through its generation-tagged
@@ -7362,7 +7362,7 @@ mod tests {
         let repo = git2::Repository::open(&dir).unwrap();
         let files = git::load_commit_files(&repo, load_oid);
         tx.send((load_oid, files)).unwrap();
-        assert!(app.git_mode.try_finish_load());
+        assert!(app.git_mode.finish_load(Duration::ZERO));
         assert!(!app.git_mode.loading());
         let current_oid = match app.git_mode.current_row() {
             Some(git_mode::GitRow::Commit { ci }) => app.git_mode.commits[*ci].oid,
@@ -7414,7 +7414,7 @@ mod tests {
             .is_ok(),
             "cancelled workers retain their slot until delivery"
         );
-        assert!(app.git_mode.try_finish_load());
+        assert!(app.git_mode.finish_load(Duration::ZERO));
         assert!(app.git_mode.commit_view(0).unwrap().files.is_none());
         assert!(app.git_mode.rows.iter().all(
             |row| !matches!(row, git_mode::GitRow::File { ci: 0, .. })

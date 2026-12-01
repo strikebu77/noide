@@ -1,3 +1,4 @@
+use std::collections::{HashSet, VecDeque};
 use std::path::Path;
 
 use git2::{DiffOptions, Oid, Repository};
@@ -30,50 +31,87 @@ pub struct CommitFile {
     pub removed: usize,
 }
 
-/// Load up to `max` commits starting at HEAD. Cheap — just walks refs and
-/// peeks at the commit objects; never diffs commit content (file lists and
-/// diffs are loaded lazily on demand). Runs on a background thread, so it
-/// opens its own repo handle.
-pub fn load_commits(repo_root: &Path, max: usize) -> Vec<Commit> {
-    let repo = match Repository::open(repo_root) {
-        Ok(r) => r,
-        Err(_) => return Vec::new(),
-    };
-    let mut walk = match repo.revwalk() {
-        Ok(w) => w,
-        Err(_) => return Vec::new(),
-    };
-    if walk.push_head().is_err() {
-        return Vec::new();
+/// Look for the ancestor where all sides of a merge rejoin. Limit the probe
+/// so a long-lived side branch can fall back to the ordinary sorted walk.
+fn merge_boundary(repo: &Repository, tip: Oid, budget: usize) -> Option<Oid> {
+    let mut pending = VecDeque::from([tip]);
+    let mut seen = HashSet::from([tip]);
+    while let Some(oid) = pending.pop_front() {
+        let commit = repo.find_commit(oid).ok()?;
+        if commit.parent_count() == 0 {
+            return None;
+        }
+        for parent in commit.parent_ids() {
+            if seen.insert(parent) {
+                if seen.len() > budget {
+                    return None;
+                }
+                pending.push_back(parent);
+            }
+        }
+        // Every visited commit has a parent. With just one unexplored
+        // parent left, every path through this DAG leads to it. All the
+        // visited commits therefore precede it in topological order.
+        if pending.len() == 1 {
+            return pending.pop_front();
+        }
     }
-    let _ = walk.set_sorting(git2::Sort::TIME | git2::Sort::TOPOLOGICAL);
+    None
+}
 
+impl Commit {
+    fn from_git(c: &git2::Commit, now: i64) -> Self {
+        let oid = c.id();
+        let sig = c.author();
+        Self {
+            oid,
+            short: oid.to_string()[..7].to_owned(),
+            subject: c.summary().ok().flatten().unwrap_or("").to_owned(),
+            body: c.body().ok().flatten().unwrap_or("").to_owned(),
+            author: sig.name().unwrap_or("").to_owned(),
+            email: sig.email().unwrap_or("").to_owned(),
+            relative: relative_time(now, c.time().seconds()),
+        }
+    }
+}
+
+/// Read the first page from one snapshot of HEAD. On a linear stretch there
+/// is only one possible next commit. At a merge, let libgit2 order the
+/// branches by topology and time, including ties and skewed timestamps.
+pub fn load_commits(repo_root: &Path, max: usize) -> Vec<Commit> {
+    let Ok(repo) = Repository::open(repo_root) else { return Vec::new() };
+    let Ok(head) = repo.head().and_then(|r| r.peel_to_commit()) else { return Vec::new() };
+    let mut next = head.id();
     let now = chrono_now();
     let mut out = Vec::with_capacity(max);
-    for oid in walk.flatten().take(max) {
-        let c = match repo.find_commit(oid) {
-            Ok(c) => c,
-            Err(_) => continue,
-        };
-        let summary = c.summary().ok().flatten().unwrap_or("").to_owned();
-        let body = c.body().ok().flatten().unwrap_or("").to_owned();
-        let sig = c.author();
-        let author = sig.name().unwrap_or("").to_owned();
-        let email = sig.email().unwrap_or("").to_owned();
-        let ts = c.time().seconds();
-        let rel = relative_time(now, ts);
-        let short_hash = format!("{}", oid);
-        let short = short_hash.chars().take(7).collect();
+    while out.len() < max {
+        let Ok(commit) = repo.find_commit(next) else { break };
+        let remaining = max - out.len();
+        if commit.parent_count() <= 1 || remaining == 1 {
+            out.push(Commit::from_git(&commit, now));
+            let Ok(parent) = commit.parent_id(0) else { break };
+            next = parent;
+            continue;
+        }
 
-        out.push(Commit {
-            oid,
-            short,
-            subject: summary,
-            body,
-            author,
-            email,
-            relative: rel,
-        });
+        let base = merge_boundary(&repo, next, max.saturating_mul(2));
+        let Ok(mut walk) = repo.revwalk() else { break };
+        if walk.set_sorting(git2::Sort::TIME | git2::Sort::TOPOLOGICAL).is_err()
+            || walk.push(next).is_err()
+        {
+            break;
+        }
+        if let Some(base) = base && walk.hide(base).is_err() {
+            break;
+        }
+        for result in walk.take(remaining) {
+            let Ok(oid) = result else { return out };
+            if let Ok(c) = repo.find_commit(oid) {
+                out.push(Commit::from_git(&c, now));
+            }
+        }
+        let Some(base) = base else { break };
+        next = base;
     }
     out
 }
@@ -544,6 +582,52 @@ pub(crate) fn relative_time(now: i64, then: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::TestDir;
+
+    #[test]
+    fn history_pages_match_the_full_topological_walk() {
+        let dir = TestDir::new();
+        let repo = Repository::init(&dir).unwrap();
+        let tree = repo.find_tree(repo.treebuilder(None).unwrap().write().unwrap()).unwrap();
+        let commit = |subject: &str, time: i64, parents: &[Oid]| {
+            let sig = git2::Signature::new("Test", "t@example.org", &git2::Time::new(time, 0)).unwrap();
+            let parents: Vec<_> = parents.iter().map(|&id| repo.find_commit(id).unwrap()).collect();
+            repo.commit(None, &sig, &sig, subject, &tree, &parents.iter().collect::<Vec<_>>()).unwrap()
+        };
+        assert!(load_commits(&dir, 500).is_empty()); // unborn HEAD
+        let root = commit("root", 100, &[]);
+        let base = commit("base", 90, &[root]);
+        let left = commit("left", 60, &[base]);
+        let right = commit("right", 60, &[base]); // tie and clock skew
+        let merge = commit("merge", 20, &[left, right]);
+        let next = commit("next", 10, &[merge]);
+        let crossing = commit("crossing merge", 60, &[right, left]);
+        let rejoined = commit("rejoin", 30, &[next, crossing]);
+        let other_root = commit("independent", 200, &[]);
+        let unrelated = commit("join histories", 50, &[other_root, next]);
+
+        assert_eq!(merge_boundary(&repo, merge, 10), Some(base));
+        assert_eq!(merge_boundary(&repo, merge, 2), None);
+        assert_eq!(merge_boundary(&repo, unrelated, 20), None);
+        for tip in [base, merge, next, rejoined, unrelated] {
+            repo.set_head_detached(tip).unwrap();
+            let mut walk = repo.revwalk().unwrap();
+            walk.set_sorting(git2::Sort::TIME | git2::Sort::TOPOLOGICAL).unwrap();
+            walk.push(tip).unwrap();
+            let expected: Vec<_> = walk.collect::<Result<_, _>>().unwrap();
+            for limit in 0..=expected.len() + 1 {
+                let page = load_commits(&dir, limit);
+                let actual: Vec<_> = page.iter().map(|c| c.oid).collect();
+                assert_eq!(actual, expected[..limit.min(expected.len())], "tip={tip}, limit={limit}");
+            }
+        }
+
+        repo.set_head_detached(next).unwrap();
+        std::fs::write(repo.path().join("shallow"), format!("{base}\n")).unwrap();
+        let shallow = load_commits(&dir, 500);
+        assert_eq!(shallow.len(), 5);
+        assert_eq!(shallow.last().unwrap().oid, base);
+    }
 
     fn many_files(n: usize) -> Vec<(String, GitFileStatus)> {
         (0..n)

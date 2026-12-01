@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::Duration;
 
 use ratatui::{layout::Rect, widgets::ListState};
 
@@ -135,7 +136,7 @@ pub(crate) struct GitModeState {
     /// mouse handler for click hit-testing.
     pub(crate) header_button_rect: Option<Rect>,
     /// Receiver for the initial commit-list load.
-    pub(crate) load_rx: Option<Receiver<Vec<Commit>>>,
+    load_rx: Option<Receiver<Vec<Commit>>>,
     pub(crate) pending_spawn: bool,
 }
 
@@ -176,37 +177,30 @@ impl GitModeState {
         tx
     }
 
-    /// Consume a completed load if one is ready. Returns true if rows need a
+    pub(crate) fn waiting_for_rows(&self) -> bool {
+        self.active && (self.load_rx.is_some() || self.file_load_rx.is_some())
+    }
+
+    /// Wait up to one input slice for new rows. Returns true if rows need a
     /// rebuild. An initial load resets state and focuses the first real commit
     /// (`select_first_commit`); a refresh of an existing list remaps per-commit
     /// state by OID (see `remap_after_reload`) so expansion, caches, selection,
     /// and the open preview survive.
-    pub(crate) fn try_finish_load(&mut self) -> bool {
-        if let Some(rx) = &self.load_rx {
-            match rx.try_recv() {
-                Ok(commits) => {
-                    if self.commits.is_empty() {
-                        self.commits = commits;
-                        self.rebuild_rows();
-                        // Initial focus on the first real commit, not the
-                        // uncommitted-changes nodes that may sit above it.
-                        self.select_first_commit();
-                        self.preview_dirty = true;
-                    } else {
-                        self.remap_after_reload(commits);
-                    }
-                    self.load_rx = None;
-                    return true;
-                }
-                Err(mpsc::TryRecvError::Empty) => {}
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    self.load_rx = None;
-                    self.preview_dirty = true;
-                    return true;
-                }
+    pub(crate) fn finish_load(&mut self, wait: Duration) -> bool {
+        let Some(rx) = &self.load_rx else { return self.finish_file_load(wait) };
+        match rx.recv_timeout(wait) {
+            Ok(commits) if self.commits.is_empty() => {
+                self.commits = commits;
+                self.rebuild_rows();
+                self.select_first_commit();
+                self.preview_dirty = true;
             }
+            Ok(commits) => self.remap_after_reload(commits),
+            Err(mpsc::RecvTimeoutError::Timeout) => return self.finish_file_load(Duration::ZERO),
+            Err(mpsc::RecvTimeoutError::Disconnected) => self.preview_dirty = true,
         }
-        self.try_finish_file_load()
+        self.load_rx = None;
+        true
     }
 
     /// Begin the next queued commit-file load. The returned sender belongs to
@@ -306,13 +300,13 @@ impl GitModeState {
         self.working_preview_requested.is_some()
     }
 
-    fn try_finish_file_load(&mut self) -> bool {
+    fn finish_file_load(&mut self, wait: Duration) -> bool {
         let Some((started, rx)) = &self.file_load_rx else { return false };
         let oid = *started;
-        let files = match rx.try_recv() {
+        let files = match rx.recv_timeout(wait) {
             Ok((id, files)) if id == oid => Some(files),
-            Ok(_) | Err(mpsc::TryRecvError::Disconnected) => None,
-            Err(mpsc::TryRecvError::Empty) => return false,
+            Ok(_) | Err(mpsc::RecvTimeoutError::Disconnected) => None,
+            Err(mpsc::RecvTimeoutError::Timeout) => return false,
         };
         self.file_load_rx = None;
         let requested = self.files_loading.remove(&oid);
@@ -628,7 +622,7 @@ impl GitModeState {
     /// Initial git-mode focus: the first real commit, skipping the
     /// uncommitted-changes pseudo-nodes that sit above it. While the commit
     /// list is still streaming in there is no commit row yet, so this rests on
-    /// the top row and `try_finish_load` re-runs it once the commits arrive.
+    /// the top row and `finish_load` re-runs it once the commits arrive.
     /// Falls back to the top when the history has no commits (a fresh repo
     /// whose only rows are working nodes), and to None when there are no rows.
     pub(crate) fn select_first_commit(&mut self) {
@@ -706,7 +700,7 @@ mod tests {
         assert!(!state.files_loading.contains(&target));
         assert!(state.begin_file_load().is_none());
         tx.send((target, vec![file("stale.rs")])).unwrap();
-        assert!(state.try_finish_file_load());
+        assert!(state.finish_load(Duration::ZERO));
         assert!(state.file_load_rx.is_none());
         assert!(state.commit_view(0).is_none_or(|v| v.files.is_none()));
     }
@@ -725,7 +719,7 @@ mod tests {
         assert!(!state.files_loading.contains(&vanished));
         assert!(state.begin_file_load().is_none());
         tx.send((vanished, vec![file("stale.rs")])).unwrap();
-        assert!(state.try_finish_file_load());
+        assert!(state.finish_load(Duration::ZERO));
         assert!(state.file_load_rx.is_none());
         assert_eq!(state.commits[0].oid, survivor);
         assert!(state.commit_view(0).is_none_or(|v| v.files.is_none()));
@@ -741,7 +735,7 @@ mod tests {
         state.toggle_selected();
         assert!(state.begin_file_load().is_none());
         first.send((oid(1), vec![file("stale")])).unwrap();
-        state.try_finish_file_load();
+        state.finish_load(Duration::ZERO);
         assert!(state.commit_view(0).is_none_or(|v| v.files.is_none()));
         assert_eq!(state.begin_file_load().unwrap().0, oid(2));
 

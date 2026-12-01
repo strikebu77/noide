@@ -395,11 +395,6 @@ pub(crate) fn run(
                 }
             }
 
-            // Git mode commit load completion (sets preview_dirty; the
-            // rebuild happens at the top of the outer loop).
-            if app.git_mode.try_finish_load() {
-                break;
-            }
             // Mutable working-header preview completion is gated by generation
             // and current selection before App can apply it.
             if app.try_finish_git_mode_working_preview() {
@@ -412,13 +407,22 @@ pub(crate) fn run(
             if app.preview.stream.as_mut().is_some_and(|stream| stream.poll()) {
                 break;
             }
-            // Let arriving results wake the frame directly. Check queued keys
-            // first and bound the wait so input stays responsive on slow disks.
-            if app.search.running && !graphics.poll(Duration::ZERO, &mut app.img.picker)? {
-                if app.search.drain(poll_timeout.min(Duration::from_millis(8))) {
-                    break;
-                }
+            // Wake as soon as a search result or Git log row arrives.
+            // Give queued keys priority and bound the wait for new input.
+            let mut log_wait = Duration::ZERO;
+            if (app.search.running || app.git_mode.waiting_for_rows())
+                && !graphics.poll(Duration::ZERO, &mut app.img.picker)?
+            {
+                let wait = poll_timeout.min(Duration::from_millis(8));
                 poll_timeout = Duration::ZERO;
+                if app.search.running {
+                    if app.search.drain(wait) { break; }
+                } else {
+                    log_wait = wait;
+                }
+            }
+            if app.git_mode.finish_load(log_wait) {
+                break;
             }
             if graphics.poll(poll_timeout, &mut app.img.picker)? {
                 match graphics.read()? {
@@ -568,7 +572,7 @@ pub(crate) fn run(
                     if app.git_mode.active { app.git_mode.request_refresh(); }
                     break;
                 }
-                if app.spinner_active() && (!app.search.running || last_frame.elapsed() >= Duration::from_millis(100)) {
+                if app.spinner_active() && last_frame.elapsed() >= Duration::from_millis(100) {
                     break;
                 }
             }
