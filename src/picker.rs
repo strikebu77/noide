@@ -1,51 +1,19 @@
-//! Standardized modal picker: a centered modal with a type-to-filter query
-//! line over a selectable list. This module owns the state + behavior
-//! (filtering, selection, query editing, mouse-row math); `ui/picker.rs` owns
-//! the rendering on top of `render_modal_frame`. Input capture follows the
-//! search-overlay convention: while `open`, `process_key`/`process_mouse`
-//! route every event here and nothing behind the modal reacts.
-//!
-//! To add a new picker: add a `PickerKind` variant, an `open_*` constructor
-//! filling generic `PickerItem`s, and a match arm in `App::picker_accept`.
-//! Everything else — drawing, filtering, keys, press-effect, click-outside
-//! cancel — is shared.
+//! Filtering, selection, and hit-testing for the Git branch picker.
 
 use ratatui::layout::{Position, Rect};
 
 use crate::git::BranchInfo;
 
-/// What accepting the selection means. Dispatched in `App::picker_accept`.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub(crate) enum PickerKind {
-    /// Switch the checked-out git branch to the accepted item.
-    #[default]
-    Branches,
-}
-
-/// One row of the picker list.
-pub(crate) struct PickerItem {
-    /// Primary text; the filter query matches against this.
-    pub(crate) label: String,
-    /// Dim, right-aligned annotation (e.g. branch tip age).
-    pub(crate) meta: String,
-    /// Rendered with a ✓ (e.g. the currently checked-out branch). Accepting
-    /// a marked row is a no-op close — it's already the active one.
-    pub(crate) marked: bool,
-}
-
 #[derive(Default)]
 pub(crate) struct PickerState {
     pub(crate) open: bool,
-    pub(crate) kind: PickerKind,
-    /// Placeholder shown while the query is empty ("Switch to branch…").
-    pub(crate) placeholder: &'static str,
     pub(crate) query: String,
     /// Byte cursor into `query` (same convention as `SearchState::cursor`).
     pub(crate) cursor: usize,
-    pub(crate) items: Vec<PickerItem>,
+    pub(crate) branches: Vec<BranchInfo>,
     /// Widest label plus annotation, in characters, for sizing the modal.
     pub(crate) max_item_width: usize,
-    /// Indices into `items` that match `query`, preserving `items` order.
+    /// Indices into `branches` that match `query`, preserving branch order.
     pub(crate) filtered: Vec<usize>,
     /// Index into `filtered`.
     pub(crate) selected: usize,
@@ -63,14 +31,9 @@ impl PickerState {
     /// non-current branch so a bare `b` + `Enter` toggles to the branch you
     /// most recently worked on.
     pub(crate) fn open_branches(&mut self, branches: Vec<BranchInfo>) {
-        self.kind = PickerKind::Branches;
-        self.placeholder = "Switch to branch\u{2026}";
-        self.items = branches
-            .into_iter()
-            .map(|b| PickerItem { label: b.name, meta: b.relative, marked: b.is_head })
-            .collect();
-        self.max_item_width = self.items.iter()
-            .map(|item| item.label.chars().count() + item.meta.chars().count())
+        self.branches = branches;
+        self.max_item_width = self.branches.iter()
+            .map(|item| item.name.chars().count() + item.relative.chars().count())
             .max()
             .unwrap_or(0);
         self.query.clear();
@@ -79,14 +42,14 @@ impl PickerState {
         self.selected = self
             .filtered
             .iter()
-            .position(|&i| !self.items[i].marked)
+            .position(|&i| !self.branches[i].is_head)
             .unwrap_or(0);
         self.open = true;
     }
 
     pub(crate) fn close(&mut self) {
         self.open = false;
-        self.items.clear();
+        self.branches.clear();
         self.max_item_width = 0;
         self.filtered.clear();
         self.query.clear();
@@ -98,20 +61,20 @@ impl PickerState {
     /// Recompute `filtered` for the current query (ASCII case-insensitive
     /// substring — the search overlay's default matching) and reset the
     /// selection to the top match, quick-pick style.
-    pub(crate) fn refilter(&mut self) {
+    fn refilter(&mut self) {
         let needle = self.query.to_ascii_lowercase();
-        self.filtered = (0..self.items.len())
+        self.filtered = (0..self.branches.len())
             .filter(|&i| {
                 needle.is_empty()
-                    || self.items[i].label.to_ascii_lowercase().contains(&needle)
+                    || self.branches[i].name.to_ascii_lowercase().contains(&needle)
             })
             .collect();
         self.selected = 0;
         self.scroll = 0;
     }
 
-    pub(crate) fn selected_item(&self) -> Option<&PickerItem> {
-        self.filtered.get(self.selected).map(|&i| &self.items[i])
+    pub(crate) fn selected_item(&self) -> Option<&BranchInfo> {
+        self.filtered.get(self.selected).map(|&i| &self.branches[i])
     }
 
     pub(crate) fn move_selection(&mut self, delta: isize) {
@@ -146,7 +109,7 @@ impl PickerState {
         if appending {
             // An appended query can only narrow the previous matches.
             let needle = self.query.to_ascii_lowercase();
-            self.filtered.retain(|&i| self.items[i].label.to_ascii_lowercase().contains(&needle));
+            self.filtered.retain(|&i| self.branches[i].name.to_ascii_lowercase().contains(&needle));
             self.selected = 0;
             self.scroll = 0;
         } else {
@@ -156,11 +119,7 @@ impl PickerState {
 
     pub(crate) fn backspace(&mut self) {
         if self.cursor > 0 {
-            let prev = self.query[..self.cursor]
-                .char_indices()
-                .last()
-                .map(|(i, _)| i)
-                .unwrap_or(0);
+            let prev = self.query.floor_char_boundary(self.cursor - 1);
             self.query.replace_range(prev..self.cursor, "");
             self.cursor = prev;
             self.refilter();
@@ -169,32 +128,20 @@ impl PickerState {
 
     pub(crate) fn delete(&mut self) {
         if self.cursor < self.query.len() {
-            let ch_len = self.query[self.cursor..]
-                .chars()
-                .next()
-                .map_or(1, |ch| ch.len_utf8());
-            self.query.replace_range(self.cursor..self.cursor + ch_len, "");
+            self.query.remove(self.cursor);
             self.refilter();
         }
     }
 
     pub(crate) fn cursor_left(&mut self) {
         if self.cursor > 0 {
-            self.cursor = self.query[..self.cursor]
-                .char_indices()
-                .last()
-                .map(|(i, _)| i)
-                .unwrap_or(0);
+            self.cursor = self.query.floor_char_boundary(self.cursor - 1);
         }
     }
 
     pub(crate) fn cursor_right(&mut self) {
         if self.cursor < self.query.len() {
-            let ch_len = self.query[self.cursor..]
-                .chars()
-                .next()
-                .map_or(1, |ch| ch.len_utf8());
-            self.cursor = (self.cursor + ch_len).min(self.query.len());
+            self.cursor = self.query.ceil_char_boundary(self.cursor + 1);
         }
     }
 
@@ -236,8 +183,8 @@ mod tests {
         assert_eq!(p.filtered.len(), 3);
         // "main" is current (marked) — initial selection skips to the next
         // most recent branch so Enter toggles branches immediately.
-        assert_eq!(p.selected_item().unwrap().label, "Feature/Picker");
-        assert!(!p.selected_item().unwrap().marked);
+        assert_eq!(p.selected_item().unwrap().name, "Feature/Picker");
+        assert!(!p.selected_item().unwrap().is_head);
     }
 
     #[test]
@@ -247,12 +194,12 @@ mod tests {
             p.insert_char(ch);
         }
         // "IC" matches Feature/P<ic>ker only — case-insensitive on both sides.
-        let labels: Vec<&str> = p.filtered.iter().map(|&i| p.items[i].label.as_str()).collect();
+        let labels: Vec<&str> = p.filtered.iter().map(|&i| p.branches[i].name.as_str()).collect();
         assert_eq!(labels, vec!["Feature/Picker"]);
         assert_eq!(p.selected, 0);
 
         p.clear_query();
-        let labels: Vec<&str> = p.filtered.iter().map(|&i| p.items[i].label.as_str()).collect();
+        let labels: Vec<&str> = p.filtered.iter().map(|&i| p.branches[i].name.as_str()).collect();
         assert_eq!(labels, vec!["main", "Feature/Picker", "fix/watcher"]);
     }
 
@@ -260,7 +207,7 @@ mod tests {
     fn typing_resets_selection_and_backspace_restores() {
         let mut p = open_test_picker();
         p.move_selection(1);
-        assert_eq!(p.selected_item().unwrap().label, "fix/watcher");
+        assert_eq!(p.selected_item().unwrap().name, "fix/watcher");
         p.insert_char('f');
         // Selection snapped to the top match after the query changed.
         assert_eq!(p.selected, 0);
@@ -278,7 +225,7 @@ mod tests {
         assert!(p.filtered.is_empty());
         p.cursor_left();
         p.insert_char('i');
-        assert_eq!(p.selected_item().unwrap().label, "fix/watcher");
+        assert_eq!(p.selected_item().unwrap().name, "fix/watcher");
     }
 
     #[test]

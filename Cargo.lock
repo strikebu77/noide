@@ -1065,6 +1065,7 @@ dependencies = [
 name = "noide"
 version = "0.1.0-nightly"
 dependencies = [
+ "base64-simd",
  "crossterm",
  "git2",
  "image",

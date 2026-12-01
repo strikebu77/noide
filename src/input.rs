@@ -407,8 +407,7 @@ fn process_search_key(app: &mut App, key: event::KeyEvent) -> bool {
             // and keeps the query so persistent highlights stay.
             let c = app.search.cursor;
             if c < app.search.query.len() {
-                let ch_len = app.search.query[c..].chars().next().map_or(1, |ch| ch.len_utf8());
-                app.search.cursor = (c + ch_len).min(app.search.query.len());
+                app.search.cursor = app.search.query.ceil_char_boundary(c + 1);
             } else {
                 open_search_selection(app, false);
             }
@@ -438,22 +437,13 @@ fn process_search_key(app: &mut App, key: event::KeyEvent) -> bool {
             // Move byte-cursor to the previous char boundary.
             let c = app.search.cursor;
             if c > 0 {
-                let new = app.search.query[..c]
-                    .char_indices()
-                    .last()
-                    .map(|(i, _)| i)
-                    .unwrap_or(0);
-                app.search.cursor = new;
+                app.search.cursor = app.search.query.floor_char_boundary(c - 1);
             }
         }
         KeyCode::Backspace => {
             let c = app.search.cursor;
             if c > 0 {
-                let prev = app.search.query[..c]
-                    .char_indices()
-                    .last()
-                    .map(|(i, _)| i)
-                    .unwrap_or(0);
+                let prev = app.search.query.floor_char_boundary(c - 1);
                 app.search.query.replace_range(prev..c, "");
                 app.search.cursor = prev;
                 app.search.touch();
@@ -462,8 +452,7 @@ fn process_search_key(app: &mut App, key: event::KeyEvent) -> bool {
         KeyCode::Delete => {
             let c = app.search.cursor;
             if c < app.search.query.len() {
-                let ch_len = app.search.query[c..].chars().next().map_or(1, |ch| ch.len_utf8());
-                app.search.query.replace_range(c..c + ch_len, "");
+                app.search.query.remove(c);
                 app.search.touch();
             }
         }

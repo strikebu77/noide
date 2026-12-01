@@ -17,8 +17,8 @@ impl AutoFetchRepo {
         let git_dir = repo.path().canonicalize()?;
         // Base64 keeps native path bytes (including newlines) in one config subsection.
         let mut identity = format!("{}.{}",
-            crate::base64_encode(worktree.as_os_str().as_encoded_bytes()),
-            crate::base64_encode(git_dir.as_os_str().as_encoded_bytes()));
+            base64_simd::STANDARD.encode_to_string(worktree.as_os_str().as_encoded_bytes()),
+            base64_simd::STANDARD.encode_to_string(git_dir.as_os_str().as_encoded_bytes()));
         #[cfg(unix)]
         {
             use std::fmt::Write;

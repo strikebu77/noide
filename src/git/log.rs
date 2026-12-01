@@ -431,24 +431,29 @@ fn head_tree(repo: &Repository) -> Option<git2::Tree<'_>> {
     repo.head().ok()?.peel_to_tree().ok()
 }
 
+pub(super) fn working_diff<'a>(
+    repo: &'a Repository,
+    side: WorkingSide,
+    mut opts: DiffOptions,
+) -> Result<git2::Diff<'a>, git2::Error> {
+    opts.context_lines(0).max_size(DIFF_MAX_BYTES as i64);
+    match side {
+        WorkingSide::Staged => {
+            repo.diff_tree_to_index(head_tree(repo).as_ref(), None, Some(&mut opts))
+        }
+        WorkingSide::Unstaged => repo.diff_index_to_workdir(None, Some(&mut opts)),
+    }
+}
+
 /// Enumerate the changed files on one side of the uncommitted split, one row
 /// per path with status and `+N/-M` stats. The working-tree analogue of
 /// [`load_commit_files`].
 pub fn load_working_files(repo: &Repository, side: WorkingSide) -> Vec<CommitFile> {
     let mut opts = DiffOptions::new();
-    opts.context_lines(0);
-    opts.max_size(DIFF_MAX_BYTES as i64);
-    let diff = match side {
-        WorkingSide::Staged => {
-            let head = head_tree(repo);
-            repo.diff_tree_to_index(head.as_ref(), None, Some(&mut opts))
-        }
-        WorkingSide::Unstaged => {
-            opts.include_untracked(true).recurse_untracked_dirs(true);
-            repo.diff_index_to_workdir(None, Some(&mut opts))
-        }
-    };
-    match diff {
+    if side == WorkingSide::Unstaged {
+        opts.include_untracked(true).recurse_untracked_dirs(true);
+    }
+    match working_diff(repo, side, opts) {
         Ok(d) => collect_diff_files(&d),
         Err(_) => Vec::new(),
     }

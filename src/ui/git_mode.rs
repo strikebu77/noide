@@ -24,18 +24,7 @@ const COLLAPSED_MSG_ROWS: usize = 3;
 pub(crate) fn draw_git_mode(f: &mut Frame, area: Rect, app: &mut App) {
     fill_bg(f, area, Style::default().fg(C_FG));
 
-    // Match main screen layout: header(2) + content(min) + footer(2).
-    let rows = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(2),
-            Constraint::Min(0),
-            Constraint::Length(2),
-        ])
-        .split(area);
-    let header = rows[0];
-    let content = rows[1];
-    let footer = rows[2];
+    let [header, content, footer] = super::screen_rows(area);
 
     draw_header(f, header, app);
 

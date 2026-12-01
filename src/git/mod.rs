@@ -129,8 +129,6 @@ pub use log::{
 };
 pub use status::{GitState, GitStatusResult, scan_status_with_repo};
 pub use sync::{SyncMode, SyncResult};
-#[cfg(test)]
-pub use sync::run_git_sync;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 pub enum GitFileStatus {

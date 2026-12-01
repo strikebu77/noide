@@ -10,7 +10,7 @@ use ratatui::widgets::{ListItem, Widget};
 use crate::tree::Entry;
 use crate::{
     App, GitFileStatus, C_ACCENT, C_BTN_DISCARD_BG, C_BTN_DISCARD_FG, C_DIR, C_FG, C_FG_DIM,
-    C_FG_MUTED, C_GIT_ADD, C_GIT_DEL, C_SEARCH_HL_BG, TAB_WIDTH,
+    C_FG_MUTED, C_GIT_ADD, C_GIT_DEL, C_ON_ACCENT, C_SEARCH_HL_BG, MAX_TREE_DEPTH, TAB_WIDTH,
 };
 
 /// `HOME` is constant for the process lifetime; the render path used to
@@ -24,18 +24,33 @@ static HOME: LazyLock<Option<PathBuf>> =
 /// replaces — that is the invalidation.
 static BREADCRUMB_MEMO: Mutex<Option<(PathBuf, usize, (String, String))>> = Mutex::new(None);
 
-/// Tree-indent prefixes for depths 0..=MAX_INDENT_DEPTH. The list renderer
+/// Tree-indent prefixes for depths 0..=MAX_TREE_DEPTH. The list renderer
 /// used to `"  ".repeat(depth)` per visible row per frame.
 static INDENT_PREFIXES: LazyLock<Vec<String>> =
-    LazyLock::new(|| (0..=MAX_INDENT_DEPTH).map(|d| "  ".repeat(d)).collect());
-/// Mirrors main.rs's `MAX_TREE_DEPTH` — tree rows can never be deeper.
-const MAX_INDENT_DEPTH: usize = 20;
+    LazyLock::new(|| (0..=MAX_TREE_DEPTH).map(|d| "  ".repeat(d)).collect());
 
 /// Run of spaces for right-aligned stat padding, sliced instead of
 /// `" ".repeat(pad)` per padded row per frame. Wider pads are emitted as
 /// consecutive chunks of this run (adjacent same-style spans render
 /// identically to one span).
 static PAD_SPACES: LazyLock<String> = LazyLock::new(|| " ".repeat(256));
+
+/// Highlight the query character under a byte cursor, or a space at the end.
+pub(crate) fn draw_query_cursor(f: &mut ratatui::Frame, input: Rect, query: &str, cursor: usize) {
+    let col = query[..cursor.min(query.len())].chars().count();
+    if col < input.width as usize {
+        let cell = &mut f.buffer_mut()[(input.x + col as u16, input.y)];
+        if cell.symbol().trim().is_empty() {
+            cell.set_symbol(" ");
+        }
+        cell.set_style(Style::default().fg(C_ON_ACCENT).bg(C_ACCENT).add_modifier(Modifier::BOLD));
+    }
+}
+
+/// Shared header, content, and footer for the browser, log, and search.
+pub(crate) fn screen_rows(area: Rect) -> [Rect; 3] {
+    Layout::vertical([Constraint::Length(2), Constraint::Min(0), Constraint::Length(2)]).areas(area)
+}
 
 pub(crate) struct PaneLayout {
     pub list: Rect,
@@ -617,7 +632,7 @@ pub(crate) fn render_entry_item<'a>(
         "- "
     };
     spans.push(Span::styled(
-        INDENT_PREFIXES[e.depth.min(MAX_INDENT_DEPTH)].as_str(),
+        INDENT_PREFIXES[e.depth.min(MAX_TREE_DEPTH)].as_str(),
         Style::default().fg(C_FG_DIM),
     ));
     spans.push(Span::styled(tree_indicator, Style::default().fg(C_FG_DIM)));

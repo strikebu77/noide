@@ -1137,7 +1137,7 @@ fn sync_rejects_changed_checkout() {
     git_cmd(&f.0, &["config", "branch.main.merge", "refs/heads/main"]);
     git_cmd(&f.0, &["checkout", "-q", "feature"]);
     let before = git_cmd(&f.0, &["rev-parse", "feature"]);
-    let result = git::run_git_sync(f.0.clone(), "main".into(), 0, 1, git::SyncMode::Background);
+    let result = git::sync::run_git_sync(f.0.clone(), "main".into(), 0, 1, git::SyncMode::Background);
     let after = git_cmd(&f.0, &["rev-parse", "feature"]);
     eprintln!(
         "sync main error={:?}; feature unexpectedly changed={}",

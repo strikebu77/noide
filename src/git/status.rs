@@ -1,8 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use crate::git::diff::DIFF_MAX_BYTES;
-use crate::git::log::{load_working_files, CommitFile, WorkingSide};
+use crate::git::log::{load_working_files, working_diff, CommitFile, WorkingSide};
 use crate::git::GitFileStatus;
 
 /// A request for the persistent background status worker.
@@ -216,13 +215,56 @@ impl GitStatusResult {
 }
 
 
-/// The scan proper, against an existing repo handle. All the perf guards from
-/// the old synchronous `load_git_status` live here verbatim: the workdir walk is
-/// pathspec-scoped to the cwd subtree when below the repo root, the stat diffs
-/// use `context_lines(0)` + `max_size(DIFF_MAX_BYTES)`, and the unstaged stat
-/// pass is skipped entirely when nothing has unstaged content changes. When
-/// git mode's working lists are loaded (`include_working`), the per-file stat
-/// maps are derived from those same two walks instead of re-running them.
+/// Count added and removed lines by cwd-relative path. Reuse the log's
+/// working file list when available. Standalone diffs omit untracked files.
+fn file_stats(
+    repo: &git2::Repository,
+    side: WorkingSide,
+    prefix: &str,
+    working: Option<&[CommitFile]>,
+) -> HashMap<String, (usize, usize)> {
+    let mut stats = HashMap::new();
+    if let Some(files) = working {
+        for file in files {
+            if side == WorkingSide::Unstaged && file.status == GitFileStatus::Untracked {
+                continue;
+            }
+            if let Some(path) = file.rel_path.strip_prefix(prefix) {
+                let counts = stats.entry(path.to_owned()).or_insert((0, 0));
+                counts.0 += file.added;
+                counts.1 += file.removed;
+            }
+        }
+        return stats;
+    }
+
+    let mut opts = git2::DiffOptions::new();
+    if let Some(dir) = prefix.strip_suffix('/') {
+        opts.disable_pathspec_match(true).pathspec(dir);
+    }
+    if let Ok(diff) = working_diff(repo, side, opts) {
+        let _ = diff.foreach(
+            &mut |_, _| true,
+            None,
+            None,
+            Some(&mut |delta, _, line| {
+                let path = delta.new_file().path().and_then(Path::to_str).unwrap_or("");
+                if let Some(path) = path.strip_prefix(prefix) {
+                    let counts = stats.entry(path.to_owned()).or_insert((0, 0));
+                    match line.origin() {
+                        '+' => counts.0 += 1,
+                        '-' => counts.1 += 1,
+                        _ => {}
+                    }
+                }
+                true
+            }),
+        );
+    }
+    stats
+}
+
+/// Scan the current directory and optionally load the log's working file lists.
 pub fn scan_status_with_repo(
     repo: &git2::Repository,
     cwd: PathBuf,
@@ -246,14 +288,13 @@ pub fn scan_status_with_repo(
     let Some(rel_prefix) = result.cwd.strip_prefix(&repo_root).ok().and_then(Path::to_str) else {
         return result;
     };
-    let rel_prefix = rel_prefix.to_owned();
-    result.rel_prefix = rel_prefix.clone();
+    result.rel_prefix = rel_prefix.to_owned();
 
     // An ignore rule can match a directory that already has tracked files.
     // Include clean index entries in this scoped walk so the browser can
     // distinguish them from unlisted, ignored files.
     result.cwd_ignored = !rel_prefix.is_empty()
-        && repo.status_should_ignore(Path::new(&rel_prefix)).unwrap_or(false);
+        && repo.status_should_ignore(Path::new(rel_prefix)).unwrap_or(false);
     let mut opts = git2::StatusOptions::new();
     opts.include_untracked(true)
         .include_unmodified(result.cwd_ignored)
@@ -262,7 +303,7 @@ pub fn scan_status_with_repo(
     // Pathspec-scope the workdir walk to the cwd subtree when browsing below the
     // repo root (everything displayed is scoped there anyway).
     if !rel_prefix.is_empty() {
-        opts.disable_pathspec_match(true).pathspec(&rel_prefix);
+        opts.disable_pathspec_match(true).pathspec(rel_prefix);
     }
 
     // cwd-relative prefix shared by every stats path below.
@@ -271,52 +312,6 @@ pub fn scan_status_with_repo(
     } else {
         format!("{}/", rel_prefix)
     };
-
-    // Git mode's uncommitted pseudo-nodes ride along on this scan so their
-    // tree→index / index→workdir walks never run on the UI thread for the
-    // high-frequency (watch / fetch / focus / sync) refresh paths. Computed
-    // before the early returns below so an ignored cwd still refreshes them.
-    //
-    // These are the same walks the per-file stat passes at the bottom of this
-    // function would run (context_lines(0) + max_size; the unstaged one adds
-    // untracked enumeration), so when they run, the `+N -M` stat maps are
-    // derived from their results instead of re-walking the index and workdir.
-    // Untracked deltas are the one visible difference: the standalone stats
-    // diff does not set include_untracked, so untracked files never carry
-    // stats there — skip them in the derivation to stay bit-identical.
-    let mut unstaged_stats_from_working: Option<HashMap<String, (usize, usize)>> = None;
-    let mut staged_stats_from_working: HashMap<String, (usize, usize)> = HashMap::new();
-    if let Some((staged_wf, unstaged_wf)) = &result.working {
-        let mut unstaged_stats: HashMap<String, (usize, usize)> = HashMap::new();
-        for f in unstaged_wf {
-            if f.status == GitFileStatus::Untracked {
-                continue;
-            }
-            let rel = if prefix_with_slash.is_empty() {
-                f.rel_path.as_str()
-            } else if let Some(rest) = f.rel_path.strip_prefix(&prefix_with_slash) {
-                rest
-            } else {
-                continue;
-            };
-            let stat = unstaged_stats.entry(rel.to_owned()).or_insert((0, 0));
-            stat.0 += f.added;
-            stat.1 += f.removed;
-        }
-        for f in staged_wf {
-            let rel = if prefix_with_slash.is_empty() {
-                f.rel_path.as_str()
-            } else if let Some(rest) = f.rel_path.strip_prefix(&prefix_with_slash) {
-                rest
-            } else {
-                continue;
-            };
-            let stat = staged_stats_from_working.entry(rel.to_owned()).or_insert((0, 0));
-            stat.0 += f.added;
-            stat.1 += f.removed;
-        }
-        unstaged_stats_from_working = Some(unstaged_stats);
-    }
 
     let statuses = match repo.statuses(Some(&mut opts)) {
         Ok(s) => s,
@@ -384,13 +379,7 @@ pub fn scan_status_with_repo(
     // Bucket every status path into each of its cwd-relative ancestor dirs.
     let mut dir_counts: HashMap<String, HashMap<GitFileStatus, usize>> = HashMap::new();
     for (path, gs) in &status_map {
-        let after = if rel_prefix.is_empty() {
-            path.as_str()
-        } else if let Some(rest) = path.strip_prefix(&prefix_with_slash) {
-            rest
-        } else {
-            continue;
-        };
+        let Some(after) = path.strip_prefix(&prefix_with_slash) else { continue };
         let mut pos = 0;
         while let Some(slash) = after[pos..].find('/') {
             let dir_rel = &after[..pos + slash];
@@ -436,115 +425,31 @@ pub fn scan_status_with_repo(
         }
     }
 
-    // Per-file unstaged diff stats (index vs workdir), keyed cwd-relative.
-    // Derived from the working-lists walk when that ran (same options plus
-    // untracked enumeration — its untracked deltas are skipped, so counts
-    // match this standalone pass bit for bit); otherwise computed here, and
-    // skipped entirely when nothing has unstaged content changes.
     let needs_unstaged_stats = status_map.values().any(|gs| {
         matches!(
             gs,
             GitFileStatus::Modified | GitFileStatus::Deleted | GitFileStatus::Conflicted
         )
     });
-    let mut unstaged_stats: HashMap<String, (usize, usize)> = HashMap::new();
-    if let Some(from_working) = unstaged_stats_from_working {
-        unstaged_stats = from_working;
-    } else if needs_unstaged_stats {
-        let mut diff_opts = git2::DiffOptions::new();
-        diff_opts.context_lines(0);
-        diff_opts.max_size(DIFF_MAX_BYTES as i64);
-        // At the repo root no pathspec at all beats "*": it skips a per-path
-        // fnmatch in libgit2's walk while matching exactly the same set.
-        if !rel_prefix.is_empty() {
-            diff_opts.disable_pathspec_match(true).pathspec(&rel_prefix);
-        }
-        if let Ok(diff) = repo.diff_index_to_workdir(None, Some(&mut diff_opts)) {
-            let _ = diff.foreach(
-                &mut |_delta, _progress| true,
-                None,
-                None,
-                Some(&mut |delta, _hunk, line| {
-                    let path = delta.new_file().path().and_then(|p| p.to_str()).unwrap_or("");
-                    let fname = if prefix_with_slash.is_empty() {
-                        path.to_owned()
-                    } else if let Some(rest) = path.strip_prefix(&prefix_with_slash) {
-                        rest.to_owned()
-                    } else {
-                        return true;
-                    };
-                    let stat = unstaged_stats.entry(fname).or_insert((0, 0));
-                    match line.origin() {
-                        '+' => stat.0 += 1,
-                        '-' => stat.1 += 1,
-                        _ => {}
-                    }
-                    true
-                }),
-            );
-        }
+    if result.working.is_some() || needs_unstaged_stats {
+        result.unstaged_stats = file_stats(
+            repo, WorkingSide::Unstaged, &prefix_with_slash,
+            result.working.as_ref().map(|(_, files)| files.as_slice()),
+        );
     }
 
-    // Staged section (cwd-relative), with HEAD-vs-index stats merged in.
-    let mut staged_files: Vec<(String, GitFileStatus, Option<(usize, usize)>)> = staged_map
-        .iter()
-        .filter_map(|(path, &gs)| {
-            let rel = if prefix_with_slash.is_empty() {
-                path.as_str()
-            } else if let Some(rest) = path.strip_prefix(&prefix_with_slash) {
-                rest
-            } else {
-                return None;
-            };
-            Some((rel.to_owned(), gs, None))
+    let mut staged_files: Vec<_> = staged_map.into_iter()
+        .filter_map(|(path, status)| {
+            Some((path.strip_prefix(&prefix_with_slash)?.to_owned(), status, None))
         })
         .collect();
     if !staged_files.is_empty() {
-        // With git mode active the staged walk already ran for the working
-        // list — reuse its per-path counts instead of re-walking tree→index.
-        let file_stats: HashMap<String, (usize, usize)> = if include_working {
-            staged_stats_from_working
-        } else {
-            let mut file_stats: HashMap<String, (usize, usize)> = HashMap::new();
-            let mut diff_opts = git2::DiffOptions::new();
-            diff_opts.context_lines(0);
-            diff_opts.max_size(DIFF_MAX_BYTES as i64);
-            if !rel_prefix.is_empty() {
-                diff_opts.disable_pathspec_match(true).pathspec(&rel_prefix);
-            }
-            let head_tree = repo.head().ok().and_then(|h| h.peel_to_tree().ok());
-            if let Ok(diff) =
-                repo.diff_tree_to_index(head_tree.as_ref(), None, Some(&mut diff_opts))
-            {
-                let _ = diff.foreach(
-                    &mut |_delta, _progress| true,
-                    None,
-                    None,
-                    Some(&mut |delta, _hunk, line| {
-                        let path = delta.new_file().path().and_then(|p| p.to_str()).unwrap_or("");
-                        let fname = if prefix_with_slash.is_empty() {
-                            path.to_owned()
-                        } else if let Some(rest) = path.strip_prefix(&prefix_with_slash) {
-                            rest.to_owned()
-                        } else {
-                            return true;
-                        };
-                        let stat = file_stats.entry(fname).or_insert((0, 0));
-                        match line.origin() {
-                            '+' => stat.0 += 1,
-                            '-' => stat.1 += 1,
-                            _ => {}
-                        }
-                        true
-                    }),
-                );
-            }
-            file_stats
-        };
-        for item in &mut staged_files {
-            if let Some(stat) = file_stats.get(&item.0) {
-                item.2 = Some(*stat);
-            }
+        let stats = file_stats(
+            repo, WorkingSide::Staged, &prefix_with_slash,
+            result.working.as_ref().map(|(files, _)| files.as_slice()),
+        );
+        for (path, _, counts) in &mut staged_files {
+            *counts = stats.get(path).copied();
         }
     }
 
@@ -552,7 +457,6 @@ pub fn scan_status_with_repo(
     result.dir_counts = dir_counts;
     result.ignored_dirs = ignored_dirs;
     result.untracked_dirs = untracked_dirs;
-    result.unstaged_stats = unstaged_stats;
     result.staged_files = staged_files;
     result
 }

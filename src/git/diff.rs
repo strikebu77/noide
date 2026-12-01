@@ -212,8 +212,9 @@ impl DiffLoadResult {
 /// images. `SizedFor(l)`: a single-file diff whose blocks fill the pane
 /// geometry `l` (`None` = geometry unknown at build time — the first frame;
 /// `App::relayout_images_if_needed` rebuilds once a draw establishes it).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub(crate) enum ImgSizing {
+    #[default]
     Fixed,
     SizedFor(Option<crate::img::ImgLayout>),
 }

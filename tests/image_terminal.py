@@ -5,7 +5,7 @@ that capability timeouts preserve input and late Kitty replies stay out of it.
 Uses only the Python standard library; no real terminal or tmux server is needed.
 """
 
-import os, pty, termios, fcntl, struct, select, time, tempfile, zlib, re, signal, json
+import os, pty, termios, fcntl, struct, select, time, tempfile, zlib, signal, json
 from pathlib import Path
 
 TARGET = Path(os.environ.get('CARGO_TARGET_DIR', Path(__file__).resolve().parents[1] / 'target'))

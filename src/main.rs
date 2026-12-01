@@ -5,7 +5,7 @@ use crossterm::{
     terminal::{self, EnterAlternateScreen, LeaveAlternateScreen},
 };
 use ratatui::{
-    layout::{Constraint, Direction, Layout, Rect},
+    layout::Rect,
     style::{Color, Modifier, Style},
     widgets::ListState,
     Terminal,
@@ -39,16 +39,9 @@ mod ui;
 mod util;
 mod watcher;
 use action::Action;
-use clipboard::{base64_encode, osc52_sequence, Selection};
+use clipboard::{osc52_sequence, Selection};
 use util::{platform_opener, spawn_detached, visual_row_count};
 
-// Re-imports used only inside the test module:
-#[cfg(test)]
-#[allow(unused_imports)]
-use action::key_to_action;
-#[cfg(test)]
-#[allow(unused_imports)]
-use git::run_git_sync;
 use git::sync::SyncRequest;
 use git::{DiffViewLine, GitFileStatus, GitState, HunkPatch};
 use preview::PreviewState;
@@ -227,6 +220,7 @@ pub(crate) struct DiffImgSlot {
     pub(crate) failed: Option<&'static str>,
 }
 
+#[derive(Default)]
 pub(crate) struct DiffState {
     pub(crate) view: Arc<[DiffViewLine]>,
     pub(crate) hunk_starts: Arc<[usize]>,
@@ -247,18 +241,6 @@ pub(crate) struct DiffState {
 }
 
 impl DiffState {
-    pub(crate) fn clear(&mut self) {
-        self.view = Arc::default();
-        self.hunk_starts = Arc::default();
-        self.hunk_index = None;
-        self.hunks = Arc::default();
-        self.segs.clear();
-        self.images.clear();
-        self.img_sizing = git::diff::ImgSizing::Fixed;
-        self.max_old_lineno = 0;
-        self.max_new_lineno = 0;
-    }
-
     /// Replace the inline image blocks from a freshly loaded diff. Each
     /// starts undecoded; an idle slice starts the single background decoder
     /// for visible blocks (the image analogue of `set_segments`).
@@ -433,22 +415,6 @@ impl DiffState {
     }
 }
 
-impl Default for DiffState {
-    fn default() -> Self {
-        Self {
-            view: Arc::default(),
-            hunk_starts: Arc::default(),
-            hunk_index: None,
-            hunks: Arc::default(),
-            segs: Vec::new(),
-            images: Vec::new(),
-            img_sizing: git::diff::ImgSizing::Fixed,
-            max_old_lineno: 0,
-            max_new_lineno: 0,
-        }
-    }
-}
-
 #[derive(Default)]
 pub(crate) struct SyncState {
     pub(crate) rect: Rect,
@@ -596,7 +562,7 @@ pub(crate) struct App {
     pub(crate) sync: SyncState,
     /// Background branch switch (picker → `git checkout`).
     pub(crate) switch: SwitchState,
-    /// Standardized modal picker (currently: branch switcher).
+    /// Branch switcher.
     pub(crate) picker: picker::PickerState,
     pub(crate) exit: ExitState,
     pub(crate) search: search::SearchState,
@@ -1910,7 +1876,7 @@ impl App {
         self.preview.stream = None;
         self.preview.line_spans.clear();
         self.preview.placeholder = None;
-        self.preview.diff.clear();
+        self.preview.diff = DiffState::default();
         self.preview.highlights.clear();
         self.preview.hl_state = None;
         self.preview.image = None;
@@ -2360,21 +2326,13 @@ impl App {
     /// after the next draw); accepting the already-checked-out branch just
     /// closes the modal.
     pub(crate) fn picker_accept(&mut self) {
-        let (label, marked) = match self.picker.selected_item() {
-            Some(item) => (item.label.clone(), item.marked),
-            None => {
-                self.picker.close();
-                return;
-            }
-        };
-        self.picker.close();
-        match self.picker.kind {
-            picker::PickerKind::Branches => {
-                if !marked && !self.git_mutation_busy() && let Some(root) = &self.git.repo_root {
-                    self.switch.pending = Some((root.clone(), label));
-                }
-            }
+        if let Some(branch) = self.picker.selected_item()
+            && !branch.is_head && !self.git_mutation_busy()
+            && let Some(root) = &self.git.repo_root
+        {
+            self.switch.pending = Some((root.clone(), branch.name.clone()));
         }
+        self.picker.close();
     }
 
     // ── Action dispatch ─────────────────────────────────────────
@@ -2603,8 +2561,7 @@ impl App {
 
     pub(crate) fn copy_selection_to_clipboard(&self) {
         if let Some(text) = self.extract_selection_text() {
-            let encoded = base64_encode(text.as_bytes());
-            let sequence = osc52_sequence(&encoded, std::env::var_os("TMUX").is_some());
+            let sequence = osc52_sequence(text.as_bytes(), std::env::var_os("TMUX").is_some());
             let _ = std::io::stdout().write_all(&sequence);
             let _ = std::io::stdout().flush();
         }
@@ -2626,7 +2583,7 @@ impl App {
         // diff's own image blocks behind the single decode worker (the
         // draw-side guard hides it visually, but not from the idle slice).
         self.preview.image = None;
-        self.preview.diff.clear();
+        self.preview.diff = DiffState::default();
         self.preview.content.clear();
         self.preview.stream = None;
         self.preview.line_spans.clear();
@@ -2646,7 +2603,7 @@ impl App {
 
     pub(crate) fn exit_git_mode(&mut self) {
         self.git_mode.close();
-        self.preview.diff.clear();
+        self.preview.diff = DiffState::default();
         self.preview.content.clear();
         self.preview.stream = None;
         self.preview.line_spans.clear();
@@ -3043,19 +3000,7 @@ pub(crate) fn draw(f: &mut ratatui::Frame, app: &mut App) {
         return;
     }
 
-    // ── Layout: header(2) + content + footer(2) ────────────────
-    let rows = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(2),
-            Constraint::Min(0),
-            Constraint::Length(2),
-        ])
-        .split(area);
-
-    let header = rows[0];
-    let content = rows[1];
-    let footer = rows[2];
+    let [header, content, footer] = ui::screen_rows(area);
 
     // ── Fill all chrome areas ──────────────────────────────────
     let fill_style = Style::default().fg(C_FG);
@@ -3216,6 +3161,7 @@ fn main() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::action::key_to_action;
     use std::fs;
     use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -5054,43 +5000,16 @@ mod tests {
 
     /// Initialize a git repository at `dir` with user config and an initial empty commit.
     fn git_init(dir: &std::path::Path) {
-        let run = |args: &[&str]| -> bool {
-            std::process::Command::new("git")
-                .args(args)
-                .current_dir(dir)
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status()
-                .map_or(false, |s| s.success())
-        };
-        assert!(run(&["init", "-q"]), "git init failed");
-        // Force branch name to "main" regardless of git default (cross-version safe).
-        assert!(run(&["symbolic-ref", "HEAD", "refs/heads/main"]),
-            "git symbolic-ref HEAD failed");
-        assert!(run(&["config", "user.email", "t@t.t"]), "git config email failed");
-        assert!(run(&["config", "user.name", "t"]), "git config name failed");
-        assert!(run(&["commit", "--allow-empty", "-m", "init", "-q"]),
-            "initial commit failed");
+        git_run(dir, &["init", "-q"]);
+        git_run(dir, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+        git_run(dir, &["config", "user.email", "t@t.t"]);
+        git_run(dir, &["config", "user.name", "t"]);
+        git_run(dir, &["commit", "--allow-empty", "-m", "init", "-q"]);
     }
 
     /// Write `content` to `rel` inside `dir` and commit it.
     fn git_commit_file(dir: &std::path::Path, rel: &str, content: &str) {
-        let abs = dir.join(rel);
-        if let Some(parent) = abs.parent() {
-            fs::create_dir_all(parent).unwrap();
-        }
-        fs::write(&abs, content).unwrap();
-        let run = |args: &[&str]| -> bool {
-            std::process::Command::new("git")
-                .args(args)
-                .current_dir(dir)
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status()
-                .map_or(false, |s| s.success())
-        };
-        assert!(run(&["add", rel]), "git add failed");
-        assert!(run(&["commit", "-m", "c", "-q"]), "git commit failed");
+        git_commit_file_with_message(dir, rel, content, &["c"]);
     }
 
     /// Run `git <args>` in `dir`, panic on failure.
@@ -5930,7 +5849,7 @@ mod tests {
         git_run(&dir, &["push", "-u", "upstream", "feature:trunk"]);
         git_commit_file(&dir, "local.rs", "local\n");
 
-        let result = git::run_git_sync(dir.clone(), "feature".into(), 1, 0, git::SyncMode::Background);
+        let result = git::sync::run_git_sync(dir.clone(), "feature".into(), 1, 0, git::SyncMode::Background);
         assert!(result.error.is_none(), "{:?}", result.error);
         let repo = git2::Repository::open(&dir).unwrap();
         let bare = git2::Repository::open_bare(&remote).unwrap();
@@ -5946,7 +5865,7 @@ mod tests {
         let permission = git::autofetch::AutoFetchRepo::open(&dir).unwrap();
         permission.set_enabled(&settings, true).unwrap();
         assert!(git::sync::run_git_fetch(&git::autofetch::AutoFetchRepo::approved(&dir, &settings).unwrap()));
-        let result = git::run_git_sync(dir.clone(), "feature".into(), 0, 1, git::SyncMode::Background);
+        let result = git::sync::run_git_sync(dir.clone(), "feature".into(), 0, 1, git::SyncMode::Background);
         assert!(result.error.is_none(), "{:?}", result.error);
         assert_eq!(fs::read(dir.join("remote.rs")).unwrap(), b"remote\n");
         for path in [dir, remote, peer] { fs::remove_dir_all(path).unwrap(); }
@@ -6529,7 +6448,7 @@ mod tests {
     #[test]
     fn run_git_sync_pull_failure_returns_error() {
         let dir = tmp();
-        let result = run_git_sync(dir.clone(), "main".into(), 0, 1, git::SyncMode::Background);
+        let result = git::sync::run_git_sync(dir.clone(), "main".into(), 0, 1, git::SyncMode::Background);
         assert!(result.error.is_some(),
             "run_git_sync on non-git dir with behind=1 must report an error");
         assert!(!result.auth_failed,
@@ -8734,17 +8653,12 @@ mod tests {
             fs::create_dir_all(parent).unwrap();
         }
         fs::write(&abs, content).unwrap();
-        let mut cmd = std::process::Command::new("git");
-        cmd.arg("add").arg(rel).current_dir(dir);
-        assert!(cmd.status().map_or(false, |s| s.success()), "git add failed");
-        let mut cmd = std::process::Command::new("git");
-        cmd.arg("commit").arg("-q").current_dir(dir);
-        for m in msgs {
-            cmd.arg("-m").arg(m);
+        git_run(dir, &["add", rel]);
+        let mut args = vec!["commit", "-q"];
+        for message in msgs {
+            args.extend(["-m", message]);
         }
-        cmd.stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
-        assert!(cmd.status().map_or(false, |s| s.success()), "git commit failed");
+        git_run(dir, &args);
     }
 
     #[test]
@@ -8807,6 +8721,7 @@ mod tests {
 
         assert!(app.git_mode.header_button_rect.is_none(),
             "no button should render for a short message");
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -8840,10 +8755,10 @@ mod tests {
             .expect("inner header identity row must contain the author email");
         let hash_pos = row.find(short.as_str())
             .expect("identity row must contain the short hash");
-        // git_commit_file() just made the commit → relative time is "0s".
-        let time_pos = row[hash_pos..].find("0s")
+        let relative = &app.git_mode.commits[0].relative;
+        let time_pos = row[hash_pos..].find(relative.as_str())
             .map(|p| hash_pos + p)
-            .expect("relative time 0s must appear after hash");
+            .expect("relative time must appear after hash");
         let author_pos = row[time_pos..].find("t@t.t")
             .map(|p| time_pos + p)
             .expect("author email must appear after time");
@@ -8968,14 +8883,14 @@ mod tests {
         input::process_key(&mut app, KeyEvent::new(KeyCode::Char('b'), NONE));
         assert!(app.picker.open, "b must open the branch picker");
         let labels: Vec<&str> = app.picker.filtered.iter()
-            .map(|&i| app.picker.items[i].label.as_str()).collect();
+            .map(|&i| app.picker.branches[i].name.as_str()).collect();
         assert!(labels.contains(&"main") && labels.contains(&"feature/picker"),
             "picker must list local branches, got {labels:?}");
-        let current = app.picker.items.iter().find(|it| it.marked).unwrap();
-        assert_eq!(current.label, "main", "checked-out branch must be marked");
+        let current = app.picker.branches.iter().find(|branch| branch.is_head).unwrap();
+        assert_eq!(current.name, "main", "checked-out branch must be marked");
         // Initial selection skips the current branch.
         let sel = app.picker.selected_item().unwrap();
-        assert_eq!(sel.label, "feature/picker");
+        assert_eq!(sel.name, "feature/picker");
 
         // While the picker is open, q must filter, not quit.
         assert!(!input::process_key(&mut app, KeyEvent::new(KeyCode::Char('q'), NONE)),

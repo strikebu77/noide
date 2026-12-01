@@ -1,5 +1,5 @@
 use ratatui::{
-    layout::{Constraint, Direction, Layout, Rect},
+    layout::Rect,
     style::{Modifier, Style},
     text::{Line, Span},
     widgets::Paragraph,
@@ -19,18 +19,7 @@ pub(crate) fn draw_search(f: &mut Frame, area: Rect, app: &mut App) {
     let base = Style::default().fg(C_FG);
     fill_bg(f, area, base);
 
-    // header(2) + content(min) + footer(2) mirrors the main layout.
-    let rows = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(2),
-            Constraint::Min(0),
-            Constraint::Length(2),
-        ])
-        .split(area);
-    let header = rows[0];
-    let content = rows[1];
-    let footer = rows[2];
+    let [header, content, footer] = super::screen_rows(area);
 
     draw_header(f, header, app);
     draw_results(f, content, app);
@@ -64,20 +53,8 @@ fn draw_header(f: &mut Frame, header: Rect, app: &mut App) {
         x = put_str(f, x, y, right, &app.search.query, input_style);
     }
 
-    let cursor_x = input_x0 + app.search.query[..app.search.cursor.min(app.search.query.len())]
-        .chars()
-        .count() as u16;
-    if cursor_x < right && cursor_x < header.x + header.width {
-        let cell = &mut f.buffer_mut()[(cursor_x, y)];
-        let sym = cell.symbol().to_owned();
-        let show = if sym.trim().is_empty() { " ".to_string() } else { sym };
-        cell.set_symbol(&super::helpers::safe_text(&show)).set_style(
-            Style::default()
-                .fg(C_ON_ACCENT)
-                .bg(C_ACCENT)
-                .add_modifier(Modifier::BOLD),
-        );
-    }
+    let input = Rect::new(input_x0, y, right.saturating_sub(input_x0), 1);
+    super::draw_query_cursor(f, input, &app.search.query, app.search.cursor);
 
     app.search.input_rect = Rect::new(input_x0, y, x.saturating_sub(input_x0).max(1), 1);
 

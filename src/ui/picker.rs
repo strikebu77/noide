@@ -7,7 +7,7 @@ use ratatui::{
 use crate::ui::helpers::{list_scroll_offset, put_str, render_modal_frame, truncate_name};
 use crate::{
     App, PressedButton, C_ACCENT, C_ACCENT_DARK, C_FG, C_FG_DIM, C_FG_MUTED, C_GIT_ADD,
-    C_MODAL_BG, C_ON_ACCENT,
+    C_MODAL_BG,
 };
 
 /// Maximum visible list rows before the picker scrolls.
@@ -58,23 +58,15 @@ pub(crate) fn draw_picker(f: &mut Frame, area: Rect, app: &mut App) {
     );
     let input_x0 = x;
     if p.query.is_empty() {
-        put_str(f, x, input_y, right, p.placeholder, muted);
+        put_str(f, x, input_y, right, "Switch to branch…", muted);
     } else {
         x = put_str(f, x, input_y, right, &p.query, base);
     }
-    // Cursor cell (same visual as the search overlay's query cursor).
-    let cursor_x = input_x0
-        + p.query[..p.cursor.min(p.query.len())].chars().count() as u16;
-    if cursor_x < right {
-        let cell = &mut f.buffer_mut()[(cursor_x, input_y)];
-        let sym = cell.symbol().to_owned();
-        let show = if sym.trim().is_empty() { " ".to_string() } else { sym };
-        cell.set_symbol(&super::helpers::safe_text(&show)).set_style(
-            Style::default().fg(C_ON_ACCENT).bg(C_ACCENT).add_modifier(Modifier::BOLD),
-        );
-    }
+    let input = Rect::new(input_x0, input_y, right.saturating_sub(input_x0), 1);
+    super::draw_query_cursor(f, input, &p.query, p.cursor);
+
     // Match count, right-aligned.
-    let count = format!("{}/{} ", p.filtered.len(), p.items.len());
+    let count = format!("{}/{} ", p.filtered.len(), p.branches.len());
     let cw = count.chars().count() as u16;
     if right.saturating_sub(cw) > x {
         put_str(f, right - cw, input_y, right, &count, dim);
@@ -100,7 +92,7 @@ pub(crate) fn draw_picker(f: &mut Frame, area: Rect, app: &mut App) {
     let end = (p.scroll + list_h as usize).min(p.filtered.len());
     for (slot, fi) in (p.scroll..end).enumerate() {
         let y = list_y + slot as u16;
-        let item = &p.items[p.filtered[fi]];
+        let item = &p.branches[p.filtered[fi]];
         let is_selected = fi == p.selected;
         let pressed = app.sel.pressed_button == Some(PressedButton::PickerRow(fi));
         let bold = if is_selected { Modifier::BOLD } else { Modifier::empty() };
@@ -114,18 +106,18 @@ pub(crate) fn draw_picker(f: &mut Frame, area: Rect, app: &mut App) {
         );
         // ✓ marks the currently checked-out branch.
         let mark_s = Style::default().fg(C_GIT_ADD).bg(C_MODAL_BG).add_modifier(press);
-        rx = put_str(f, rx, y, right, if item.marked { " \u{2713} " } else { "   " }, mark_s);
+        rx = put_str(f, rx, y, right, if item.is_head { " \u{2713} " } else { "   " }, mark_s);
 
-        let meta_w = item.meta.chars().count() as u16;
+        let meta_w = item.relative.chars().count() as u16;
         let meta_x = right.saturating_sub(meta_w + 1);
         let avail = meta_x.saturating_sub(rx + 1) as usize;
-        let label = truncate_name(&item.label, avail.max(4));
+        let label = truncate_name(&item.name, avail.max(4));
         put_str(
             f, rx, y, right, &label,
             Style::default().fg(C_FG).bg(C_MODAL_BG).add_modifier(bold | press),
         );
         if meta_x > x0 {
-            put_str(f, meta_x, y, right, &item.meta, dim.add_modifier(press));
+            put_str(f, meta_x, y, right, &item.relative, dim.add_modifier(press));
         }
     }
 
