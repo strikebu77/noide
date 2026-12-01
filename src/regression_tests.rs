@@ -363,7 +363,7 @@ fn measure_diff_navigation(move_sections: bool) {
         app.enter_git_mode();
         let header = app.git_mode.working_header_index(staged).unwrap();
         app.git_mode.state.select(Some(header));
-        app.git_mode_toggle();
+        app.git_mode.toggle_selected();
         app.git_mode_move(1);
         app.git_mode_refresh_preview();
         term.draw(|frame| draw(frame, &mut app)).unwrap();
@@ -555,7 +555,7 @@ fn git_log_reuses_only_current_working_file_diffs() {
     for staged in [false, true] {
         let header = app.git_mode.working_header_index(staged).unwrap();
         app.git_mode.state.select(Some(header));
-        app.git_mode_toggle();
+        app.git_mode.toggle_selected();
     }
     let select = |app: &mut App, staged, old: &str, new: &str| {
         let row = app.git_mode.rows.iter().position(|row| matches!(row,

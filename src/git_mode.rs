@@ -38,10 +38,10 @@ pub(crate) enum GitRow {
 }
 
 impl GitRow {
-    pub(crate) fn is_expandable(&self) -> bool {
+    fn depth(&self) -> usize {
         match self {
-            Self::Working { .. } | Self::Commit { .. } => true,
-            Self::WorkingFile { entry, .. } | Self::File { entry, .. } => entry.is_dir,
+            Self::Working { .. } | Self::Commit { .. } => 0,
+            Self::WorkingFile { entry, .. } | Self::File { entry, .. } => entry.depth,
         }
     }
 }
@@ -128,7 +128,7 @@ pub(crate) struct GitModeState {
     working_preview_generation: u64,
     working_preview_worker_generation: u64,
     /// Sub-directory expansion state inside an expanded commit, keyed by
-    /// (commit_idx, dir_rel_path). Missing key = collapsed (the default).
+    /// (commit_idx, dir_rel_path). Directories start expanded.
     pub(crate) dirs_expanded: std::collections::HashMap<(usize, String), bool>,
     /// Commits whose full message is expanded in the inner header. Default
     /// (absent) means collapsed — only the first few wrapped rows are shown.
@@ -230,23 +230,6 @@ impl GitModeState {
             }
         }
         self.try_finish_file_load()
-    }
-
-    /// Mark an uncached commit file list for off-thread loading. This is only a
-    /// state flip; the event loop starts the actual work after the next draw.
-    pub(crate) fn request_file_load(&mut self, ci: usize) -> bool {
-        if self.files_cache.get(ci).and_then(Option::as_ref).is_some() {
-            return false;
-        }
-        let Some(oid) = self.commits.get(ci).map(|commit| commit.oid) else {
-            return false;
-        };
-        if !self.files_loading.insert(oid) {
-            return false;
-        }
-        self.pending_file_loads.push_back(oid);
-        self.update_loading();
-        true
     }
 
     /// Begin the next queued commit-file load. The returned sender belongs to
@@ -643,112 +626,66 @@ impl GitModeState {
         count.max(1)
     }
 
-    /// Toggle expansion of the currently-selected commit (or collapse its
-    /// parent if a file is selected).
-    pub(crate) fn toggle_selected(&mut self) -> Option<usize> {
-        let sel = self.state.selected()?;
-        let row = self.rows.get(sel)?.clone();
+    /// Toggling a subtree inserts or removes rows below the selection, so
+    /// its index and preview stay valid.
+    pub(crate) fn toggle_selected(&mut self) {
+        let Some(row) = self.current_row() else {
+            return;
+        };
         match row {
             GitRow::Working { staged } => {
-                if let Some(w) = self.working_node_mut(staged) {
-                    w.expanded = !w.expanded;
-                }
-                self.rebuild_rows();
-                Some(self.working_header_index(staged).unwrap_or(sel))
-            }
-            GitRow::WorkingFile { staged, entry } => {
-                if entry.is_dir {
-                    if let Some(w) = self.working_node_mut(staged) {
-                        // Default matches the renderer (`build_entry_tree` →
-                        // expanded), so the first toggle on an auto-expanded
-                        // dir actually collapses it instead of no-opping.
-                        let was = w.dirs_expanded.get(&entry.rel_path).copied().unwrap_or(true);
-                        w.dirs_expanded.insert(entry.rel_path.clone(), !was);
-                    }
-                    self.rebuild_rows();
-                    let new_sel = self.rows.iter().position(|r| {
-                        matches!(r, GitRow::WorkingFile { staged: s, entry: e } if *s == staged && e.rel_path == entry.rel_path)
-                    });
-                    Some(new_sel.unwrap_or(sel))
-                } else {
-                    None
+                if let Some(node) = self.working_node_mut(*staged) {
+                    node.expanded = !node.expanded;
                 }
             }
-            GitRow::Commit { ci } => {
-                let was = self.expanded.get(ci).copied().unwrap_or(false);
-                self.expanded[ci] = !was;
-                if was {
-                    if let Some(oid) = self.commits.get(ci).map(|commit| commit.oid) {
-                        self.cancel_file_load(oid);
-                    }
-                }
-                self.rebuild_rows();
-                Some(self.commit_header_index(ci).unwrap_or(sel))
-            }
-            GitRow::File { ci, entry } => {
-                if entry.is_dir {
-                    let key = (ci, entry.rel_path.clone());
-                    // Default matches the renderer (expanded), so → toggles an
-                    // auto-expanded dir closed rather than no-opping.
-                    let was = self.dirs_expanded.get(&key).copied().unwrap_or(true);
-                    self.dirs_expanded.insert(key, !was);
-                    self.rebuild_rows();
-                    let new_sel = self
-                        .rows
-                        .iter()
-                        .position(|r| matches!(r, GitRow::File { ci: c, entry: e } if *c == ci && e.rel_path == entry.rel_path));
-                    Some(new_sel.unwrap_or(sel))
-                } else {
-                    None
+            GitRow::Commit { ci } => self.toggle_commit(*ci),
+            GitRow::WorkingFile { staged, entry } if entry.is_dir => {
+                let path = entry.rel_path.clone();
+                let expanded = !entry.expanded;
+                if let Some(node) = self.working_node_mut(*staged) {
+                    node.dirs_expanded.insert(path, expanded);
                 }
             }
+            GitRow::File { ci, entry } if entry.is_dir => {
+                self.dirs_expanded
+                    .insert((*ci, entry.rel_path.clone()), !entry.expanded);
+            }
+            _ => return,
+        }
+        self.rebuild_rows();
+    }
+
+    fn toggle_commit(&mut self, ci: usize) {
+        let oid = self.commits[ci].oid;
+        self.expanded[ci] = !self.expanded[ci];
+        if !self.expanded[ci] {
+            self.cancel_file_load(oid);
+        } else if self.files_cache.get(ci).is_none_or(Option::is_none)
+            && self.files_loading.insert(oid)
+        {
+            // The event loop starts the worker after the loading frame is drawn.
+            self.pending_file_loads.push_back(oid);
+            self.update_loading();
         }
     }
 
-    /// Collapse the currently selected row's parent: file → its commit; commit → no-op.
-    pub(crate) fn collapse_to_parent(&mut self) -> Option<usize> {
-        let sel = self.state.selected()?;
-        let row = self.rows.get(sel)?.clone();
-        match row {
-            GitRow::WorkingFile { staged, entry } => {
-                if entry.depth > 1 {
-                    let parent = parent_path(&entry.rel_path);
-                    if !parent.is_empty() {
-                        if let Some(w) = self.working_node_mut(staged) {
-                            w.dirs_expanded.insert(parent.clone(), false);
-                        }
-                        self.rebuild_rows();
-                        let new = self.rows.iter().position(|r| {
-                            matches!(r, GitRow::WorkingFile { staged: s, entry: e } if *s == staged && e.rel_path == parent)
-                        });
-                        return Some(new.unwrap_or(sel));
-                    }
-                }
-                if let Some(w) = self.working_node_mut(staged) {
-                    w.expanded = false;
-                }
-                self.rebuild_rows();
-                Some(self.working_header_index(staged).unwrap_or(sel))
-            }
-            GitRow::File { ci, entry } => {
-                if entry.depth > 1 {
-                    // Collapse the immediate parent directory.
-                    let parent = parent_path(&entry.rel_path);
-                    if !parent.is_empty() {
-                        self.dirs_expanded.insert((ci, parent.clone()), false);
-                        self.rebuild_rows();
-                        let new = self.rows.iter().position(|r| {
-                            matches!(r, GitRow::File { ci: c, entry: e } if *c == ci && e.rel_path == parent)
-                        });
-                        return Some(new.unwrap_or(sel));
-                    }
-                }
-                self.expanded[ci] = false;
-                self.rebuild_rows();
-                Some(self.commit_header_index(ci).unwrap_or(sel))
-            }
-            GitRow::Working { .. } | GitRow::Commit { .. } => None,
-        }
+    fn selected_parent_index(&self) -> Option<usize> {
+        let selected = self.state.selected()?;
+        let parent_depth = self.rows.get(selected)?.depth().checked_sub(1)?;
+        self.rows[..selected]
+            .iter()
+            .rposition(|row| row.depth() == parent_depth)
+    }
+
+    pub(crate) fn collapse_to_parent(&mut self) {
+        let Some(parent) = self.selected_parent_index() else {
+            return;
+        };
+        // A visible child's parent is expanded, so toggling it closes it.
+        self.state.select(Some(parent));
+        self.toggle_selected();
+        self.cancel_working_preview();
+        self.preview_dirty = true;
     }
 
     /// Find the list index of the given commit's header row.
@@ -823,14 +760,6 @@ impl GitModeState {
         self.cancel_working_preview_if_selection_stale();
     }
 
-}
-
-/// The immediate parent dir of a rel_path ("" at the top level).
-fn parent_path(rel_path: &str) -> String {
-    rel_path
-        .rsplit_once('/')
-        .map(|(p, _)| p.to_owned())
-        .unwrap_or_default()
 }
 
 /// Flatten a changed-file list into the `(rel_path, status, stat)` triples the
@@ -921,7 +850,6 @@ mod tests {
     fn collapse_during_file_load_clears_marker_and_drops_result() {
         let target = oid(1);
         let mut state = state_with_commits(&[target]);
-        assert!(state.request_file_load(0));
         state.toggle_selected(); // expand
         state.rebuild_rows(); // unrelated rebuild must not lose loading state
         assert!(state.loading);
@@ -945,7 +873,6 @@ mod tests {
         let vanished = oid(2);
         let survivor = oid(3);
         let mut state = state_with_commits(&[vanished]);
-        state.request_file_load(0);
         state.toggle_selected();
         let (_, tx) = state.begin_file_load().unwrap();
 
@@ -964,10 +891,11 @@ mod tests {
     #[test]
     fn cancelled_workers_hold_slots_and_latest_request_survives() {
         let mut state = state_with_commits(&[oid(1), oid(2)]);
-        state.request_file_load(0);
+        state.toggle_selected();
         let (_, first) = state.begin_file_load().unwrap();
-        state.cancel_file_load(oid(1));
-        state.request_file_load(1);
+        state.toggle_selected();
+        state.state.select(Some(1));
+        state.toggle_selected();
         assert!(state.begin_file_load().is_none());
         first.send((oid(1), vec![file("stale")])).unwrap();
         state.try_finish_file_load();

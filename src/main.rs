@@ -2623,42 +2623,11 @@ impl App {
         }
     }
 
-    pub(crate) fn git_mode_toggle(&mut self) {
-        // Expanding an uncached commit is an immediate state flip. The event
-        // loop starts its content-diff file-list worker after the loading
-        // spinner has drawn; cached commits still expand with no worker.
-        if let Some(crate::git_mode::GitRow::Commit { ci }) =
-            self.git_mode.current_row().cloned()
-        {
-            let already_expanded = self.git_mode.expanded.get(ci).copied().unwrap_or(false);
-            if !already_expanded {
-                self.git_mode.request_file_load(ci);
-            }
-        }
-        if let Some(new_idx) = self.git_mode.toggle_selected() {
-            self.git_mode.state.select(Some(new_idx));
-            // Expansion only changes the left-pane tree; toggle_selected keeps
-            // the selected row's identity. In particular, rebuilding an
-            // uncached working-node preview here would synchronously walk and
-            // render the full mutable diff again on every expand/collapse.
-            // Leave an already-dirty preview dirty (e.g. a mouse selection),
-            // but never invalidate a displayed preview just for expansion.
-        }
-    }
-
     /// Flip the "expanded message" state of the currently-focused commit's
     /// inner header. No-op if no commit is currently on screen.
     pub(crate) fn git_mode_toggle_message(&mut self) {
         if let Some(ci) = self.git_mode.header_commit_index() {
             self.git_mode.toggle_header_expanded(ci);
-        }
-    }
-
-    pub(crate) fn git_mode_collapse(&mut self) {
-        if let Some(new_idx) = self.git_mode.collapse_to_parent() {
-            self.git_mode.state.select(Some(new_idx));
-            self.git_mode.cancel_working_preview();
-            self.git_mode.preview_dirty = true;
         }
     }
 
@@ -6209,6 +6178,62 @@ mod tests {
     }
 
     #[test]
+    fn git_log_left_collapses_each_parent_in_the_selected_tree() {
+        use crate::git_mode::RowIdentity;
+        use crossterm::event::KeyEvent;
+
+        let dir = tmp();
+        let mut app = App::start(dir.clone());
+        let files = [
+            ("src/nested/a.rs", GitFileStatus::Modified),
+            ("src/nested/b.rs", GitFileStatus::Added),
+        ];
+        let commit = test_commit(1, "nested files");
+        let headers = [
+            RowIdentity::Working(true),
+            RowIdentity::Working(false),
+            RowIdentity::Commit(commit.oid),
+        ];
+        app.git_mode.active = true;
+        app.git_mode.staged = Some(working_node(&files));
+        app.git_mode.unstaged = Some(working_node(&files));
+        app.git_mode.commits.push(commit);
+        app.git_mode.expanded.push(false);
+        app.git_mode.files_cache.push(Some(working_node(&files).files));
+        app.git_mode.rebuild_rows();
+
+        let press = |app: &mut App, code| input::process_key(app, KeyEvent::new(code, NONE));
+        for header in &headers {
+            app.git_mode.reselect(Some(header.clone()));
+            press(&mut app, KeyCode::Right);
+        }
+        for header in headers.into_iter().rev() {
+            app.git_mode.reselect(Some(header.clone()));
+            let start = app.git_mode.state.selected().unwrap();
+            let count = app.git_mode.rows.len();
+            // The second leaf has a sibling between it and its parent.
+            app.git_mode.state.select(Some(start + 4));
+            press(&mut app, KeyCode::Left);
+            assert_eq!(app.git_mode.state.selected(), Some(start + 2));
+            assert_eq!(app.git_mode.rows.len(), count - 2);
+            press(&mut app, KeyCode::Right);
+            assert_eq!(app.git_mode.state.selected(), Some(start + 2));
+            assert_eq!(app.git_mode.rows.len(), count);
+            press(&mut app, KeyCode::Backspace);
+            assert_eq!(app.git_mode.state.selected(), Some(start + 1));
+            press(&mut app, KeyCode::Left);
+            assert_eq!(app.git_mode.selection_identity(), Some(header));
+            assert_eq!(app.git_mode.rows.len(), count - 4);
+
+            app.git_mode.preview_dirty = false;
+            press(&mut app, KeyCode::Left);
+            assert_eq!(app.git_mode.state.selected(), Some(start));
+            assert!(!app.git_mode.preview_dirty);
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn git_mode_refresh_falls_back_to_top_when_commit_vanishes() {
         use crate::git_mode::GitModeState;
 
@@ -8135,7 +8160,7 @@ mod tests {
         // this dirty makes the next event-loop iteration synchronously rebuild
         // the combined 150-file diff even though its selection did not change.
         app.git_mode.preview_dirty = false;
-        app.git_mode_toggle();
+        app.git_mode.toggle_selected();
 
         assert!(app.git_mode.unstaged.as_ref().unwrap().expanded);
         assert_eq!(app.git_mode.state.selected(), Some(header));
@@ -8153,7 +8178,7 @@ mod tests {
             "all files plus their shared src directory must still be expanded"
         );
 
-        app.git_mode_toggle();
+        app.git_mode.toggle_selected();
         assert!(!app.git_mode.unstaged.as_ref().unwrap().expanded);
         assert!(!app.git_mode.preview_dirty);
         fs::remove_dir_all(&dir).unwrap();
@@ -8267,7 +8292,7 @@ mod tests {
         let selected_oid = app.git_mode.commits[1].oid;
         let before = app.git_mode.rows.len();
         let started = std::time::Instant::now();
-        app.git_mode_toggle(); // state flip only; no libgit2 diff callbacks
+        app.git_mode.toggle_selected(); // state flip only; no libgit2 diff callbacks
         assert!(
             started.elapsed() < std::time::Duration::from_millis(50),
             "expansion must return immediately without loading commit files"
@@ -8312,8 +8337,8 @@ mod tests {
         // Cached semantics: collapse and re-expand without another request.
         let target_header = app.git_mode.commit_header_index(0).unwrap();
         app.git_mode.state.select(Some(target_header));
-        app.git_mode_toggle();
-        app.git_mode_toggle();
+        app.git_mode.toggle_selected();
+        app.git_mode.toggle_selected();
         assert!(!app.git_mode.loading);
         assert!(app.git_mode.files_cache[0].is_some());
         assert!(app.git_mode.rows.iter().any(
@@ -8332,10 +8357,10 @@ mod tests {
         app.load_git_status();
         git_mode_sync_load(&mut app);
 
-        app.git_mode_toggle();
+        app.git_mode.toggle_selected();
         let (oid, tx) = app.git_mode.begin_file_load().unwrap();
         assert!(app.git_mode.loading);
-        app.git_mode_toggle(); // collapse the same commit before delivery
+        app.git_mode.toggle_selected(); // collapse the same commit before delivery
 
         assert!(!app.git_mode.loading);
         assert!(app.git_mode.files_cache[0].is_none());
@@ -8394,7 +8419,7 @@ mod tests {
         git_mode_sync_load(&mut app);
 
         // HEAD is the commit that modified a.rs — expand it.
-        app.git_mode_toggle();
+        app.git_mode.toggle_selected();
         git_mode_sync_file_load(&mut app);
         // Move selection to the file row.
         let file_idx = app.git_mode.rows.iter().position(|r| {
@@ -8517,7 +8542,7 @@ mod tests {
         app.load_git_status(); // synchronous baseline (App::new's scan is async since wave 2)
         git_mode_sync_load(&mut app);
         // Expand HEAD, pick the file row — this is the single-file focus path.
-        app.git_mode_toggle();
+        app.git_mode.toggle_selected();
         git_mode_sync_file_load(&mut app);
         let file_idx = app.git_mode.rows.iter().position(|r| {
             matches!(r, git_mode::GitRow::File { entry, .. } if !entry.is_dir)
@@ -8630,7 +8655,7 @@ mod tests {
             let mut app = App::new(cwd.clone());
             app.load_git_status();
             git_mode_sync_load(&mut app);
-            app.git_mode_toggle();
+            app.git_mode.toggle_selected();
             git_mode_sync_file_load(&mut app);
             let file = app.git_mode.rows.iter().position(|row| {
                 matches!(row, git_mode::GitRow::File { entry, .. } if entry.rel_path == "src/a.rs")

@@ -614,7 +614,6 @@ fn process_git_mode_mouse(app: &mut App, me: MouseEvent) -> bool {
             // cumulative row heights, not a flat one-line-per-row offset.
             let line = (me.row - app.git_mode.list_rect.y) as usize;
             if let Some(row_idx) = app.git_mode.row_at_line(line) {
-                let expandable = app.git_mode.rows[row_idx].is_expandable();
                 let selection_changed = app.git_mode.state.selected() != Some(row_idx);
                 app.git_mode.wheel_selection = None;
                 app.git_mode.state.select(Some(row_idx));
@@ -622,9 +621,7 @@ fn process_git_mode_mouse(app: &mut App, me: MouseEvent) -> bool {
                 if selection_changed {
                     app.git_mode.preview_dirty = true;
                 }
-                if expandable {
-                    app.git_mode_toggle();
-                }
+                app.git_mode.toggle_selected();
             }
             true
         }
@@ -698,14 +695,14 @@ fn process_git_mode_key(app: &mut App, key: event::KeyEvent) -> bool {
         }
         (KeyCode::Enter, _) => {
             if !app.git_mode_enter_file() {
-                app.git_mode_toggle();
+                app.git_mode.toggle_selected();
             }
         }
         (KeyCode::Right, _) | (KeyCode::Tab, _) => {
-            app.git_mode_toggle();
+            app.git_mode.toggle_selected();
         }
         (KeyCode::Left, _) | (KeyCode::Backspace, _) => {
-            app.git_mode_collapse();
+            app.git_mode.collapse_to_parent();
         }
         (KeyCode::Char('n'), true) | (KeyCode::Char('N'), _) => {
             app.apply(Action::PrevHunk);
