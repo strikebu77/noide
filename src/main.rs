@@ -1259,11 +1259,10 @@ impl App {
         } = result;
 
         self.git = git;
+        self.git_mode.set_worktree(self.git.repo_root.as_deref());
 
-        // Git mode's working pseudo-nodes rode along on the scan (never
-        // recomputed on the UI thread for background refreshes). Applied
-        // before the early returns below so they refresh even when the cwd
-        // itself carries no decoration.
+        // Keep a complete working listing ready for the next log open, even
+        // when the browser is currently displaying only the file tree.
         if let Some((staged_wf, unstaged_wf)) = working {
             self.git_mode_apply_working(staged_wf, unstaged_wf);
         }
@@ -2083,21 +2082,25 @@ impl App {
 
     // ── Git mode ────────────────────────────────────────────────
     pub(crate) fn enter_git_mode(&mut self) {
-        if self.git.repo_root.is_none() {
+        let Some(root) = &self.git.repo_root else {
             self.dialog.error = Some("Not inside a git repository".to_string());
             return;
+        };
+        self.git_mode.open(root);
+        if self.git_mode.commits.is_empty()
+            && let Some(tip) = self.git.first_commits.first()
+            && let Some((_, repo)) = &self.repo_cache
+            && repo.refname_to_id("HEAD").ok() == Some(tip.oid)
+        {
+            self.git_mode.commits = std::mem::take(&mut self.git.first_commits);
         }
-        self.git_mode.open();
         // Drop the browser's preview and pending image decode when leaving its pane.
         self.preview.take_for_refresh();
-        // Show the "uncommitted changes" node immediately, before the commit
-        // list streams in. Initial focus lands on the first real commit, not
-        // the uncommitted-changes nodes (select_first_commit) — while the list
-        // is still loading there is no commit row yet, so it rests on the top
-        // node and snaps to the first commit once finish_load fills it in.
-        self.git_mode_recompute_working();
+        self.request_git_status();
+        self.git_mode.rebuild_rows();
         self.git_mode.select_first_commit();
-        self.git_mode.preview_dirty = true;
+        // Without a known tip, wait for history before starting a combined diff.
+        self.git_mode.preview_dirty = !self.git_mode.commits.is_empty();
     }
 
     pub(crate) fn exit_git_mode(&mut self) {
@@ -2143,33 +2146,6 @@ impl App {
         true
     }
 
-    /// Recompute the staged (HEAD→index) and unstaged (index→workdir, incl.
-    /// untracked) pseudo-commits from the working tree, synchronously. No-op
-    /// unless git mode is active. Only `enter_git_mode` uses this (the nodes
-    /// must show the moment the browser opens); every background refresh gets
-    /// the lists from the off-thread status scan instead (`scan_status` with
-    /// `include_working`), applied via `git_mode_apply_working` — two full
-    /// index/workdir diff walks per fs event would otherwise run on the UI
-    /// thread while the commit browser is open.
-    pub(crate) fn git_mode_recompute_working(&mut self) {
-        if !self.git_mode.active {
-            return;
-        }
-        use crate::git::WorkingSide;
-        let (staged_files, unstaged_files) = if self.ensure_repo() {
-            match &self.repo_cache {
-                Some((_, repo)) => (
-                    crate::git::load_working_files(repo, WorkingSide::Staged),
-                    crate::git::load_working_files(repo, WorkingSide::Unstaged),
-                ),
-                None => (Vec::new(), Vec::new()),
-            }
-        } else {
-            (Vec::new(), Vec::new())
-        };
-        self.git_mode_apply_working(staged_files, unstaged_files);
-    }
-
     /// Install freshly-loaded working file lists into git mode's pseudo-nodes.
     /// Expansion state survives (WorkingNode::rebuilt), selection is held by
     /// identity through the rows rebuild, and the preview is flagged dirty
@@ -2179,17 +2155,14 @@ impl App {
         staged_files: Vec<crate::git::log::CommitFile>,
         unstaged_files: Vec<crate::git::log::CommitFile>,
     ) {
-        if !self.git_mode.active {
-            return;
-        }
-        // Any status refresh makes an in-flight mutable diff stale, even when
-        // selection stays on the same working header. The dirty flag below
-        // queues a new generation after the rebuilt rows are installed.
-        self.git_mode.cancel_working_preview();
         use crate::git_mode::WorkingNode;
         self.git_mode.staged = WorkingNode::rebuilt(staged_files, self.git_mode.staged.take());
         self.git_mode.unstaged =
             WorkingNode::rebuilt(unstaged_files, self.git_mode.unstaged.take());
+        if !self.git_mode.active {
+            return;
+        }
+        self.git_mode.cancel_working_preview();
 
         let on_working = matches!(
             self.git_mode.current_row(),
@@ -5191,11 +5164,11 @@ mod tests {
 
         // A new commit arrives on top; "second"/"first" shift to indexes 1/2.
         let tx = gm.begin_load();
-        tx.send(vec![
+        tx.send(git_mode::CommitBatch::Complete(vec![
             test_commit(3, "third"),
             test_commit(2, "second"),
             test_commit(1, "first"),
-        ]).unwrap();
+        ])).unwrap();
         assert!(gm.finish_load(Duration::ZERO), "finished load must report rows rebuilt");
 
         assert_eq!([0, 1, 2].map(|i| gm.commit_view(i).is_some_and(|v| v.expanded)), [false, true, false],
@@ -5295,11 +5268,11 @@ mod tests {
         // A new commit lands on top — every commit row shifts down, but the
         // working node is untouched and the selection must hold its place.
         let tx = gm.begin_load();
-        tx.send(vec![
+        tx.send(git_mode::CommitBatch::Complete(vec![
             test_commit(3, "third"),
             test_commit(2, "second"),
             test_commit(1, "first"),
-        ])
+        ]))
         .unwrap();
         assert!(gm.finish_load(Duration::ZERO));
 
@@ -5422,7 +5395,7 @@ mod tests {
 
         // The selected commit was amended away (new OID replaces it).
         let tx = gm.begin_load();
-        tx.send(vec![test_commit(3, "amended"), test_commit(1, "first")]).unwrap();
+        tx.send(git_mode::CommitBatch::Complete(vec![test_commit(3, "amended"), test_commit(1, "first")])).unwrap();
         assert!(gm.finish_load(Duration::ZERO));
 
         assert_eq!(gm.state.selected(), Some(0), "selection must fall back to the top");
@@ -5468,15 +5441,13 @@ mod tests {
             ]
         );
 
-        // Staged node is the first row. Selection rests on it only because the
-        // commit list has not streamed in yet (enter_git_mode does not load it
-        // synchronously); once it does, focus snaps to the first real commit —
-        // see git_mode_initial_focus_skips_working_nodes.
+        // The latest commit already has focus below the two working rows.
         assert!(matches!(app.git_mode.rows.first(), Some(GitRow::Working { staged: true })));
-        assert_eq!(app.git_mode.state.selected(), Some(0));
+        assert!(matches!(app.git_mode.current_row(), Some(GitRow::Commit { ci: 0 })));
 
         // Working-header previews queue their combined diff; complete the same
         // generation handoff the event loop worker uses.
+        app.git_mode.state.select(Some(0));
         app.git_mode_refresh_preview();
         assert_eq!(app.preview.placeholder, Some("(loading diff…)"));
         git_mode_sync_working_preview(&mut app);
@@ -6301,9 +6272,8 @@ mod tests {
         // Drive the background commit-list load to completion synchronously,
         // the way the other git-mode tests feed begin_load/finish_load.
         let root = app.git.repo_root.clone().expect("repo root");
-        let commits = crate::git::load_commits(&root, crate::git_mode::GIT_MODE_COMMIT_LIMIT);
         let tx = app.git_mode.begin_load();
-        tx.send(commits).unwrap();
+        git_mode::load_history(&root, true, tx);
         assert!(app.git_mode.finish_load(Duration::ZERO), "initial commit load must populate rows");
 
         // The event loop builds this when preview_dirty; do it explicitly here.
@@ -7088,12 +7058,12 @@ mod tests {
     /// Pump the event-loop dance: begin a commit load, run it inline, finish.
     fn git_mode_sync_load(app: &mut App) {
         app.enter_git_mode();
-        if app.git_mode.pending_spawn {
+        if app.git_mode.ready_for_load() {
             let root = app.git.repo_root.clone().unwrap();
+            let initial = app.git_mode.commits.is_empty();
             let tx = app.git_mode.begin_load();
-            let commits = git::load_commits(&root, git_mode::GIT_MODE_COMMIT_LIMIT);
-            tx.send(commits).unwrap();
-            assert!(app.git_mode.finish_load(Duration::ZERO));
+            git_mode::load_history(&root, initial, tx);
+            while app.git_mode.finish_load(Duration::ZERO) {}
             app.git_mode_refresh_preview();
         }
     }
@@ -7151,6 +7121,58 @@ mod tests {
             "unexpected head subject: {}",
             app.git_mode.commits[0].subject
         );
+    }
+
+    #[test]
+    fn opening_the_log_uses_browser_history_only_while_head_still_matches() {
+        let dir = TestDir::with_initial_commit();
+        for i in 1..5 {
+            git_run(&dir, &["commit", "--allow-empty", "-qm", &format!("commit {i}")]);
+        }
+        let mut current = dir.app_with_status();
+        let mut stale = dir.app_with_status();
+        current.enter_git_mode();
+        assert_eq!(current.git_mode.commits.len(), git::log::FIRST_SCREEN_COMMITS);
+        assert_eq!(current.git_mode.commits[0].subject, "commit 4");
+        git_run(&dir, &["commit", "--allow-empty", "-qm", "new tip"]);
+        stale.enter_git_mode();
+        assert!(stale.git_mode.commits.is_empty());
+        git_mode_sync_load(&mut stale);
+        assert_eq!(stale.git_mode.commits[0].subject, "new tip");
+    }
+
+    #[test]
+    fn log_navigation_survives_the_rest_of_history_and_a_pending_status_scan() {
+        let dir = TestDir::with_initial_commit();
+        for i in 1..7 {
+            git_run(&dir, &["commit", "--allow-empty", "-qm", &format!("commit {i}")]);
+        }
+        fs::create_dir(dir.join("newdir")).unwrap();
+        fs::write(dir.join("newdir/file.txt"), "untracked\n").unwrap();
+
+        let mut app = dir.app();
+        app.spawn_git_status(); // Browser scan collapses newdir/.
+        app.enter_git_mode();
+        assert!(app.git_status_rescan);
+        let tx = app.git_mode.begin_load();
+        git_mode::load_history(&dir, true, tx);
+        assert!(app.git_mode.finish_load(Duration::ZERO));
+        assert_eq!(app.git_mode.commits.len(), 4);
+        assert!(app.git_mode.loading());
+        app.git_mode.move_selection(1);
+        app.git_mode_refresh_preview();
+        let selected = app.git_mode.selection_identity().unwrap();
+
+        wait_for_status_scan(&mut app, 3);
+        assert!(app.git_status_spawn && app.git_mode.unstaged.is_none());
+        app.spawn_git_status();
+        wait_for_status_scan(&mut app, 3);
+        assert_eq!(app.git_mode.unstaged.as_ref().unwrap().files[0].rel_path, "newdir/file.txt");
+        assert!(app.git_mode.finish_load(Duration::ZERO));
+        assert_eq!(app.git_mode.commits.len(), 7);
+        assert!(!app.git_mode.loading());
+        assert_eq!(app.git_mode.selection_identity(), Some(selected));
+        assert!(!app.git_mode.preview_dirty);
     }
 
     #[test]

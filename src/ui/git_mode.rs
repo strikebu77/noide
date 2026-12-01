@@ -367,6 +367,8 @@ fn draw_commit_list(f: &mut Frame, area: Rect, app: &mut App) {
     if app.git_mode.rows.is_empty() {
         let msg = if app.git_mode.loading() {
             "Loading commit log\u{2026}"
+        } else if app.git_status_loading || app.git_status_spawn {
+            "Loading working changes\u{2026}"
         } else {
             "(no commits)"
         };

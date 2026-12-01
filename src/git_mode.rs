@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ratatui::{layout::Rect, widgets::ListState};
 
@@ -12,6 +13,31 @@ use crate::ui::helpers::{list_row_at_line, max_list_offset, wrapped_scroll_offse
 /// Number of commits to load initially. Plenty for real-world sessions and
 /// still cheap on big histories — commits are only peeked, not diffed.
 pub(crate) const GIT_MODE_COMMIT_LIMIT: usize = 500;
+
+pub(crate) enum CommitBatch {
+    First(Vec<Commit>),
+    Remaining(Vec<Commit>),
+    Complete(Vec<Commit>),
+}
+
+struct HistoryLoad {
+    rx: Receiver<CommitBatch>,
+    stale: bool,
+    started: Instant,
+}
+
+pub(crate) fn load_history(root: &Path, initial: bool, tx: Sender<CommitBatch>) {
+    let mut batch = Vec::new();
+    let mut sent_first = false;
+    crate::git::log::visit_commits(root, GIT_MODE_COMMIT_LIMIT, |commit| {
+        batch.push(commit);
+        if initial && !sent_first && batch.len() == crate::git::log::FIRST_SCREEN_COMMITS {
+            let _ = tx.send(CommitBatch::First(std::mem::take(&mut batch)));
+            sent_first = true;
+        }
+    });
+    let _ = tx.send(if sent_first { CommitBatch::Remaining(batch) } else { CommitBatch::Complete(batch) });
+}
 
 type CommitFilesLoadResult = (git2::Oid, Vec<CommitFile>);
 type WorkingPreviewLoadResult = (u64, bool, Option<DiffLoadResult>);
@@ -135,31 +161,50 @@ pub(crate) struct GitModeState {
     /// the current commit's message fits without collapsing. Used by the
     /// mouse handler for click hit-testing.
     pub(crate) header_button_rect: Option<Rect>,
-    /// Receiver for the initial commit-list load.
-    load_rx: Option<Receiver<Vec<Commit>>>,
+    worktree: Option<PathBuf>,
+    load_rx: Option<HistoryLoad>,
     pub(crate) pending_spawn: bool,
 }
 
 impl GitModeState {
-    pub(crate) fn open(&mut self) {
+    pub(crate) fn set_worktree(&mut self, root: Option<&Path>) {
+        if self.worktree.as_deref() == root { return; }
+        self.worktree = root.map(Path::to_owned);
+        if let Some(load) = &mut self.load_rx { load.stale = true; }
+        self.commits.clear();
+        self.views.clear();
+        self.staged = None;
+        self.unstaged = None;
+        self.rows.clear();
+        self.state.select(None);
+        self.files_loading.clear();
+        self.pending_file_loads.clear();
+        self.cancel_working_preview();
+        self.preview_identity = None;
+        if self.active {
+            self.preview_dirty = true;
+            self.request_refresh();
+        }
+    }
+
+    pub(crate) fn open(&mut self, root: &Path) {
+        self.set_worktree(Some(root));
         self.active = true;
-        // Always reload: commits may have appeared since the list was last
-        // built. With an existing list the reload is a background refresh —
-        // the old rows stay visible and per-commit state is remapped by OID.
         self.request_refresh();
     }
 
-    /// Request a background reload of the commit list (external commit
-    /// detected, focus regained, or git mode re-opened). No-op while a load
-    /// is already in flight.
+    /// Coalesce changes that arrive while a history walk is in flight.
     pub(crate) fn request_refresh(&mut self) {
-        if self.load_rx.is_none() {
-            self.pending_spawn = true;
-        }
+        self.pending_spawn = true;
+    }
+
+    pub(crate) fn ready_for_load(&self) -> bool {
+        self.active && self.pending_spawn && self.load_rx.is_none()
     }
 
     pub(crate) fn close(&mut self) {
         self.active = false;
+        self.pending_spawn = false;
         self.preview_dirty = false;
         self.preview_identity = None;
         self.files_loading.clear();
@@ -167,13 +212,11 @@ impl GitModeState {
         self.cancel_working_preview();
     }
 
-    /// Start the commit-load worker. Called from the event loop after the
-    /// first draw has shown a spinner. `repo_root` is the repository root;
-    /// returns the tx the worker should signal on completion.
-    pub(crate) fn begin_load(&mut self) -> Sender<Vec<Commit>> {
+    /// Reserve the worker slot for this worktree until its final batch arrives.
+    pub(crate) fn begin_load(&mut self) -> Sender<CommitBatch> {
         self.pending_spawn = false;
         let (tx, rx) = mpsc::channel();
-        self.load_rx = Some(rx);
+        self.load_rx = Some(HistoryLoad { rx, stale: false, started: Instant::now() });
         tx
     }
 
@@ -181,25 +224,51 @@ impl GitModeState {
         self.active && (self.load_rx.is_some() || self.file_load_rx.is_some())
     }
 
-    /// Wait up to one input slice for new rows. Returns true if rows need a
-    /// rebuild. An initial load resets state and focuses the first real commit
-    /// (`select_first_commit`); a refresh of an existing list remaps per-commit
-    /// state by OID (see `remap_after_reload`) so expansion, caches, selection,
-    /// and the open preview survive.
+    /// First-time syntax detection can take tens of milliseconds in one call.
+    /// Let a short history walk reach the terminal first. On a slow walk the
+    /// current diff still starts highlighting after this initial interval.
+    pub(crate) fn prioritize_history(&self) -> bool {
+        self.active && self.load_rx.as_ref().is_some_and(|load| {
+            !load.stale && load.started.elapsed() < Duration::from_millis(32)
+        })
+    }
+
+    /// Wait up to one input slice for new rows. The first batch focuses the
+    /// latest commit. Later rows append in order, and refreshes remap by OID.
     pub(crate) fn finish_load(&mut self, wait: Duration) -> bool {
-        let Some(rx) = &self.load_rx else { return self.finish_file_load(wait) };
-        match rx.recv_timeout(wait) {
-            Ok(commits) if self.commits.is_empty() => {
+        let Some(load) = &self.load_rx else { return self.finish_file_load(wait) };
+        let current = !load.stale;
+        let batch = match load.rx.recv_timeout(wait) {
+            Ok(batch) => batch,
+            Err(mpsc::RecvTimeoutError::Timeout) => return self.finish_file_load(Duration::ZERO),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                self.load_rx = None;
+                self.preview_dirty |= current;
+                return true;
+            }
+        };
+        if !matches!(batch, CommitBatch::First(_)) {
+            self.load_rx = None;
+        }
+        if !current {
+            return true;
+        }
+        match batch {
+            CommitBatch::Remaining(commits) => {
+                // New rows follow the first screen. Its selection, expanded
+                // trees and preview can all stay where the user left them.
+                let first = self.commits.len();
+                self.commits.extend(commits);
+                self.rows.extend((first..self.commits.len()).map(|ci| GitRow::Commit { ci }));
+            }
+            CommitBatch::First(commits) | CommitBatch::Complete(commits) if self.commits.is_empty() => {
                 self.commits = commits;
                 self.rebuild_rows();
                 self.select_first_commit();
                 self.preview_dirty = true;
             }
-            Ok(commits) => self.remap_after_reload(commits),
-            Err(mpsc::RecvTimeoutError::Timeout) => return self.finish_file_load(Duration::ZERO),
-            Err(mpsc::RecvTimeoutError::Disconnected) => self.preview_dirty = true,
+            CommitBatch::First(commits) | CommitBatch::Complete(commits) => self.remap_after_reload(commits),
         }
-        self.load_rx = None;
         true
     }
 
@@ -326,7 +395,7 @@ impl GitModeState {
     }
 
     pub(crate) fn loading(&self) -> bool {
-        self.load_rx.is_some() || !self.files_loading.is_empty() || self.working_preview_requested.is_some()
+        self.pending_spawn || self.load_rx.is_some() || !self.files_loading.is_empty() || self.working_preview_requested.is_some()
     }
 
     fn remap_after_reload(&mut self, commits: Vec<Commit>) {
@@ -681,6 +750,26 @@ mod tests {
             added: 1,
             removed: 1,
         }
+    }
+
+    #[test]
+    fn switching_worktrees_invalidates_history_even_after_returning_to_the_same_path() {
+        let mut state = GitModeState::default();
+        state.open(Path::new("one"));
+        let tx = state.begin_load();
+        state.close();
+        state.open(Path::new("two"));
+        tx.send(CommitBatch::First(vec![commit(oid(1))])).unwrap();
+        assert!(state.finish_load(Duration::ZERO));
+        assert!(!state.ready_for_load() && state.commits.is_empty());
+        state.open(Path::new("one"));
+        tx.send(CommitBatch::Remaining(vec![commit(oid(2))])).unwrap();
+        assert!(state.finish_load(Duration::ZERO));
+        assert!(state.ready_for_load() && state.rows.is_empty());
+        let fresh = state.begin_load();
+        fresh.send(CommitBatch::Complete(vec![commit(oid(3))])).unwrap();
+        assert!(state.finish_load(Duration::ZERO));
+        assert_eq!(state.selection_identity(), Some(RowIdentity::Commit(oid(3))));
     }
 
     #[test]

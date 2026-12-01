@@ -7,8 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::git::{load_commits, run_git_switch, SyncMode, SyncResult};
-use crate::git_mode::GIT_MODE_COMMIT_LIMIT;
+use crate::git::{run_git_switch, SyncMode, SyncResult};
 use crate::img::terminal::PickerProbe;
 use crate::watcher::{FsRefresh, Watchers};
 use crate::{advance_hl, draw, input, platform_opener, spawn_detached, App};
@@ -118,6 +117,16 @@ pub(crate) fn run(
             });
             app.search.spawn(app.cwd.clone(), watched);
         }
+        // Walk history while the UI paints the cached rows and their preview.
+        if app.git_mode.ready_for_load() {
+            if let Some(root) = app.git.repo_root.clone() {
+                let initial = app.git_mode.commits.is_empty();
+                let tx = app.git_mode.begin_load();
+                std::thread::spawn(move || crate::git_mode::load_history(&root, initial, tx));
+            } else {
+                app.git_mode.pending_spawn = false;
+            }
+        }
         // Coalesced git-mode preview rebuild: navigation marks the preview
         // dirty and it is rebuilt once here, just before drawing — a burst
         // of queued key repeats costs one diff, not one per key.
@@ -209,20 +218,6 @@ pub(crate) fn run(
             continue; // redraw to show spinner immediately
         }
 
-        // Git mode: spawn commit loader after the first draw has shown the spinner.
-        if app.git_mode.pending_spawn {
-            if let Some(root) = app.git.repo_root.clone() {
-                let tx = app.git_mode.begin_load();
-                std::thread::spawn(move || {
-                    let commits = load_commits(&root, GIT_MODE_COMMIT_LIMIT);
-                    let _ = tx.send(commits);
-                });
-                continue; // redraw to show spinner
-            } else {
-                app.git_mode.pending_spawn = false;
-            }
-        }
-
         // Git mode: spawn one commit file-list loader after the expansion's
         // loading state has drawn. The worker owns its libgit2 handle; queued
         // expansions start on later outer iterations.
@@ -249,7 +244,7 @@ pub(crate) fn run(
         // Background git-status scan: spawn after a draw, like the other workers.
         if app.git_status_spawn && !app.git_status_loading {
             app.spawn_git_status();
-            if !app.preview.nav_dirty {
+            if !app.git_mode.active && !app.preview.nav_dirty {
                 continue; // redraw (the header shows the scan spinner)
             }
         }
@@ -267,7 +262,8 @@ pub(crate) fn run(
             // the *visible* window still owes highlighting; once it's done we fall
             // back to the idle timeout and only resume when the user scrolls.
             let hl_target = app.preview.scroll + app.preview.page_height();
-            let needs_highlight = !app.search.active && app.preview.highlight_pending_for(hl_target);
+            let needs_highlight = !app.search.active && !app.git_mode.prioritize_history()
+                && app.preview.highlight_pending_for(hl_target);
             // Same window gating for undecoded images (pane image or visible
             // diff image blocks) — they ride the identical idle fast path.
             let needs_image = !app.search.active && app.preview.image_pending_for(hl_target);

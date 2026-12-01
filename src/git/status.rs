@@ -45,6 +45,8 @@ pub struct GitState {
     pub branch: Option<String>,
     pub ahead_behind: Option<(usize, usize)>,
     pub repo_root: Option<PathBuf>,
+    /// Recent rows from the background scan, ready for the first log open.
+    pub first_commits: Vec<super::log::Commit>,
     /// In-progress repository operation badge ("MERGING", "REBASING 2/5",
     /// "CHERRY-PICKING", "REVERTING", "BISECTING", "AM"). None when clean.
     pub op: Option<String>,
@@ -66,7 +68,7 @@ impl GitState {
         Self::read(repo, true)
     }
 
-    fn read(repo: &git2::Repository, tracking_counts: bool) -> Self {
+    fn read(repo: &git2::Repository, full: bool) -> Self {
         let mut state = GitState {
             repo_root: repo.workdir().map(|p| p.to_path_buf()),
             op: op_badge(repo),
@@ -85,6 +87,9 @@ impl GitState {
             }
             Err(_) => return state,
         };
+        if full && let Ok(tip) = head.peel_to_commit() {
+            state.first_commits = super::log::first_screen(tip);
+        }
         if repo.head_detached().unwrap_or(false) {
             state.branch = head.target().map(|oid| {
                 let hex = oid.to_string();
@@ -94,7 +99,7 @@ impl GitState {
         }
         state.branch = head.shorthand().ok().map(str::to_owned);
 
-        if tracking_counts && let (Some(local_oid), Some(branch)) = (head.target(), state.branch.as_deref()) {
+        if full && let (Some(local_oid), Some(branch)) = (head.target(), state.branch.as_deref()) {
             let tracking_ref = if super::sync::configured_upstream(repo, branch).is_some() {
                 repo.branch_upstream_name(head.name().unwrap_or("")).ok()
                     .and_then(|name| name.as_str().ok().map(str::to_owned))
@@ -176,10 +181,9 @@ pub struct GitStatusResult {
     pub untracked_dirs: HashSet<String>,
     pub unstaged_stats: HashMap<String, (usize, usize)>,
     pub staged_files: Vec<crate::tree::StagedFile>,
-    /// Git mode's staged/unstaged pseudo-commit file lists, computed only when
-    /// requested (git mode active at scan time). The same two walks produce the
-    /// per-file `+N -M` stat maps (see `scan_status_with_repo`), and riding
-    /// along here keeps those walks off the UI thread for every refresh.
+    /// Complete repository-wide file lists for the log. A browser scan at the
+    /// worktree root can supply these from its existing stats walks when all
+    /// untracked files were reported individually.
     pub working: Option<(Vec<CommitFile>, Vec<CommitFile>)>,
 }
 
@@ -285,12 +289,21 @@ pub fn scan_status_with_repo(
     let mut status_map: HashMap<String, GitFileStatus> = HashMap::new();
     let mut staged_map: HashMap<String, GitFileStatus> = HashMap::new();
     let mut untracked_dirs: HashSet<String> = HashSet::new();
+    // Status can combine deltas for conflicts, renames and type changes.
+    // Let the log's full diff walks enumerate both sides in those cases.
+    let ordinary = git2::Status::INDEX_NEW | git2::Status::INDEX_MODIFIED | git2::Status::INDEX_DELETED
+        | git2::Status::WT_NEW | git2::Status::WT_MODIFIED | git2::Status::WT_DELETED | git2::Status::IGNORED;
+    let mut can_seed_log = !include_working && rel_prefix.is_empty();
     for entry in statuses.iter() {
         let path = match entry.path() {
             Ok(p) => p.to_owned(),
-            Err(_) => continue,
+            Err(_) => {
+                can_seed_log = false;
+                continue;
+            }
         };
         let s = entry.status();
+        can_seed_log &= ordinary.contains(s);
 
         // Staged (index-vs-HEAD) statuses. A typechange (file ↔ symlink) is
         // content-wise a modification.
@@ -417,6 +430,18 @@ pub fn scan_status_with_repo(
         }
     }
 
+    if can_seed_log && untracked_dirs.is_empty() {
+        let mut staged: Vec<_> = staged_files.iter().map(|(path, status, counts)| {
+            CommitFile::new(path.clone(), *status, *counts)
+        }).collect();
+        let mut unstaged: Vec<_> = status_map.iter().filter(|(_, status)| **status != GitFileStatus::Ignored)
+            .map(|(path, status)| {
+                CommitFile::new(path.clone(), *status, result.unstaged_stats.get(path).copied())
+            }).collect();
+        staged.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+        unstaged.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+        result.working = Some((staged, unstaged));
+    }
     result.status_map = status_map;
     result.dir_counts = dir_counts;
     result.ignored_dirs = ignored_dirs;
@@ -570,6 +595,7 @@ mod tests {
             .collect();
 
         assert_eq!(untracked, vec!["newdir"]);
+        assert!(result.working.is_none(), "the collapsed directory needs a full file listing");
         assert_eq!(result.untracked_dirs, HashSet::from(["newdir".to_owned()]));
         assert_eq!(
             result.dir_counts.get("newdir").and_then(|c| c.get(&GitFileStatus::Untracked)),
@@ -626,6 +652,7 @@ mod tests {
         let repo = git2::Repository::discover(&root).unwrap();
         let with_working = scan_status_with_repo(&repo, root.to_path_buf(), true);
         let plain = scan_status_with_repo(&repo, root.to_path_buf(), false);
+        assert_eq!(plain.working, with_working.working);
 
         let derived = with_working.unstaged_stats.clone();
         let standalone: HashMap<String, (usize, usize)> = plain
@@ -691,6 +718,7 @@ mod tests {
         let sub = root.join("sub");
         let with_working = scan_status_with_repo(&repo, sub.clone(), true);
         let plain = scan_status_with_repo(&repo, sub, false);
+        assert!(plain.working.is_none(), "a subtree cannot supply a repo-wide listing");
 
         let derived = with_working.unstaged_stats.clone();
         let standalone: HashMap<String, (usize, usize)> = plain

@@ -23,12 +23,19 @@ pub struct Commit {
     pub relative: String,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CommitFile {
     pub rel_path: String,
     pub status: GitFileStatus,
     pub added: usize,
     pub removed: usize,
+}
+
+impl CommitFile {
+    pub(super) fn new(rel_path: String, status: GitFileStatus, counts: Option<(usize, usize)>) -> Self {
+        let (added, removed) = counts.unwrap_or_default();
+        Self { rel_path, status, added, removed }
+    }
 }
 
 /// Look for the ancestor where all sides of a merge rejoin. Limit the probe
@@ -75,20 +82,37 @@ impl Commit {
     }
 }
 
+// Four two-line commits fill the log's eight-line list pane.
+pub(crate) const FIRST_SCREEN_COMMITS: usize = 4;
+
+/// These rows have a known topological order without walking any branches.
+/// A merge is included as the last row until the history worker orders its parents.
+pub(super) fn first_screen(mut head: git2::Commit<'_>) -> Vec<Commit> {
+    let now = chrono_now();
+    let mut rows = Vec::with_capacity(FIRST_SCREEN_COMMITS);
+    loop {
+        rows.push(Commit::from_git(&head, now));
+        if rows.len() == FIRST_SCREEN_COMMITS || head.parent_count() != 1 { break; }
+        let Ok(parent) = head.parent(0) else { break };
+        head = parent;
+    }
+    rows
+}
+
 /// Read the first page from one snapshot of HEAD. On a linear stretch there
 /// is only one possible next commit. At a merge, let libgit2 order the
 /// branches by topology and time, including ties and skewed timestamps.
-pub fn load_commits(repo_root: &Path, max: usize) -> Vec<Commit> {
-    let Ok(repo) = Repository::open(repo_root) else { return Vec::new() };
-    let Ok(head) = repo.head().and_then(|r| r.peel_to_commit()) else { return Vec::new() };
+pub(crate) fn visit_commits(repo_root: &Path, max: usize, mut visit: impl FnMut(Commit)) {
+    let Ok(repo) = Repository::open(repo_root) else { return };
+    let Ok(head) = repo.head().and_then(|r| r.peel_to_commit()) else { return };
     let mut next = head.id();
     let now = chrono_now();
-    let mut out = Vec::with_capacity(max);
-    while out.len() < max {
+    let mut remaining = max;
+    while remaining > 0 {
         let Ok(commit) = repo.find_commit(next) else { break };
-        let remaining = max - out.len();
         if commit.parent_count() <= 1 || remaining == 1 {
-            out.push(Commit::from_git(&commit, now));
+            visit(Commit::from_git(&commit, now));
+            remaining -= 1;
             let Ok(parent) = commit.parent_id(0) else { break };
             next = parent;
             continue;
@@ -105,15 +129,15 @@ pub fn load_commits(repo_root: &Path, max: usize) -> Vec<Commit> {
             break;
         }
         for result in walk.take(remaining) {
-            let Ok(oid) = result else { return out };
+            let Ok(oid) = result else { return };
             if let Ok(c) = repo.find_commit(oid) {
-                out.push(Commit::from_git(&c, now));
+                visit(Commit::from_git(&c, now));
+                remaining -= 1;
             }
         }
         let Some(base) = base else { break };
         next = base;
     }
-    out
 }
 
 /// Commit tree + first-parent tree, the two sides every per-commit diff uses.
@@ -127,6 +151,47 @@ fn commit_trees<'r>(
     Some((tree, parent_tree))
 }
 
+/// libgit2's tree diff visits the contents of identical directories. A small
+/// root can cheaply tell it which paths to visit for both hunks and file stats.
+fn scope_to_changed_roots(opts: &mut DiffOptions, old: &git2::Tree, new: &git2::Tree) {
+    // Bound both the extra root lookups and libgit2's pathspec list.
+    if old.len().max(new.len()) > 64 { return; }
+    let mut paths = Vec::new();
+    let mut skipped_dir = false;
+    for entry in new.iter() {
+        let unchanged = old.get_name_bytes(entry.name_bytes()).is_some_and(|before| {
+            before.id() == entry.id() && before.filemode_raw() == entry.filemode_raw()
+        });
+        if unchanged {
+            skipped_dir |= entry.kind() == Some(git2::ObjectType::Tree);
+        } else {
+            paths.push(entry.name_bytes().to_vec());
+        }
+    }
+    if !skipped_dir { return; }
+    for entry in old.iter() {
+        if new.get_name_bytes(entry.name_bytes()).is_none() {
+            paths.push(entry.name_bytes().to_vec());
+        }
+    }
+    // libgit2 can still parse directory and gitlink names as patterns.
+    // Keep its unrestricted walk for such names.
+    if paths.iter().flatten().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(b)) {
+        opts.disable_pathspec_match(true);
+        for path in paths { opts.pathspec(path); }
+    }
+}
+
+fn commit_diff<'r>(
+    repo: &'r Repository, parent: Option<&git2::Tree>, tree: &git2::Tree, mut opts: DiffOptions,
+) -> Option<git2::Diff<'r>> {
+    if let Some(old) = parent {
+        if old.id() == tree.id() { return None; }
+        scope_to_changed_roots(&mut opts, old, tree);
+    }
+    repo.diff_tree_to_tree(parent, Some(tree), Some(&mut opts)).ok()
+}
+
 /// Enumerate files changed by this commit (vs its first parent). Returns
 /// paths relative to the repo root, along with status + per-file diff stats.
 pub fn load_commit_files(repo: &Repository, commit_oid: Oid) -> Vec<CommitFile> {
@@ -138,11 +203,8 @@ pub fn load_commit_files(repo: &Repository, commit_oid: Oid) -> Vec<CommitFile> 
     // Only +/- lines are counted; context lines would just burn callbacks.
     opts.context_lines(0);
     opts.max_size(DIFF_MAX_BYTES as i64);
-    let diff = match repo.diff_tree_to_tree(parent_tree.as_ref(), Some(&tree), Some(&mut opts)) {
-        Ok(d) => d,
-        Err(_) => return Vec::new(),
-    };
-    collect_diff_files(&diff)
+    commit_diff(repo, parent_tree.as_ref(), &tree, opts)
+        .map(|diff| collect_diff_files(&diff)).unwrap_or_default()
 }
 
 /// Map a libgit2 delta status to our `GitFileStatus` vocabulary.
@@ -197,8 +259,7 @@ fn collect_diff_files(diff: &git2::Diff) -> Vec<CommitFile> {
     let mut files = Vec::new();
     for_each_diff_file(diff, |rel_path, status, counts| {
         if !rel_path.is_empty() {
-            let (added, removed) = counts.unwrap_or_default();
-            files.push(CommitFile { rel_path, status: delta_to_status(status), added, removed });
+            files.push(CommitFile::new(rel_path, delta_to_status(status), counts));
         }
     });
     files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
@@ -238,9 +299,7 @@ pub fn load_commit_full_diff(repo: &Repository, commit_oid: Oid) -> Option<DiffL
     // its delta; the header's `+N -M` stats are counted from the per-file diff
     // `build_combined_diff` already builds, so no extra line-counting pass
     // (`load_commit_files`) is needed here.
-    let diff = repo
-        .diff_tree_to_tree(parent_tree.as_ref(), Some(&tree), None)
-        .ok()?;
+    let diff = commit_diff(repo, parent_tree.as_ref(), &tree, DiffOptions::new())?;
     let mut files: Vec<(String, GitFileStatus)> = diff
         .deltas()
         .filter_map(|d| {
@@ -584,6 +643,38 @@ mod tests {
     use super::*;
     use crate::test_support::TestDir;
 
+    fn load_commits(root: &Path, max: usize) -> Vec<Commit> {
+        let mut commits = Vec::new();
+        visit_commits(root, max, |c| commits.push(c));
+        commits
+    }
+
+    #[test]
+    fn scoped_commit_diffs_match_unrestricted_tree_diffs() {
+        let dir = TestDir::new();
+        let repo = Repository::init(&dir).unwrap();
+        let blob = repo.blob(b"content\n").unwrap();
+        let tree = |entries: &[(&str, Oid, i32)]| {
+            let mut builder = repo.treebuilder(None).unwrap();
+            for &(name, id, mode) in entries { builder.insert(name, id, mode).unwrap(); }
+            repo.find_tree(builder.write().unwrap()).unwrap()
+        };
+        let nested = tree(&[("a", blob, 0o100644)]);
+        let changed = tree(&[("b", blob, 0o100644)]);
+        for dirname in ["src", "!src[*]"] {
+            let old = tree(&[("stable", nested.id(), 0o040000), (dirname, nested.id(), 0o040000),
+                ("deleted", blob, 0o100644), ("script", blob, 0o100644), ("swap", blob, 0o100644)]);
+            let new = tree(&[("stable", nested.id(), 0o040000), (dirname, changed.id(), 0o040000),
+                ("added", blob, 0o100644), ("script", blob, 0o100755), ("swap", nested.id(), 0o040000)]);
+            for (from, to) in [(&old, &new), (&new, &old)] {
+                let expected = repo.diff_tree_to_tree(Some(from), Some(to), None).unwrap();
+                let actual = commit_diff(&repo, Some(from), to, DiffOptions::new()).unwrap();
+                assert_eq!(collect_diff_files(&actual), collect_diff_files(&expected));
+            }
+            assert!(commit_diff(&repo, Some(&new), &new, DiffOptions::new()).is_none());
+        }
+    }
+
     #[test]
     fn history_pages_match_the_full_topological_walk() {
         let dir = TestDir::new();
@@ -615,6 +706,8 @@ mod tests {
             walk.set_sorting(git2::Sort::TIME | git2::Sort::TOPOLOGICAL).unwrap();
             walk.push(tip).unwrap();
             let expected: Vec<_> = walk.collect::<Result<_, _>>().unwrap();
+            let first = first_screen(repo.find_commit(tip).unwrap());
+            assert_eq!(first.iter().map(|c| c.oid).collect::<Vec<_>>(), expected[..first.len()]);
             for limit in 0..=expected.len() + 1 {
                 let page = load_commits(&dir, limit);
                 let actual: Vec<_> = page.iter().map(|c| c.oid).collect();

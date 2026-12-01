@@ -510,6 +510,8 @@ fn git_log_reuses_only_current_working_file_diffs() {
     app.update_preview_auto();
     assert_eq!(app.preview.diff.hunks.len(), 1);
     app.enter_git_mode();
+    // The browser scan covered only nested/. Complete the log's repo-wide scan.
+    app.load_git_status();
     for staged in [false, true] {
         let header = app.git_mode.working_header_index(staged).unwrap();
         app.git_mode.state.select(Some(header));
@@ -875,6 +877,7 @@ fn refresh_deleted_file_diff_stays_selected_during_background_scan() {
 #[test]
 fn refresh_working_file_keeps_scroll_and_boundary_navigation_is_a_noop() {
     let (f, mut app, changed) = refresh_fixture();
+    app.git.first_commits.clear(); // Exercise the file boundary before history arrives.
     app.enter_git_mode();
     app.git_mode.unstaged.as_mut().unwrap().expanded = true;
     app.git_mode.rebuild_rows();
