@@ -401,7 +401,7 @@ fn draw_commit_list(f: &mut Frame, area: Rect, app: &mut App) {
     if app.git_mode.wheel_selection != selected_idx {
         app.git_mode.wheel_selection = None;
     }
-    let offset = app.git_mode.list_scroll_offset(height);
+    let offset = app.git_mode.list_scroll_offset();
     *app.git_mode.state.offset_mut() = offset;
 
     let mut items: Vec<ListItem> = Vec::new();
@@ -410,22 +410,21 @@ fn draw_commit_list(f: &mut Frame, area: Rect, app: &mut App) {
         if used >= height {
             break;
         }
-        used += app.git_mode.row_height(i) as usize;
         let is_sel = Some(i) == selected_idx;
         let item = match &app.git_mode.rows[i] {
             GitRow::Working { staged } => {
                 render_working_row(app.git_mode.working_node(*staged), *staged, is_sel)
             }
-            GitRow::WorkingFile { entry, .. } => render_file_row(entry, is_sel, list_w),
             GitRow::Commit { ci } => {
                 let c = &app.git_mode.commits[*ci];
                 let expanded = app.git_mode.expanded.get(*ci).copied().unwrap_or(false);
                 render_commit_row(c, expanded, is_sel)
             }
-            GitRow::File { entry, .. } => {
+            GitRow::WorkingFile { entry, .. } | GitRow::File { entry, .. } => {
                 render_file_row(entry, is_sel, list_w)
             }
         };
+        used += item.height();
         items.push(item);
     }
 

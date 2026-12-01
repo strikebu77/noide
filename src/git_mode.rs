@@ -7,6 +7,7 @@ use crate::git::diff::DiffLoadResult;
 use crate::git::log::{Commit, CommitFile};
 use crate::git::GitFileStatus;
 use crate::tree::Entry;
+use crate::ui::helpers::{list_row_at_line, max_list_offset, wrapped_scroll_offset};
 
 /// Number of commits to load initially. Plenty for real-world sessions and
 /// still cheap on big histories — commits are only peeked, not diffed.
@@ -599,95 +600,30 @@ impl GitModeState {
     /// the row index it lands on, accounting for the current scroll offset and
     /// the per-row heights. None if the click is past the last row.
     pub(crate) fn row_at_line(&self, line: usize) -> Option<usize> {
-        let mut acc = 0usize;
-        for i in self.state.offset()..self.rows.len() {
-            acc += self.row_height(i) as usize;
-            if line < acc {
-                return Some(i);
-            }
-        }
-        None
+        list_row_at_line(self.state.offset()..self.rows.len(), line, |i| {
+            self.row_height(i) as usize
+        })
     }
 
-    /// Largest scroll offset that still fills the viewport from the bottom —
-    /// scrolling past it would leave blank rows below the last commit.
     pub(crate) fn max_scroll_offset(&self) -> usize {
-        let vh = self.list_rect.height as usize;
-        if vh == 0 {
-            return 0;
-        }
-        let mut acc = 0usize;
-        for i in (0..self.rows.len()).rev() {
-            acc += self.row_height(i) as usize;
-            if acc >= vh {
-                return i;
-            }
-        }
-        0
+        max_list_offset(self.rows.len(), self.list_rect.height as usize, |i| {
+            self.row_height(i) as usize
+        })
     }
 
-    /// Scroll offset (index of the first rendered row) keeping the selection
-    /// visible with up to 3 rows of padding (clamped to what the window can
-    /// afford around the cursor), honouring the variable per-row heights.
-    /// The git-mode mirror of `ui/helpers::list_scroll_offset` — it lets
-    /// `draw_commit_list` build only the on-screen rows instead of one
-    /// `ListItem` per commit per frame, and is written back into `state` so
-    /// mouse hit-testing (`row_at_line`) keeps lining up.
-    pub(crate) fn list_scroll_offset(&self, height: usize) -> usize {
-        let total = self.rows.len();
-        if total == 0 || height == 0 {
-            return 0;
+    pub(crate) fn list_scroll_offset(&self) -> usize {
+        let offset = self.state.offset();
+        let selected = self.state.selected();
+        if self.wheel_selection.is_some() && self.wheel_selection == selected {
+            return offset.min(self.max_scroll_offset());
         }
-        if self.wheel_selection.is_some() && self.wheel_selection == self.state.selected() {
-            return self.state.offset().min(self.max_scroll_offset());
-        }
-        let sel = self.state.selected().unwrap_or(0).min(total - 1);
-        // Padding can't exceed the room around the cursor in the window —
-        // the variable-height mirror of the `pad ≤ (height-1)/2` clamp in
-        // `ui/helpers::list_scroll_offset`. Without it, a short viewport
-        // (the stacked layout's 8-line list holds four 2-line commit rows)
-        // makes the padded target eat the whole window, pinning the cursor
-        // to the top edge on every Down step (bottom edge on Up).
-        let mut pad = 3usize;
-        while pad > 0 {
-            let lines: usize = (sel.saturating_sub(pad)..=(sel + pad).min(total - 1))
-                .map(|i| self.row_height(i) as usize)
-                .sum();
-            if lines <= height {
-                break;
-            }
-            pad -= 1;
-        }
-        let max_offset = self.max_scroll_offset();
-        let mut offset = self.state.offset().min(max_offset);
-        // Pull the window up if the cursor is at/above the top padding band.
-        if sel < offset.saturating_add(pad) {
-            offset = sel.saturating_sub(pad);
-        }
-        // Push the window down until the padded target row fits fully on
-        // screen: `fit_from` is the smallest offset from which rows
-        // `fit_from..=target` all fit within `height` terminal lines.
-        let target = (sel + pad).min(total - 1);
-        let mut acc = 0usize;
-        let mut fit_from = target;
-        for i in (0..=target).rev() {
-            acc += self.row_height(i) as usize;
-            if acc > height {
-                break;
-            }
-            fit_from = i;
-        }
-        // `fit_from` (the selected row must be fully visible) outranks
-        // `max_offset` (don't scroll past the point that fills the viewport
-        // from the bottom). A short trailing row — a 1-line file row under an
-        // expanded last commit, or an odd viewport height that the 2-line
-        // commit rows can't tile — makes `fit_from` exceed `max_offset`, and
-        // clamping down to `max_offset` would push the selected row back off
-        // the bottom edge (hidden, or clipped to one line). Raise the cap to
-        // `fit_from` in that case; a blank tail line is the right trade for a
-        // visible cursor. When they don't conflict (`fit_from <= max_offset`)
-        // this is exactly `.min(max_offset)`.
-        offset.max(fit_from).min(max_offset.max(fit_from))
+        wrapped_scroll_offset(
+            offset,
+            selected.unwrap_or(0),
+            self.rows.len(),
+            self.list_rect.height as usize,
+            |i| self.row_height(i) as usize,
+        )
     }
 
     /// Number of rows that fit in the viewport at the current offset — the

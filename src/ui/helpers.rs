@@ -121,6 +121,22 @@ pub(crate) fn list_scroll_offset(
     offset.min(max_offset)
 }
 
+/// Find the item under a terminal line, starting at the first displayed item.
+pub(crate) fn list_row_at_line(
+    rows: std::ops::Range<usize>,
+    line: usize,
+    mut row_height: impl FnMut(usize) -> usize,
+) -> Option<usize> {
+    let mut bottom = 0;
+    for i in rows {
+        bottom += row_height(i);
+        if line < bottom {
+            return Some(i);
+        }
+    }
+    None
+}
+
 /// Last viewport start that fills the available height.
 pub(crate) fn max_list_offset(total: usize, height: usize, row_height: impl Fn(usize) -> usize) -> usize {
     if height == 0 { return 0; }
@@ -137,28 +153,34 @@ pub(crate) fn wrapped_scroll_offset(
     prev: usize, selected: usize, total: usize, height: usize,
     row_height: impl Fn(usize) -> usize,
 ) -> usize {
-    if total == 0 || height == 0 { return 0; }
-    let selected = selected.min(total - 1);
-    let mut pad = 3;
-    while pad > 0 && (selected.saturating_sub(pad)..=(selected + pad).min(total - 1))
-        .map(&row_height).sum::<usize>() > height { pad -= 1; }
-    let mut max_offset = 0;
-    let mut used = 0;
-    for i in (0..total).rev() {
-        used += row_height(i);
-        if used >= height { max_offset = i; break; }
+    if total == 0 || height == 0 {
+        return 0;
     }
-    let mut offset = prev.min(max_offset);
-    if selected < offset + pad { offset = selected.saturating_sub(pad); }
+    let selected = selected.min(total - 1);
+    // Keep up to three items of padding on either side when they fit.
+    let mut pad = 3;
+    while pad > 0 {
+        let around_selection = selected.saturating_sub(pad)..=(selected + pad).min(total - 1);
+        if around_selection.map(&row_height).sum::<usize>() <= height {
+            break;
+        }
+        pad -= 1;
+    }
+
+    let max_offset = max_list_offset(total, height, &row_height);
+    let offset = prev.min(max_offset).min(selected.saturating_sub(pad));
     let target = (selected + pad).min(total - 1);
     let mut fit_from = target;
-    used = 0;
+    let mut used = 0;
     for i in (0..=target).rev() {
         used += row_height(i);
-        if used > height { break; }
+        if used > height {
+            break;
+        }
         fit_from = i;
     }
-    offset.max(fit_from).min(max_offset.max(fit_from))
+    // A partially fitting row at the bottom can require scrolling beyond max_offset.
+    offset.max(fit_from)
 }
 
 /// Wrap styled graphemes without losing spaces, Unicode clusters or highlights.

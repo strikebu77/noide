@@ -110,10 +110,7 @@ pub(crate) fn row_height(app: &App, idx: usize) -> usize {
 }
 
 pub(crate) fn row_at_line(app: &App, line: usize) -> Option<usize> {
-    let mut used = 0;
-    for i in app.state.offset()..app.total_list_len() {
-        used += row_height(app, i);
-        if line < used { return Some(i); }
-    }
-    None
+    super::helpers::list_row_at_line(app.state.offset()..app.total_list_len(), line, |i| {
+        row_height(app, i)
+    })
 }

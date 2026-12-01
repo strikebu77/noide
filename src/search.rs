@@ -343,12 +343,9 @@ impl SearchState {
     }
 
     pub(crate) fn row_at_line(&mut self, line: usize) -> Option<usize> {
-        let mut used = 0;
-        for i in self.scroll..self.results.len() {
-            used += self.result_height(i);
-            if line < used { return Some(i); }
-        }
-        None
+        crate::ui::helpers::list_row_at_line(self.scroll..self.results.len(), line, |i| {
+            self.result_height(i)
+        })
     }
 
     pub(crate) fn max_scroll(&mut self) -> usize {
