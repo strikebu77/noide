@@ -114,22 +114,6 @@ pub fn run_git_on_file(app: &mut App, args: &[&str], rel_path: &Path, reselect_t
     success
 }
 
-pub fn stage_file(app: &mut App) -> bool {
-    let rel = match app.selected_entry() {
-        Some(e) => e.path.clone(),
-        None => return false,
-    };
-    run_git_on_file(app, &["add", "--"], &rel, true)
-}
-
-pub fn unstage_file(app: &mut App) -> bool {
-    let rel = match app.selected_entry() {
-        Some(e) => e.path.clone(),
-        None => return false,
-    };
-    run_git_on_file(app, &["reset", "HEAD", "--"], &rel, false)
-}
-
 pub fn discard_file(app: &mut App, rel_path: &Path, was_staged: bool) {
     if was_staged {
         run_git_on_file(app, &["checkout", "HEAD", "--"], rel_path, false);

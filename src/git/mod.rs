@@ -17,6 +17,18 @@ pub(crate) enum DiffBytes {
 }
 
 impl DiffBytes {
+    fn retained_bytes(&self) -> usize {
+        match self { Self::Bytes(b) => b.capacity(), _ => 0 }
+    }
+
+    fn placeholder(&self, new: &Self, size_message: &str) -> Option<diff::DiffViewLine> {
+        match (self, new) {
+            (Self::Binary, _) | (_, Self::Binary) => Some(diff::binary_line(self.is_absent(), new.is_absent())),
+            (Self::TooLarge, _) | (_, Self::TooLarge) => Some(diff::placeholder_line(size_message)),
+            _ => None,
+        }
+    }
+
     pub(crate) fn is_absent(&self) -> bool {
         matches!(self, Self::Absent)
     }

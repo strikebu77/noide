@@ -11,7 +11,7 @@ use ratatui::{
     Terminal,
 };
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     env, fs,
     io::{self, stdout, BufWriter, Read, Write},
     path::{Path, PathBuf},
@@ -45,8 +45,8 @@ use util::{platform_opener, spawn_detached, visual_row_count};
 use git::sync::SyncRequest;
 use git::{DiffViewLine, GitFileStatus, GitState, HunkPatch};
 use preview::PreviewState;
-use tree::{Entry, build_staged_tree, collapse_tree, read_dir_entries, staged_dir_children};
-use ui::{fill_bg, footer_hints, put_str, render_hline, split_list_preview, VLine};
+use tree::{Entry, collapse_tree, read_dir_entries, staged_tree};
+use ui::{fill_bg, footer_hints, render_hline, split_list_preview, VLine};
 
 /// Mouse capture enabling exactly the modes noide uses — click (`?1000h`),
 /// button-drag for text selection (`?1002h`), and extended coordinates
@@ -174,32 +174,40 @@ pub(crate) struct HlState {
     pub(crate) next_line: usize,
 }
 
-/// One file's highlight state inside a diff view — a single-file diff has one
-/// segment spanning the whole view, a combined commit diff has one per file
-/// (each possibly a different language). Holds the file's full old/new text and
-/// the incrementally-built per-line highlight spans, plus the `[view_start,
-/// view_end)` range of `DiffState::view` rows it owns. Syntect state is set up
-/// lazily (`hl_inited`) the first time the file scrolls on screen, so a commit
-/// touching 200 files only pays to highlight the handful actually viewed.
+#[derive(Default)]
+pub(crate) struct HighlightSide {
+    content: Arc<str>,
+    spans: Vec<Vec<(String, Style)>>,
+    state: Option<HlState>,
+}
+
+/// Per-file highlighters are initialized when their diff segment first appears.
 pub(crate) struct DiffSeg {
     pub(crate) view_start: usize,
     pub(crate) view_end: usize,
-    /// Filename for syntax detection (basename extracted by `init_hl_state`).
     pub(crate) name: String,
-    pub(crate) content_old: Arc<str>,
-    pub(crate) content_new: Arc<str>,
+    old: HighlightSide,
+    new: HighlightSide,
     /// Survives freeing the source text after highlighting reaches EOF.
-    pub(crate) source_keys: (u64, u64),
-    pub(crate) hl_old: Vec<Vec<(String, Style)>>,
-    pub(crate) hl_new: Vec<Vec<(String, Style)>>,
-    pub(crate) hl_state_old: Option<HlState>,
-    pub(crate) hl_state_new: Option<HlState>,
-    /// Whether `hl_state_*` were set up. Tells "not yet touched" (still owes
-    /// highlighting) apart from "inited, no syntax" (plain text — nothing to do).
-    pub(crate) hl_inited: bool,
+    source_keys: (u64, u64),
+    hl_inited: bool,
 }
 
 impl DiffSeg {
+    fn init_highlighters(&mut self) {
+        let first = self.new.content.lines().next().or_else(|| self.old.content.lines().next());
+        self.old.state = init_hl_state(&self.name, first);
+        self.new.state = init_hl_state(&self.name, first);
+        self.hl_inited = true;
+    }
+
+    fn release_finished_text(&mut self) {
+        if self.old.state.is_none() && self.new.state.is_none() {
+            self.old.content = Arc::default();
+            self.new.content = Arc::default();
+        }
+    }
+
     /// Whether view row `i` falls inside this segment's range.
     fn covers(&self, i: usize) -> bool {
         i >= self.view_start && i < self.view_end
@@ -273,12 +281,8 @@ impl DiffState {
                 view_end: s.view_end,
                 name: s.name,
                 source_keys: s.source_keys,
-                content_old: s.content_old,
-                content_new: s.content_new,
-                hl_old: Vec::new(),
-                hl_new: Vec::new(),
-                hl_state_old: None,
-                hl_state_new: None,
+                old: HighlightSide { content: s.content_old, ..Default::default() },
+                new: HighlightSide { content: s.content_new, ..Default::default() },
                 hl_inited: false,
             })
             .collect();
@@ -306,16 +310,16 @@ impl DiffState {
             }
             if !s.hl_inited {
                 // Un-inited but holding text → still owes highlighting.
-                if !s.content_old.is_empty() || !s.content_new.is_empty() {
+                if !s.old.content.is_empty() || !s.new.content.is_empty() {
                     return true;
                 }
                 continue;
             }
             let (max_old, max_new) = self.visible_max_lines(s, scroll, clamped);
-            if preview::highlight_pending(&s.hl_state_old, max_old) {
+            if preview::highlight_pending(&s.old.state, max_old) {
                 return true;
             }
-            if preview::highlight_pending(&s.hl_state_new, max_new) {
+            if preview::highlight_pending(&s.new.state, max_new) {
                 return true;
             }
         }
@@ -364,54 +368,27 @@ impl DiffState {
                 continue; // file not in the visible window
             }
             if !self.segs[si].hl_inited {
-                self.init_segment(si);
+                self.segs[si].init_highlighters();
             }
             let (max_old, max_new) = self.visible_max_lines(&self.segs[si], scroll, clamped);
+            let seg = &mut self.segs[si];
             loop {
-                let seg = &mut self.segs[si];
-                let old_done = !preview::highlight_pending(&seg.hl_state_old, max_old);
-                let new_done = !preview::highlight_pending(&seg.hl_state_new, max_new);
-                if old_done && new_done {
+                let old_pending = preview::highlight_pending(&seg.old.state, max_old);
+                let new_pending = preview::highlight_pending(&seg.new.state, max_new);
+                if !old_pending && !new_pending {
                     break;
                 }
                 if std::time::Instant::now() >= deadline || !keep_going() {
                     return;
                 }
-                if !old_done {
-                    advance_hl(&seg.content_old, &mut seg.hl_state_old, &mut seg.hl_old);
-                }
-                if !new_done {
-                    advance_hl(&seg.content_new, &mut seg.hl_state_new, &mut seg.hl_new);
+                for (side, pending) in [(&mut seg.old, old_pending), (&mut seg.new, new_pending)] {
+                    if pending {
+                        advance_hl(&side.content, &mut side.state, &mut side.spans);
+                    }
                 }
             }
-            // Free the file's text once both sides hit EOF (state cleared). A
-            // partly-highlighted file keeps its content for the next scroll.
-            let seg = &mut self.segs[si];
-            if seg.hl_state_old.is_none() && seg.hl_state_new.is_none() {
-                seg.content_old = Arc::default();
-                seg.content_new = Arc::default();
-            }
+            seg.release_finished_text();
         }
-    }
-
-    /// Lazily set up segment `si`'s syntect highlighters from its filename and
-    /// first line. Idempotent — flips `hl_inited`.
-    fn init_segment(&mut self, si: usize) {
-        let first_owned: Option<String> = {
-            let seg = &self.segs[si];
-            seg.content_new
-                .lines()
-                .next()
-                .or_else(|| seg.content_old.lines().next())
-                .map(str::to_owned)
-        };
-        let name = self.segs[si].name.clone();
-        let st_old = init_hl_state(&name, first_owned.as_deref());
-        let st_new = init_hl_state(&name, first_owned.as_deref());
-        let seg = &mut self.segs[si];
-        seg.hl_state_old = st_old;
-        seg.hl_state_new = st_new;
-        seg.hl_inited = true;
     }
 }
 
@@ -524,26 +501,14 @@ impl PreviewCache {
     }
 }
 
-#[derive(Clone)]
-struct GitStatusReplyRx(
-    std::rc::Rc<std::sync::mpsc::Receiver<git::GitStatusResult>>,
-);
-
-impl GitStatusReplyRx {
-    fn try_recv(
-        &self,
-    ) -> Result<git::GitStatusResult, std::sync::mpsc::TryRecvError> {
-        self.0.try_recv()
-    }
-}
-
+#[derive(Default)]
 pub(crate) struct App {
     pub(crate) cwd: PathBuf,
     pub(crate) entries: Vec<Entry>,
     /// Staged files (index changes vs HEAD), displayed as a tree.
     pub(crate) staged_entries: Vec<Entry>,
     /// Flat list of staged file paths for tree reconstruction on expand.
-    pub(crate) staged_files: Vec<(String, GitFileStatus, Option<(usize, usize)>)>,
+    pub(crate) staged_files: Vec<tree::StagedFile>,
     pub(crate) state: ListState,
     /// Selection at the start of wheel scrolling; unchanged selection may stay offscreen.
     pub(crate) wheel_selection: Option<usize>,
@@ -591,11 +556,7 @@ pub(crate) struct App {
     pub(crate) git_status_loading: bool,
     pub(crate) git_status_spawn: bool,
     pub(crate) git_status_rescan: bool,
-    pub(crate) git_status_rx: Option<GitStatusReplyRx>,
-    status_worker_tx: Option<std::sync::mpsc::Sender<git::status::StatusRequest>>,
-    /// Retains the persistent worker's reply receiver while the existing drain
-    /// path takes `git_status_rx` back to `None` between scans.
-    status_worker_rx: Option<GitStatusReplyRx>,
+    status_worker: Option<git::status::StatusWorker>,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -775,34 +736,10 @@ impl App {
     fn start(path: PathBuf) -> Self {
         let mut app = App {
             cwd: path,
-            entries: Vec::new(),
-            staged_entries: Vec::new(),
-            staged_files: Vec::new(),
-            state: ListState::default(),
-            wheel_selection: None,
             preview: PreviewState::new(),
-            preview_cache: PreviewCache::default(),
-            diff_cache: git::cache::DiffCache::default(),
-            git: GitState::default(),
-            list_rect: Rect::default(),
-            hunk_button_rects: Vec::new(),
-            sel: SelectionState::default(),
-            dialog: DialogState::default(),
             sync: SyncState { auto_fetch_settings: git::autofetch::settings_file(), ..Default::default() },
-            switch: SwitchState::default(),
-            picker: picker::PickerState::default(),
-            exit: ExitState::default(),
-            search: search::SearchState::default(),
-            git_mode: git_mode::GitModeState::default(),
-            repo_cache: None,
-            img: img::ImgState::new(),
             force_full_redraw: true,
-            git_status_loading: false,
-            git_status_spawn: false,
-            git_status_rescan: false,
-            git_status_rx: None,
-            status_worker_tx: None,
-            status_worker_rx: None,
+            ..Default::default()
         };
         app.load_directory();
         app
@@ -854,9 +791,7 @@ impl App {
 
     /// Whether the current selection is on a staged entry (not header/border/spacer).
     pub(crate) fn in_staged_section(&self) -> bool {
-        let end = self.staged_entries_end();
-        if end == 0 { return false; }
-        self.state.selected().map_or(false, |i| i >= 1 && i < end)
+        self.state.selected().is_some_and(|i| (1..=self.staged_entries.len()).contains(&i))
     }
 
     /// Find a file's unified list index by rel_path, preferring `prefer_staged` section.
@@ -940,31 +875,20 @@ impl App {
 
     /// Get the currently selected entry (from staged or file list).
     pub(crate) fn selected_entry(&self) -> Option<&Entry> {
-        let i = self.state.selected()?;
-        let end = self.staged_entries_end();
-        let sv = self.staged_visual_len();
-        if end > 0 && i >= 1 && i < end {
-            self.staged_entries.get(i - 1)
-        } else if sv > 0 && i >= sv {
-            self.entries.get(i - sv)
-        } else if sv == 0 {
+        self.entry_at(self.state.selected()?)
+    }
+
+    fn entry_at(&self, index: usize) -> Option<&Entry> {
+        if let Some(i) = index.checked_sub(self.staged_visual_len()) {
             self.entries.get(i)
         } else {
-            None // on staged header, border, or spacer
+            self.staged_entries.get(index.checked_sub(1)?)
         }
     }
 
-    /// Get the index into self.entries for the current selection (None if in staged section).
     fn selected_file_index(&self) -> Option<usize> {
-        let i = self.state.selected()?;
-        let sv = self.staged_visual_len();
-        if sv > 0 {
-            if i >= sv { Some(i - sv) } else { None }
-        } else {
-            Some(i)
-        }
+        self.state.selected()?.checked_sub(self.staged_visual_len()).filter(|&i| i < self.entries.len())
     }
-
 
     // ── Directory loading & reload ──────────────────────────────
     fn load_dir(&mut self) {
@@ -1047,7 +971,7 @@ impl App {
         // complete the git-status step (async request or synchronous scan).
         self.full_or_scoped_reload(async_status, &refresh);
         if !deleted.is_empty() {
-            self.inject_deleted_entries(deleted.keys().cloned());
+            self.inject_deleted_entries(deleted.keys().map(String::as_str));
             for entry in &mut self.entries {
                 if entry.git_status == GitFileStatus::Deleted {
                     if let Some(stat) = deleted.get(&entry.rel_path) { entry.diff_stat = *stat; }
@@ -1094,191 +1018,71 @@ impl App {
         }
     }
 
-    /// The entry-list rebuild half of `reload_dir_inner`: the traditional full
-    /// rebuild (whole-cwd re-read + re-expand), or the scoped in-place rebuild
-    /// when the refresh carries a usable scope.
     fn full_or_scoped_reload(&mut self, async_status: bool, refresh: &watcher::FsRefresh) {
-        if let watcher::FsRefresh::Scoped { root, dirs } = refresh {
-            if *root == self.cwd {
-                match self.scoped_rebuild_entries(dirs) {
-                    Ok(()) => {
-                        if async_status {
-                            // Region rebuilds carried the surviving rows'
-                            // decoration in place; just arm the scan.
-                            self.request_git_status();
-                        } else {
-                            self.load_git_status();
-                        }
-                        return;
+        let scoped = matches!(refresh, watcher::FsRefresh::Scoped { root, dirs }
+            if *root == self.cwd && self.scoped_rebuild_entries(dirs).is_ok());
+        if !scoped {
+            let mut previous: HashMap<_, _> = std::mem::take(&mut self.entries).into_iter()
+                .map(|e| (e.path, (e.expanded, e.git_status, e.diff_stat, e.git_dir_summary)))
+                .collect();
+            self.populate_entries();
+            // Expanding a directory inserts its children immediately after it.
+            let mut i = 0;
+            while i < self.entries.len() {
+                let row = &mut self.entries[i];
+                if let Some((expanded, status, stat, summary)) = previous.remove(&row.path) {
+                    if async_status {
+                        row.git_status = status;
+                        row.diff_stat = stat;
+                        row.git_dir_summary = summary;
                     }
-                    Err(()) => {} // fall back to the full rebuild
+                    if expanded { self.expand_dir(i); }
                 }
+                i += 1;
             }
         }
-
-        // Collect expanded directory rel_paths (shallow-first order is preserved)
-        let expanded: Vec<PathBuf> = self
-            .entries
-            .iter()
-            .filter(|e| e.is_dir && e.expanded)
-            .map(|e| e.path.clone())
-            .collect();
-
-        // Snapshot the current git decoration before `populate_entries` wipes
-        // it (read_dir_entries returns every entry Clean / no stat / no summary).
-        // The async path re-applies it onto the rebuilt entries so the list
-        // keeps its badges between the dir re-read and the off-thread status
-        // scan landing — otherwise every file save blanks all git decoration
-        // for a frame and it visibly flickers back. Empty (and the carry-over
-        // skipped) on the synchronous path, which re-applies status this tick.
-        // The old entries are moved (populate_entries replaces them anyway),
-        // so a huge expanded tree doesn't clone every path + summary per save.
-        let prev_decoration: std::collections::HashMap<
-            PathBuf,
-            (GitFileStatus, Option<(u32, u32)>, Option<String>),
-        > = if async_status {
-            std::mem::take(&mut self.entries)
-                .into_iter()
-                .map(|e| (e.path, (e.git_status, e.diff_stat, e.git_dir_summary)))
-                .collect()
-        } else {
-            std::collections::HashMap::new()
-        };
-
-        self.populate_entries();
-
-        // Re-expand previously expanded directories
-        for rel in &expanded {
-            if let Some(idx) = self.entries.iter().position(|e| e.path == *rel && e.is_dir) {
-                self.expand_dir(idx);
-            }
-        }
-        if async_status {
-            self.request_git_status();
-            // Carry the snapshot decoration onto the freshly-read entries
-            // (matched by rel_path) so the badges / `+N −M` stats / colors stay
-            // put until the background scan's apply_git_status overwrites them.
-            // Untouched files keep the correct status; the one file you just
-            // saved at worst shows its new badge a frame late instead of the
-            // whole list blanking and flickering back.
-            for e in &mut self.entries {
-                if let Some((status, stat, summary)) = prev_decoration.get(&e.path) {
-                    e.git_status = *status;
-                    e.diff_stat = *stat;
-                    e.git_dir_summary = summary.clone();
-                }
-            }
-        } else {
-            self.load_git_status();
-        }
+        if async_status { self.request_git_status(); } else { self.load_git_status(); }
     }
 
-    /// Scoped rebuild: re-read the listing of each changed directory in place
-    /// (`Ok`), or report `Err` when the scope no longer maps onto disk (a
-    /// scoped dir vanished) so the caller falls back to a full reload. Rows
-    /// for dirs that are collapsed or not displayed need no refresh — nothing
-    /// of theirs is on screen — so they are skipped, not treated as failures.
-    fn scoped_rebuild_entries(&mut self, dirs: &[PathBuf]) -> Result<(), ()> {
-        let root_in_scope = dirs.iter().any(|d| *d == self.cwd);
-        if root_in_scope {
-            let cwd = self.cwd.clone();
-            let len = self.entries.len();
-            self.rebuild_region(&cwd, Path::new(""), 0, 0..len)?;
+    /// Refresh the root first so later scopes see the current directory rows.
+    fn scoped_rebuild_entries(&mut self, dirs: &[PathBuf]) -> io::Result<()> {
+        if dirs.contains(&self.cwd) {
+            self.rebuild_region(Path::new(""), 0, 0..self.entries.len())?;
         }
-        let mut rels: Vec<(PathBuf, PathBuf)> = Vec::new();
-        for d in dirs {
-            if d == &self.cwd {
+        for dir in dirs {
+            let Ok(rel) = dir.strip_prefix(&self.cwd) else { continue };
+            if rel.as_os_str().is_empty() {
                 continue;
             }
-            if let Ok(rel) = d.strip_prefix(&self.cwd) {
-                rels.push((rel.to_path_buf(), d.clone()));
-            }
-        }
-        for (rel, abs) in rels {
-            let Some(idx) = self.entries.iter().position(|e| e.is_dir && e.path == rel) else {
-                continue; // not displayed (collapsed ancestor / beyond screen tree)
+            let Some(i) = self.entries.iter().position(|e| e.is_dir && e.expanded && e.path == rel) else {
+                continue;
             };
-            if !self.entries[idx].expanded {
-                continue; // collapsed: its children are not on screen
-            }
-            let depth = self.entries[idx].depth + 1;
-            let sub_start = idx + 1;
-            let sub_end = sub_start
-                + self.entries[sub_start..]
-                    .iter()
-                    .position(|e| e.depth < depth)
-                    .unwrap_or(self.entries.len() - sub_start);
-            self.rebuild_region(&abs, &rel, depth, sub_start..sub_end)?;
+            let depth = self.entries[i].depth + 1;
+            let start = i + 1;
+            let len = self.entries[start..].iter().take_while(|e| e.depth >= depth).count();
+            self.rebuild_region(rel, depth, start..start + len)?;
         }
         Ok(())
     }
 
-    /// Replace `span` in `self.entries` with a fresh listing of `abs` (rows at
-    /// `depth`, rel-paths prefixed `rel`), preserving (a) the subtrees of
-    /// expanded dirs — re-attached whole, so the user's expansion state and
-    /// their rows' caches survive — and (b) the git decoration + emptiness
-    /// cache of surviving rows, matched by rel_path and kind. `Err` means the
-    /// directory could not be read (vanished): the caller falls back to a full
-    /// reload.
-    fn rebuild_region(
-        &mut self,
-        abs: &Path,
-        rel: &Path,
-        depth: usize,
-        span: std::ops::Range<usize>,
-    ) -> Result<(), ()> {
-        if fs::read_dir(abs).is_err() {
-            return Err(());
+    /// Reuse a surviving child's entire subtree, including its cached badges.
+    fn rebuild_region(&mut self, rel: &Path, depth: usize, span: std::ops::Range<usize>) -> io::Result<()> {
+        let fresh = read_dir_entries(&self.cwd.join(rel), rel, depth)?;
+        let mut subtrees = HashMap::new();
+        let mut old = &self.entries[span.clone()];
+        while let Some(row) = old.first() {
+            let len = 1 + old[1..].iter().take_while(|e| e.depth > depth).count();
+            let (subtree, rest) = old.split_at(len);
+            subtrees.insert(row.path.as_path(), subtree);
+            old = rest;
         }
-        let fresh = read_dir_entries(abs, rel, depth);
-        let old: Vec<Entry> = self.entries[span.clone()].to_vec();
-
-        // Detach expanded dirs' subtrees (contiguous rows deeper than `depth`
-        // following each expanded dir row) so they can be re-attached whole.
-        let mut expanded: std::collections::HashMap<PathBuf, (Entry, Vec<Entry>)> =
-            std::collections::HashMap::new();
-        let mut i = 0;
-        while i < old.len() {
-            let row = &old[i];
-            let extent = if row.is_dir && row.expanded {
-                old[i + 1..]
-                    .iter()
-                    .position(|e| e.depth <= depth)
-                    .unwrap_or(old.len() - i - 1)
+        let mut merged = Vec::with_capacity(span.len());
+        for row in fresh {
+            if let Some(subtree) = subtrees.get(row.path.as_path()).filter(|s| s[0].is_dir == row.is_dir) {
+                merged.extend_from_slice(subtree);
             } else {
-                0
-            };
-            if row.is_dir && row.expanded {
-                let sub = if extent > 0 {
-                    old[i + 1..i + 1 + extent].to_vec()
-                } else {
-                    Vec::new()
-                };
-                expanded.insert(row.path.clone(), (row.clone(), sub));
+                merged.push(row);
             }
-            i += 1 + extent;
-        }
-        let old_by_rel: std::collections::HashMap<PathBuf, Entry> =
-            old.into_iter().map(|e| (e.path.clone(), e)).collect();
-
-        let mut merged: Vec<Entry> = Vec::with_capacity(fresh.len());
-        for mut row in fresh {
-            if row.is_dir {
-                if let Some((old_row, sub)) = expanded.remove(&row.path) {
-                    // Surviving expanded dir: keep the OLD row (expanded flag,
-                    // emptiness cache, decoration) and re-attach its subtree.
-                    merged.push(old_row);
-                    merged.extend(sub);
-                    continue;
-                }
-            }
-            if let Some(old) = old_by_rel.get(&row.path).filter(|o| o.is_dir == row.is_dir) {
-                row.git_status = old.git_status;
-                row.diff_stat = old.diff_stat;
-                row.git_dir_summary = old.git_dir_summary.clone();
-                row.item_count = old.item_count;
-            }
-            merged.push(row);
         }
         self.entries.splice(span, merged);
         Ok(())
@@ -1286,7 +1090,7 @@ impl App {
 
     // ── Tree traversal & expansion ──────────────────────────────
     fn populate_entries(&mut self) {
-        self.entries = read_dir_entries(&self.cwd, "", 0);
+        self.entries = read_dir_entries(&self.cwd, "", 0).unwrap_or_default();
     }
 
     fn expand_dir(&mut self, idx: usize) {
@@ -1318,29 +1122,11 @@ impl App {
             }
         }
 
-        let children = read_dir_entries(&dir_path, &parent_rel, depth);
+        let children = read_dir_entries(&dir_path, &parent_rel, depth).unwrap_or_default();
 
         self.entries[idx].expanded = true;
         let insert_pos = idx + 1;
         self.entries.splice(insert_pos..insert_pos, children);
-    }
-
-    fn collapse_dir(&mut self, idx: usize) {
-        collapse_tree(&mut self.entries, idx);
-    }
-
-    /// Toggle expand/collapse on the currently selected staged directory.
-    fn toggle_staged_tree(&mut self) {
-        let i = match self.state.selected() { Some(i) => i, None => return };
-        let si = i - 1;
-        if si < self.staged_entries.len() && self.staged_entries[si].is_dir {
-            if self.staged_entries[si].expanded {
-                self.collapse_staged_dir(si);
-            } else {
-                self.expand_staged_dir(si);
-            }
-            self.update_preview_auto();
-        }
     }
 
     fn expand_staged_dir(&mut self, idx: usize) {
@@ -1349,14 +1135,10 @@ impl App {
         }
         let parent_rel = self.staged_entries[idx].rel_path.clone();
         let depth = self.staged_entries[idx].depth + 1;
-        let children = staged_dir_children(&self.staged_files, &parent_rel, depth);
+        let children = staged_tree(&self.staged_files, &parent_rel, depth, |_| false);
         self.staged_entries[idx].expanded = true;
         let insert_pos = idx + 1;
         self.staged_entries.splice(insert_pos..insert_pos, children);
-    }
-
-    fn collapse_staged_dir(&mut self, idx: usize) {
-        collapse_tree(&mut self.staged_entries, idx);
     }
 
     fn go_to_parent(&mut self) {
@@ -1411,62 +1193,35 @@ impl App {
     /// thread too.
     pub(crate) fn spawn_git_status(&mut self) {
         self.git_status_spawn = false;
-        let request = git::status::StatusRequest {
-            cwd: self.cwd.clone(),
-            include_working: self.git_mode.active,
-        };
+        let request =
+            git::status::StatusRequest { cwd: self.cwd.clone(), include_working: self.git_mode.active };
 
-        if self.status_worker_tx.is_none() {
-            let (reply_tx, reply_rx) = std::sync::mpsc::channel();
-            let reply_rx = GitStatusReplyRx(std::rc::Rc::new(reply_rx));
-            self.status_worker_rx = Some(reply_rx.clone());
-            self.status_worker_tx = Some(git::status::StatusWorker::start(reply_tx));
-        }
-        self.git_status_rx = self.status_worker_rx.clone();
-        self.git_status_loading = true;
-        if let Some(tx) = &self.status_worker_tx {
-            let _ = tx.send(request);
+        let worker = self.status_worker.get_or_insert_with(git::status::StatusWorker::start);
+        self.git_status_loading = worker.requests.send(request).is_ok();
+        if !self.git_status_loading {
+            self.status_worker = None;
         }
     }
 
-    /// Drain a completed background scan if one is ready; returns true if a
-    /// result was consumed (the event loop then redraws).
     pub(crate) fn try_finish_git_status(&mut self) -> bool {
-        let Some(rx) = &self.git_status_rx else { return false };
-        match rx.try_recv() {
-            Ok(result) => {
-                self.git_status_loading = false;
-                self.git_status_rx = None;
-                // Drop a scan whose directory we've since left: a `cd` ran a
-                // fresh synchronous scan, and applying this stale result would
-                // paint the new directory's entries with old-directory status.
-                if result.cwd == self.cwd {
-                    self.apply_git_status(result);
-                    // The index/HEAD and even the selected section may have
-                    // changed without touching the worktree file's mtime.
-                    if !self.git_mode.active {
-                        self.update_preview_auto();
-                    }
+        if !self.git_status_loading {
+            return false;
+        }
+        let Some(worker) = &self.status_worker else { return false };
+        match worker.replies.try_recv() {
+            Err(std::sync::mpsc::TryRecvError::Empty) => return false,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => self.status_worker = None,
+            Ok(result) if result.cwd == self.cwd => {
+                self.apply_git_status(result);
+                if !self.git_mode.active {
+                    self.update_preview_auto();
                 }
-                self.rearm_git_status();
-                true
             }
-            Err(std::sync::mpsc::TryRecvError::Empty) => false,
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                self.git_status_loading = false;
-                self.git_status_rx = None;
-                self.rearm_git_status();
-                true
-            }
+            Ok(_) => {} // A scan for the previous root can finish after navigation.
         }
-    }
-
-    /// Re-arm a scan that was requested while one was already in flight.
-    fn rearm_git_status(&mut self) {
-        if self.git_status_rescan {
-            self.git_status_rescan = false;
-            self.git_status_spawn = true;
-        }
+        self.git_status_loading = false;
+        self.git_status_spawn |= std::mem::take(&mut self.git_status_rescan);
+        true
     }
 
     /// Clear all git decoration (cwd is not in a repository).
@@ -1515,13 +1270,7 @@ impl App {
 
         // Not a repo (or bare / no workdir) → clear all decoration.
         if self.git.repo_root.is_none() {
-            self.staged_entries.clear();
-            self.staged_files.clear();
-            for e in &mut self.entries {
-                e.git_status = GitFileStatus::Clean;
-                e.git_dir_summary = None;
-                e.diff_stat = None;
-            }
+            self.clear_git_status();
             if let Some(rel) = selected_rel { self.reselect_after_git_op(rel, false); }
             return;
         }
@@ -1541,160 +1290,70 @@ impl App {
                 || status_map.get(&format!("{prefix_with_slash}{}", entry.rel_path)) == Some(&GitFileStatus::Deleted)
                 || self.cwd.join(&entry.path).exists()
         });
-        // A collapsed untracked directory can contain displayed descendants
-        // when the user expands it. Convert the repo-relative markers to this
-        // cwd once, then derive those descendant badges without enumerating the
-        // subtree in libgit2.
-        let mut cwd_inside_untracked = false;
-        let mut untracked_prefixes: HashSet<String> = HashSet::with_capacity(untracked_dirs.len());
-        for dir in &untracked_dirs {
-            if rel_prefix.is_empty() {
-                untracked_prefixes.insert(dir.clone());
-            } else if dir == &rel_prefix
-                || rel_prefix
-                    .strip_prefix(dir)
-                    .is_some_and(|rest| rest.starts_with('/'))
-            {
-                cwd_inside_untracked = true;
-            } else if let Some(rest) = dir.strip_prefix(&prefix_with_slash) {
-                untracked_prefixes.insert(rest.to_owned());
-            }
-        }
-
         for entry in &mut self.entries {
             entry.git_status = GitFileStatus::Clean;
             entry.git_dir_summary = None;
             entry.diff_stat = None;
-            // UTF-8 status maps must never decorate a different raw filename.
-            if entry.path.to_str().is_none() { continue; }
-
-            if cwd_ignored && !dir_counts.contains_key(&entry.rel_path)
-                && !status_map.contains_key(&format!("{prefix_with_slash}{}", entry.rel_path))
-            {
-                entry.git_status = GitFileStatus::Ignored;
-            } else if entry.is_dir && entry.name == ".git" {
-                entry.git_status = GitFileStatus::Ignored;
-            } else if entry.is_dir {
-                if let Some(counts) = dir_counts.get(&entry.rel_path) {
-                    let all_ignored = counts.len() == 1
-                        && counts.contains_key(&GitFileStatus::Ignored);
-
-                    if all_ignored {
-                        // Painted Ignored only if the dir is itself in .gitignore
-                        // (precomputed by the worker — apply needs no repo handle).
-                        if ignored_dirs.contains(&entry.rel_path) {
-                            entry.git_status = GitFileStatus::Ignored;
-                        }
-                    } else {
-                        let display_order = [
-                            GitFileStatus::Modified,
-                            GitFileStatus::Added,
-                            GitFileStatus::Deleted,
-                            GitFileStatus::Untracked,
-                            GitFileStatus::Conflicted,
-                        ];
-                        let mut parts: Vec<String> = Vec::new();
-                        for gs in &display_order {
-                            if let Some(&n) = counts.get(gs) {
-                                parts.push(format!("{n}{}", gs.char()));
-                            }
-                        }
-                        if !parts.is_empty() {
-                            entry.git_dir_summary = Some(format!("[{}]", parts.join(" ")));
-                        }
-
-                        // The folder's own badge/name color takes its worst
-                        // *non-deleted* child. A folder is never itself deleted
-                        // just because a file inside it is — painting its whole
-                        // row red and struck-through (the Deleted styling) reads
-                        // as if the folder were gone. Deletions still surface in
-                        // the `[..D]` summary built above.
-                        let priority = [
-                            GitFileStatus::Conflicted,
-                            GitFileStatus::Modified,
-                            GitFileStatus::Added,
-                            GitFileStatus::Untracked,
-                        ];
-                        for gs in priority {
-                            if counts.contains_key(&gs) {
-                                entry.git_status = gs;
-                                break;
-                            }
-                        }
-                    }
-                }
+            // A lossy path could decorate an unrelated non-UTF-8 filename.
+            let Some(rel) = entry.path.to_str() else { continue };
+            let full_path;
+            let key = if prefix_with_slash.is_empty() {
+                rel
             } else {
-                let file_git_rel;
-                let key = if rel_prefix.is_empty() {
-                    entry.rel_path.as_str()
+                full_path = format!("{prefix_with_slash}{rel}");
+                &full_path
+            };
+            let untracked = !untracked_dirs.is_empty() && has_untracked_ancestor(key, &untracked_dirs);
+            let counts = dir_counts.get(rel);
+            let status = status_map.get(key);
+            if entry.is_dir && entry.name == ".git" {
+                entry.git_status = GitFileStatus::Ignored;
+            } else if cwd_ignored && counts.is_none() && status.is_none() {
+                entry.git_status = GitFileStatus::Ignored;
+            } else if !entry.is_dir {
+                entry.git_status = status.copied().unwrap_or_default();
+            } else if let Some(counts) = counts {
+                use GitFileStatus::{Modified, Added, Deleted, Untracked, Conflicted, Ignored};
+                if counts.len() == 1 && counts.contains_key(&Ignored) {
+                    if ignored_dirs.contains(rel) {
+                        entry.git_status = Ignored;
+                    }
                 } else {
-                    file_git_rel = format!("{}/{}", rel_prefix, entry.rel_path);
-                    file_git_rel.as_str()
-                };
-                if let Some(&gs) = status_map.get(key) {
-                    entry.git_status = gs;
+                    entry.summarize(counts, &[Modified, Added, Deleted, Untracked, Conflicted],
+                        &[Conflicted, Modified, Added, Untracked]);
                 }
             }
-
-            if !(entry.is_dir && entry.name == ".git")
-                && (cwd_inside_untracked
-                    || has_untracked_ancestor(&entry.rel_path, &untracked_prefixes))
-            {
+            if untracked && !(entry.is_dir && entry.name == ".git") {
                 entry.git_status = GitFileStatus::Untracked;
             }
         }
 
         self.inject_deleted_entries(status_map.iter().filter_map(|(path, status)| {
             (*status == GitFileStatus::Deleted)
-                .then(|| path.strip_prefix(&prefix_with_slash).map(str::to_owned))
+                .then(|| path.strip_prefix(&prefix_with_slash))
                 .flatten()
         }));
 
-        // Propagate ignored status to children of ignored expanded directories
-        for i in 0..self.entries.len() {
-            if self.entries[i].is_dir
-                && self.entries[i].expanded
-                && self.entries[i].git_status == GitFileStatus::Ignored
-            {
-                let parent_depth = self.entries[i].depth;
-                for j in (i + 1)..self.entries.len() {
-                    if self.entries[j].depth <= parent_depth {
-                        break;
-                    }
-                    self.entries[j].git_status = GitFileStatus::Ignored;
-                }
-            }
-        }
-
-        // Assign per-file unstaged diff stats (computed in the worker).
+        let mut ignored_depth = None;
         for entry in &mut self.entries {
+            if ignored_depth.is_some_and(|depth| entry.depth > depth) {
+                entry.git_status = GitFileStatus::Ignored;
+            } else {
+                ignored_depth = (entry.expanded && entry.git_status == GitFileStatus::Ignored)
+                    .then_some(entry.depth);
+            }
             if !entry.is_dir {
-                if let Some(stat) = entry.path.to_str().and_then(|rel| unstaged_stats.get(rel)) {
-                    let (a, b) = *stat;
-                    entry.diff_stat = Some((tree::clamp_u32(a), tree::clamp_u32(b)));
-                }
+                entry.diff_stat = entry.path.to_str().and_then(|path| unstaged_stats.get(path))
+                    .map(|&(a, b)| (tree::clamp_u32(a), tree::clamp_u32(b)));
             }
         }
 
         // Rebuild the staged tree (HEAD→index stats already merged by the
         // worker), preserving any dirs the user had collapsed.
         self.staged_files = staged_files;
-        let collapsed_staged: Vec<String> = self
-            .staged_entries
-            .iter()
-            .filter(|e| e.is_dir && !e.expanded)
-            .map(|e| e.rel_path.clone())
-            .collect();
-        self.staged_entries = build_staged_tree(&self.staged_files);
-        for rel in &collapsed_staged {
-            if let Some(idx) = self
-                .staged_entries
-                .iter()
-                .position(|e| e.rel_path == *rel && e.is_dir)
-            {
-                self.collapse_staged_dir(idx);
-            }
-        }
+        let collapsed: HashSet<_> = self.staged_entries.iter()
+            .filter(|e| e.is_dir && !e.expanded).map(|e| e.rel_path.as_str()).collect();
+        self.staged_entries = staged_tree(&self.staged_files, "", 0, |dir| !collapsed.contains(dir));
 
         // Restore the selection across any staged-section size change.
         if let Some(rel) = selected_rel {
@@ -1704,151 +1363,58 @@ impl App {
 
     /// Merge synthetic deleted files in sorted order, also used to keep them
     /// visible during the gap between a directory reload and a status reply.
-    fn inject_deleted_entries(&mut self, paths: impl Iterator<Item = String>) {
-        // One O(entries) pass replaces the per-deleted-file linear scans
-        // (`find`/`position` over the whole list for every deleted path —
-        // O(deleted × entries), a seconds-long UI freeze on a branch switch
-        // that removes thousands of files): index existing paths, index the
-        // expanded dirs by rel_path for parent lookup, locate the depth-0
-        // file region, and note whether the flat list is in the canonical
-        // read_dir layout (depth-0 files form a sorted tail — dirs and
-        // their subtrees all come first).
-        let mut existing: std::collections::HashSet<&str> =
-            std::collections::HashSet::with_capacity(self.entries.len());
-        let mut dir_index: std::collections::HashMap<&str, usize> =
-            std::collections::HashMap::new();
-        let mut files_start: Option<usize> = None;
-        let mut d0_tail_canonical = true;
-        let mut last_d0_plus1 = 0usize;
-        for (i, e) in self.entries.iter().enumerate() {
-            if e.path.to_str().is_some() {
-                existing.insert(e.rel_path.as_str());
-                if e.is_dir && e.expanded {
-                    dir_index.insert(e.rel_path.as_str(), i);
-                }
+    fn inject_deleted_entries<'a>(&mut self, paths: impl Iterator<Item = &'a str>) {
+        let mut paths = paths.peekable();
+        if paths.peek().is_none() {
+            return;
+        }
+
+        // Only the file tail of an expanded parent can receive deleted rows.
+        // Group by parent so each affected subtree is scanned once.
+        let existing: HashSet<_> = self.entries.iter().filter_map(|e| e.path.to_str()).collect();
+        let mut missing = HashMap::<&str, Vec<&str>>::new();
+        for path in paths.filter(|path| !existing.contains(path)) {
+            let parent = path.rsplit_once('/').map_or("", |(parent, _)| parent);
+            missing.entry(parent).or_default().push(path);
+        }
+        let mut additions = Vec::new();
+        let mut insert_children = |parent: &str, start: usize, depth: usize| {
+            let Some(paths) = missing.remove(parent) else { return };
+            let subtree = &self.entries[start..];
+            let end = subtree.iter().position(|e| e.depth < depth).unwrap_or(subtree.len());
+            let first_file = subtree[..end].partition_point(|e| e.is_dir || e.depth != depth);
+            for path in paths {
+                let row =
+                    Entry { git_status: GitFileStatus::Deleted, ..Entry::new(path.into(), false, depth) };
+                let name = row.name.to_lowercase();
+                let offset = subtree[first_file..end].partition_point(|e| e.name.to_lowercase() <= name);
+                additions.push((start + first_file + offset, name, row));
             }
-            if e.depth == 0 {
-                last_d0_plus1 = i + 1;
-                if e.is_dir {
-                    if files_start.is_some() {
-                        d0_tail_canonical = false;
-                    }
-                } else if files_start.is_none() {
-                    files_start = Some(i);
-                }
-            } else if files_start.is_some() {
-                d0_tail_canonical = false;
+        };
+        insert_children("", 0, 0);
+        for (i, entry) in self.entries.iter().enumerate() {
+            if entry.expanded
+                && let Some(parent) = entry.path.to_str()
+            {
+                insert_children(parent, i + 1, entry.depth + 1);
             }
         }
 
-        // Compute every insertion position against the current list. The
-        // ordering key is exactly the old scan's: dirs first, then
-        // case-insensitive by name (Unicode `to_lowercase`, matching
-        // read_dir_entries' sort).
-        let mut to_insert: Vec<(usize, String, Entry)> = Vec::new();
-        for path in paths {
-            let rel = path.as_str();
-            if existing.contains(rel) {
-                continue;
-            }
-            match rel.rfind('/') {
-                None => {
-                    let key = rel.to_lowercase();
-                    let pos = match (files_start, d0_tail_canonical) {
-                        // Canonical layout: the depth-0 file tail is sorted
-                        // case-insensitively, so the old "first file with a
-                        // greater name" scan is a binary search.
-                        (Some(fs), true) => {
-                            fs + self.entries[fs..]
-                                .partition_point(|e| e.name.to_lowercase() <= key)
-                        }
-                        // Anomalous layout (a depth-0 file ahead of a dir
-                        // subtree can only exist via this injection's own
-                        // end-of-region fallback): replicate the exact
-                        // linear scan.
-                        (Some(_), false) => self
-                            .entries
-                            .iter()
-                            .position(|e| {
-                                e.depth == 0 && !e.is_dir && e.name.to_lowercase() > key
-                            })
-                            .unwrap_or(last_d0_plus1),
-                        // No depth-0 files at all: after the last depth-0
-                        // entry (0 in an empty list) — as before.
-                        (None, _) => last_d0_plus1,
-                    };
-                    to_insert.push((pos, key, Entry {
-                        name: rel.to_owned(),
-                        path: PathBuf::from(rel),
-                        rel_path: rel.to_owned(),
-                        is_dir: false,
-                        depth: 0,
-                        expanded: false,
-                        item_count: None,
-                        diff_stat: None,
-                        git_status: GitFileStatus::Deleted,
-                        git_dir_summary: None,
-                    }));
-                }
-                Some(slash_pos) => {
-                    // Only expanded dirs can receive injected children (the
-                    // old collect pass required `e.expanded` too).
-                    let Some(&parent_idx) = dir_index.get(&rel[..slash_pos]) else {
-                        continue;
-                    };
-                    let depth = self.entries[parent_idx].depth + 1;
-                    let key = rel[slash_pos + 1..].to_lowercase();
-                    let siblings_start = parent_idx + 1;
-                    let siblings_end = siblings_start
-                        + self.entries[siblings_start..]
-                            .partition_point(|e| e.depth >= depth);
-                    // Within the subtree, same-depth files are a sorted tail
-                    // (child dirs and their subtrees first), so the old
-                    // scan is a binary search here as well.
-                    let files_at = siblings_start
-                        + self.entries[siblings_start..siblings_end]
-                            .partition_point(|e| !(e.depth == depth && !e.is_dir));
-                    let pos = files_at
-                        + self.entries[files_at..siblings_end]
-                            .partition_point(|e| e.name.to_lowercase() <= key);
-                    to_insert.push((pos, key, Entry {
-                        name: rel[slash_pos + 1..].to_owned(),
-                        path: PathBuf::from(rel),
-                        rel_path: rel.to_owned(),
-                        is_dir: false,
-                        depth,
-                        expanded: false,
-                        item_count: None,
-                        diff_stat: None,
-                        git_status: GitFileStatus::Deleted,
-                        git_dir_summary: None,
-                    }));
-                }
-            }
+        if additions.is_empty() {
+            return;
         }
-
-        // Splice everything in one ordered merge: emit each deleted entry
-        // bound for index `i` before the original `entries[i]`, keys
-        // ascending — the exact arrangement the old per-file
-        // `Vec::insert` loop produced, without its O(deleted × entries)
-        // memmoves.
-        if !to_insert.is_empty() {
-            to_insert.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
-            let old = std::mem::take(&mut self.entries);
-            let mut merged = Vec::with_capacity(old.len() + to_insert.len());
-            let mut ins = to_insert.into_iter().peekable();
-            for (i, e) in old.into_iter().enumerate() {
-                while ins.peek().is_some_and(|(p, _, _)| *p <= i) {
-                    let (_, _, del) = ins.next().unwrap();
-                    merged.push(del);
-                }
-                merged.push(e);
+        // At a shared boundary finish the deepest subtree before its parent.
+        additions.sort_by(|(i, a, ra), (j, b, rb)| i.cmp(j).then(rb.depth.cmp(&ra.depth)).then(a.cmp(b)));
+        let mut merged = Vec::with_capacity(self.entries.len() + additions.len());
+        let mut additions = additions.into_iter().peekable();
+        for (i, entry) in self.entries.drain(..).enumerate() {
+            while let Some((_, _, row)) = additions.next_if(|(at, _, _)| *at == i) {
+                merged.push(row);
             }
-            for (_, _, del) in ins {
-                merged.push(del);
-            }
-            self.entries = merged;
+            merged.push(entry);
         }
+        merged.extend(additions.map(|(_, _, row)| row));
+        self.entries = merged;
     }
 
     // ── Preview updating ────────────────────────────────────────
@@ -2293,7 +1859,7 @@ impl App {
         self.sync.running
             || self.switch.running
             || self.search.running
-            || self.git_mode.loading
+            || self.git_mode.loading()
             || self.git_status_loading
     }
 
@@ -2349,120 +1915,75 @@ impl App {
                 self.exit.cd_on_exit = true;
                 return true;
             }
-            Action::Up => {
+            Action::Up | Action::Down => {
                 self.wheel_selection = None;
                 if let Some(i) = self.state.selected() {
-                    if i > 0 {
-                        let mut target = i - 1;
-                        // Skip staged chrome rows (border, spacer)
-                        while target > 0 && self.is_chrome_row(target) {
-                            target -= 1;
-                        }
-                        if !self.is_chrome_row(target) {
-                            self.state.select(Some(target));
-                            self.preview.nav_dirty = true;
-                        }
-                    }
-                }
-            }
-            Action::Down => {
-                self.wheel_selection = None;
-                if let Some(i) = self.state.selected() {
-                    let total = self.total_list_len();
-                    if i + 1 < total {
-                        let mut target = i + 1;
-                        // Skip staged chrome rows (border, spacer)
-                        while target + 1 < total && self.is_chrome_row(target) {
-                            target += 1;
-                        }
-                        if !self.is_chrome_row(target) {
-                            self.state.select(Some(target));
-                            self.preview.nav_dirty = true;
-                        }
-                    }
-                }
-            }
-            Action::Enter => {
-                if self.in_staged_section() {
-                    self.toggle_staged_tree();
-                } else if let Some(fi) = self.selected_file_index() {
-                    if self.entries[fi].is_dir {
-                        let rel = self.entries[fi].path.clone();
-                        self.cwd.push(&rel);
-                        self.load_dir();
-                    }
-                }
-            }
-            Action::ToggleTree => {
-                if self.in_staged_section() {
-                    self.toggle_staged_tree();
-                } else if let Some(fi) = self.selected_file_index() {
-                    if self.entries[fi].is_dir {
-                        if self.entries[fi].expanded {
-                            self.collapse_dir(fi);
-                        } else {
-                            self.expand_dir(fi);
-                            // Async: newly spliced children show Clean until the
-                            // coalesced scan lands a frame later and apply_git_status
-                            // decorates every row by rel_path — same pop-in the
-                            // watcher refresh path already uses. A synchronous
-                            // O(repo) walk here froze every directory expansion
-                            // on huge repos.
-                            self.request_git_status();
-                        }
-                        self.update_preview_auto();
-                    }
-                }
-            }
-            Action::Back => {
-                if self.in_staged_section() {
-                    let i = self.state.selected().unwrap();
-                    let si = i - 1; // index into staged_entries
-                    if si < self.staged_entries.len() && self.staged_entries[si].depth > 0 {
-                        let target_depth = self.staged_entries[si].depth - 1;
-                        if let Some(parent_si) = (0..=si).rev().find(|&j| {
-                            self.staged_entries[j].is_dir && self.staged_entries[j].depth == target_depth
-                        }) {
-                            self.collapse_staged_dir(parent_si);
-                            self.state.select(Some(1 + parent_si));
-                            self.update_preview_auto();
-                        }
-                    }
-                    // At depth 0 in staged section — no-op (don't go to parent)
-                } else if let Some(fi) = self.selected_file_index() {
-                    if self.entries[fi].depth > 0 {
-                        let target_depth = self.entries[fi].depth - 1;
-                        if let Some(parent_idx) = (0..=fi).rev().find(|&j| {
-                            self.entries[j].is_dir && self.entries[j].depth == target_depth
-                        }) {
-                            self.collapse_dir(parent_idx);
-                            let sv = self.staged_visual_len();
-                            self.state.select(Some(parent_idx + sv));
-                            self.update_preview_auto();
-                        }
+                    let selectable = |&row: &usize| !self.is_chrome_row(row);
+                    let next = if matches!(action, Action::Up) {
+                        (0..i).rev().find(selectable)
                     } else {
-                        self.go_to_parent();
+                        (i + 1..self.total_list_len()).find(selectable)
+                    };
+                    if let Some(row) = next {
+                        self.state.select(Some(row));
+                        self.preview.nav_dirty = true;
+                    }
+                }
+            }
+            Action::Enter | Action::ToggleTree => {
+                let Some(entry) = self.selected_entry().filter(|e| e.is_dir) else { return false };
+                let expanded = entry.expanded;
+                if let Some(i) = self.selected_file_index() {
+                    if matches!(action, Action::Enter) {
+                        let path = self.cwd.join(&entry.path);
+                        self.cwd = path;
+                        self.load_dir();
+                        return false;
+                    } else if expanded {
+                        collapse_tree(&mut self.entries, i);
+                    } else {
+                        self.expand_dir(i);
+                        // The status worker decorates newly exposed rows after the next draw.
+                        self.request_git_status();
                     }
                 } else {
-                    self.go_to_parent();
+                    let i = self.state.selected().unwrap() - 1;
+                    if expanded {
+                        collapse_tree(&mut self.staged_entries, i);
+                    } else {
+                        self.expand_staged_dir(i);
+                    }
+                }
+                self.update_preview_auto();
+            }
+            Action::Back => {
+                let staged = self.in_staged_section();
+                let offset = if staged { 1 } else { self.staged_visual_len() };
+                let rows = if staged { &mut self.staged_entries } else { &mut self.entries };
+                let index = self.state.selected().and_then(|i| i.checked_sub(offset));
+                match index.and_then(|i| rows.get(i).map(|row| (i, row.depth))) {
+                    Some((i, depth)) if depth > 0 => {
+                        if let Some(parent) = rows[..i].iter().rposition(|e| e.is_dir && e.depth == depth - 1) {
+                            collapse_tree(rows, parent);
+                            self.state.select(Some(offset + parent));
+                            self.update_preview_auto();
+                        }
+                    }
+                    _ if !staged => self.go_to_parent(),
+                    _ => {}
                 }
             }
-            Action::ScrollUp => {
-                self.preview.scroll_up(1);
-                self.preview.diff.hunk_index = None;
-            }
-            Action::ScrollDown => {
-                self.preview.scroll_down(1);
-                self.preview.diff.hunk_index = None;
-            }
-            Action::ScrollPageUp => {
-                let page = self.preview.page_height();
-                self.preview.scroll_up(page);
-                self.preview.diff.hunk_index = None;
-            }
-            Action::ScrollPageDown => {
-                let page = self.preview.page_height();
-                self.preview.scroll_down(page);
+            Action::ScrollUp | Action::ScrollDown | Action::ScrollPageUp | Action::ScrollPageDown => {
+                let count = if matches!(action, Action::ScrollPageUp | Action::ScrollPageDown) {
+                    self.preview.page_height()
+                } else {
+                    1
+                };
+                if matches!(action, Action::ScrollUp | Action::ScrollPageUp) {
+                    self.preview.scroll_up(count);
+                } else {
+                    self.preview.scroll_down(count);
+                }
                 self.preview.diff.hunk_index = None;
             }
             Action::ToggleDiff => {
@@ -2487,29 +2008,22 @@ impl App {
             Action::OpenDir => {
                 self.exit.open_path = Some((self.cwd.clone(), true));
             }
-            Action::StageHunk(_) => {
-                if self.preview.diff_mode && !self.in_staged_section() {
+            Action::StageHunk(_) | Action::UnstageHunk(_) | Action::DiscardHunk(_) => {
+                let on_correct_side = match action {
+                    Action::StageHunk(_) => !self.in_staged_section(),
+                    Action::UnstageHunk(_) => self.in_staged_section(),
+                    _ => true,
+                };
+                if self.preview.diff_mode && on_correct_side {
                     git::ops::apply_hunk_action(self, action);
                 }
             }
-            Action::DiscardHunk(_) => {
-                if self.preview.diff_mode {
-                    git::ops::apply_hunk_action(self, action);
-                }
-            }
-            Action::UnstageHunk(_) => {
-                if self.preview.diff_mode && self.in_staged_section() {
-                    git::ops::apply_hunk_action(self, action);
-                }
-            }
-            Action::StageFile => {
-                if !self.in_staged_section() {
-                    git::ops::stage_file(self);
-                }
-            }
-            Action::UnstageFile => {
-                if self.in_staged_section() {
-                    git::ops::unstage_file(self);
+            Action::StageFile | Action::UnstageFile => {
+                let stage = matches!(action, Action::StageFile);
+                if stage != self.in_staged_section() && let Some(entry) = self.selected_entry() {
+                    let path = entry.path.clone();
+                    let args: &[&str] = if stage { &["add", "--"] } else { &["reset", "HEAD", "--"] };
+                    git::ops::run_git_on_file(self, args, &path, stage);
                 }
             }
             Action::GitSync => {
@@ -2574,23 +2088,8 @@ impl App {
             return;
         }
         self.git_mode.open();
-        self.preview.main_source = None;
-        self.preview.text_diff_input = None;
-        self.preview.nav_dirty = false;
-        // The pane image is main-view state: drop it like the rest of the
-        // preview. A Pending/Loading one would otherwise keep decoding
-        // invisibly — pinning the idle fast path and delaying the git-mode
-        // diff's own image blocks behind the single decode worker (the
-        // draw-side guard hides it visually, but not from the idle slice).
-        self.preview.image = None;
-        self.preview.diff = DiffState::default();
-        self.preview.content.clear();
-        self.preview.stream = None;
-        self.preview.line_spans.clear();
-        self.preview.highlights.clear();
-        self.preview.placeholder = None;
-        self.preview.scroll = 0;
-        self.preview.voffset = 0;
+        // Drop the browser's preview and pending image decode when leaving its pane.
+        self.preview.take_for_refresh();
         // Show the "uncommitted changes" node immediately, before the commit
         // list streams in. Initial focus lands on the first real commit, not
         // the uncommitted-changes nodes (select_first_commit) — while the list
@@ -2603,24 +2102,8 @@ impl App {
 
     pub(crate) fn exit_git_mode(&mut self) {
         self.git_mode.close();
-        self.preview.diff = DiffState::default();
-        self.preview.content.clear();
-        self.preview.stream = None;
-        self.preview.line_spans.clear();
-        self.preview.highlights.clear();
-        self.preview.placeholder = None;
-        self.preview.scroll = 0;
-        self.preview.voffset = 0;
+        self.preview.take_for_refresh();
         self.update_preview_auto();
-    }
-
-    pub(crate) fn git_mode_move(&mut self, delta: isize) {
-        self.git_mode.wheel_selection = None;
-        let selected = self.git_mode.state.selected();
-        self.git_mode.move_selection(delta);
-        if selected != self.git_mode.state.selected() {
-            self.git_mode.preview_dirty = true;
-        }
     }
 
     /// Flip the "expanded message" state of the currently-focused commit's
@@ -2731,72 +2214,46 @@ impl App {
         let identity = self.git_mode.selection_identity();
         let same_row = identity.is_some() && identity == self.git_mode.preview_identity;
         self.git_mode.preview_identity = identity;
-        if same_row {
-            if let Some(crate::git_mode::GitRow::Working { staged }) = self.git_mode.current_row() {
-                // Refresh in the background while the current diff (including
-                // its live scroll position) stays visible until delivery.
-                self.git_mode.request_working_preview(*staged);
-                return;
-            }
+        use crate::git_mode::GitRow;
+        if same_row && let Some(GitRow::Working { staged }) = self.git_mode.current_row() {
+            // Keep the live scroll position while the working diff refreshes.
+            self.git_mode.request_working_preview(*staged);
+            return;
         }
         let previous = self.preview.take_for_refresh();
-        if !same_row { self.clear_preview_interaction(); }
+        if !same_row {
+            self.clear_preview_interaction();
+        }
 
-        let row = match self.git_mode.current_row() {
-            Some(r) => r.clone(),
-            None => return,
-        };
-        match row {
-            crate::git_mode::GitRow::Working { staged } => {
-                // Combined working diffs can walk and render hundreds of
-                // mutable files. Queue the work only; the event loop spawns it
-                // after this placeholder and the header spinner have drawn.
+        let Some(row) = self.git_mode.current_row().cloned() else { return };
+        let is_file = matches!(row, GitRow::File { .. } | GitRow::WorkingFile { .. });
+        let result = match row {
+            GitRow::Working { staged } => {
                 self.git_mode.request_working_preview(staged);
                 self.preview.placeholder = Some("(loading diff…)");
+                return;
             }
-            crate::git_mode::GitRow::WorkingFile { staged, entry } => {
-                if entry.is_dir {
-                    self.preview.placeholder = Some("(directory)");
-                    return;
-                }
-                if let Some(result) =
-                    self.git_mode_load_working_file_diff(staged, &entry)
-                {
-                    self.apply_diff(result);
-                    // Jump to the first hunk (highlighting is lazy — set_segments).
-                    if let Some(&start) = self.preview.diff.hunk_starts.first() {
-                        self.preview.scroll = start.saturating_sub(1);
-                    }
-                } else {
-                    self.preview.placeholder = Some("(no changes)");
-                }
+            GitRow::WorkingFile { ref entry, .. } | GitRow::File { ref entry, .. } if entry.is_dir => {
+                self.preview.placeholder = Some("(directory)");
+                return;
             }
-            crate::git_mode::GitRow::Commit { ci } => {
-                let Some(c) = self.git_mode.commits.get(ci) else { return };
-                let key = (c.oid, None);
-                if let Some(result) = self.git_mode_load_diff(key) {
-                    self.apply_diff(result);
-                } else {
-                    self.preview.placeholder = Some("(no changes)");
-                }
+            GitRow::WorkingFile { staged, entry } => self.git_mode_load_working_file_diff(staged, &entry),
+            GitRow::Commit { ci } | GitRow::File { ci, .. } => {
+                let Some(commit) = self.git_mode.commits.get(ci) else { return };
+                let path = match row {
+                    GitRow::File { entry, .. } => Some(entry.rel_path),
+                    _ => None,
+                };
+                self.git_mode_load_diff((commit.oid, path))
             }
-            crate::git_mode::GitRow::File { ci, entry } => {
-                if entry.is_dir {
-                    self.preview.placeholder = Some("(directory)");
-                    return;
-                }
-                let Some(c) = self.git_mode.commits.get(ci) else { return };
-                let key = (c.oid, Some(entry.rel_path.clone()));
-                if let Some(result) = self.git_mode_load_diff(key) {
-                    self.apply_diff(result);
-                    // Jump to the first hunk (highlighting is lazy — set_segments).
-                    if let Some(&start) = self.preview.diff.hunk_starts.first() {
-                        self.preview.scroll = start.saturating_sub(1);
-                    }
-                } else {
-                    self.preview.placeholder = Some("(no changes)");
-                }
+        };
+        if let Some(result) = result {
+            self.apply_diff(result);
+            if is_file && let Some(&first) = self.preview.diff.hunk_starts.first() {
+                self.preview.scroll = first.saturating_sub(1);
             }
+        } else {
+            self.preview.placeholder = Some("(no changes)");
         }
         if same_row && self.preview.restore_after_refresh(previous) {
             self.clear_preview_interaction();
@@ -2980,20 +2437,7 @@ pub(crate) fn draw(f: &mut ratatui::Frame, app: &mut App) {
     ui::header::draw_header(f, header, app);
 
     // ── Footer ─────────────────────────────────────────────────
-    // Top border of footer
-    render_hline(f, Rect { height: 1, ..footer });
-    let footer_content_y = footer.y + 1;
-    let hints = footer_hints(app);
-    let fr = footer.right();
-    let key_style = Style::default().fg(C_FG);
-    let desc_style = Style::default().fg(C_FG_DIM);
-    let mut hx = footer.x + 1;
-    for (i, (key, desc)) in hints.iter().enumerate() {
-        if i > 0 { hx += 2; }
-        hx = put_str(f, hx, footer_content_y, fr, key, key_style);
-        hx += 1;
-        hx = put_str(f, hx, footer_content_y, fr, desc, desc_style);
-    }
+    ui::helpers::render_footer(f, footer, footer_hints(app));
 
     // ── Content area ───────────────────────────────────────────
     let panes = split_list_preview(content, 30);
@@ -3075,6 +2519,16 @@ end
     }
 }
 
+fn enter_terminal() -> io::Result<()> {
+    terminal::enable_raw_mode()?;
+    execute!(stdout(), EnterAlternateScreen, EnableMouse, EnableFocusChange, cursor::Hide)
+}
+
+fn leave_terminal() -> io::Result<()> {
+    terminal::disable_raw_mode()?;
+    execute!(stdout(), cursor::Show, DisableMouseCapture, DisableFocusChange, LeaveAlternateScreen)
+}
+
 fn main() -> io::Result<()> {
     let args: Vec<String> = env::args().collect();
     if matches!(args.get(1).map(|s| s.as_str()), Some("--version" | "-V")) {
@@ -3097,8 +2551,7 @@ fn main() -> io::Result<()> {
     let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let mut app = App::start(cwd);
 
-    terminal::enable_raw_mode()?;
-    execute!(stdout(), EnterAlternateScreen, EnableMouse, EnableFocusChange, cursor::Hide)?;
+    enter_terminal()?;
     let mut term =
         Terminal::new(ratatui::backend::CrosstermBackend::new(BufWriter::with_capacity(64 * 1024, stdout())))?;
     // Write-only clear. ratatui 0.30's Terminal::clear() first *reads* the
@@ -3109,8 +2562,7 @@ fn main() -> io::Result<()> {
 
     let result = event::run(&mut term, &mut app);
 
-    terminal::disable_raw_mode()?;
-    execute!(stdout(), cursor::Show, DisableMouseCapture, DisableFocusChange, LeaveAlternateScreen)?;
+    leave_terminal()?;
 
     if app.exit.cd_on_exit {
         if let Ok(cd_file) = env::var("NOIDE_CD_FILE") {
@@ -3128,36 +2580,21 @@ fn main() -> io::Result<()> {
 
 
 #[cfg(test)]
+mod test_support;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::action::key_to_action;
     use std::fs;
-    use std::sync::atomic::{AtomicU32, Ordering};
+    use crate::test_support::{TestDir, git as git_run};
 
     use std::time::{Duration, Instant};
-
-    static COUNTER: AtomicU32 = AtomicU32::new(0);
 
     fn apply_opt(app: &mut App, action: &Option<Action>) {
         if let Some(&a) = action.as_ref() {
             app.apply(a);
         }
-    }
-
-    fn tmp() -> PathBuf {
-        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-        // Physical base path: macOS's TMPDIR sits behind the /var →
-        // /private/var symlink, while libgit2 workdirs and FSEvents paths come
-        // back resolved — a logical base makes every repo-relative
-        // strip_prefix and watcher prefix check miss. The real app always
-        // starts from a physical cwd (getcwd resolves symlinks), so tests
-        // must too.
-        let base = env::temp_dir();
-        let base = base.canonicalize().unwrap_or(base);
-        let dir = base.join(format!("noide_test_{}_{id}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        dir
     }
 
     use crossterm::event::{KeyCode, KeyModifiers};
@@ -3210,13 +2647,13 @@ mod tests {
 
     #[test]
     fn dirs_sorted_before_files() {
-        let dir = tmp();
+        let dir = TestDir::new();
         fs::write(dir.join("b.txt"), "").unwrap();
         fs::write(dir.join("a.txt"), "").unwrap();
         fs::create_dir(dir.join("zdir")).unwrap();
         fs::create_dir(dir.join("adir")).unwrap();
 
-        let app = App::new(dir.clone());
+        let app = dir.app();
 
         assert_eq!(app.entries[0].name, "adir");
         assert!(app.entries[0].is_dir);
@@ -3226,27 +2663,23 @@ mod tests {
         assert!(!app.entries[2].is_dir);
         assert_eq!(app.entries[3].name, "b.txt");
         assert!(!app.entries[3].is_dir);
-
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn empty_dir() {
-        let dir = tmp();
-        let app = App::new(dir.clone());
+        let dir = TestDir::new();
+        let app = dir.app();
 
         assert!(app.entries.is_empty());
         assert!(app.state.selected().is_none());
         assert!(app.preview.content.is_empty());
-
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn rendering_survives_tiny_terminal_sizes() {
-        let dir = tmp();
+        let dir = TestDir::new();
         fs::write(dir.join("file.rs"), "content\n").unwrap();
-        let mut app = App::new(dir.clone());
+        let mut app = dir.app();
         for mode in 0..5 {
             app.search.active = mode == 1;
             app.git_mode.active = mode == 2;
@@ -3259,29 +2692,26 @@ mod tests {
                 }
             }
         }
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn selection_starts_at_zero() {
-        let dir = tmp();
+        let dir = TestDir::new();
         fs::write(dir.join("file"), "").unwrap();
-        let app = App::new(dir.clone());
+        let app = dir.app();
 
         assert_eq!(app.state.selected(), Some(0));
-
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     // -- navigation --
 
     #[test]
     fn move_down_and_up() {
-        let dir = tmp();
+        let dir = TestDir::new();
         fs::write(dir.join("a"), "").unwrap();
         fs::write(dir.join("b"), "").unwrap();
         fs::write(dir.join("c"), "").unwrap();
-        let mut app = App::new(dir.clone());
+        let mut app = dir.app();
 
         assert_eq!(app.state.selected(), Some(0));
         app.apply(Action::Down);
@@ -3298,35 +2728,31 @@ mod tests {
         // clamp at top
         app.apply(Action::Up);
         assert_eq!(app.state.selected(), Some(0));
-
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn enter_directory_navigates_into() {
-        let dir = tmp();
+        let dir = TestDir::new();
         let sub = dir.join("sub");
         fs::create_dir(&sub).unwrap();
         fs::write(sub.join("inner.txt"), "hello").unwrap();
 
-        let mut app = App::new(dir.clone());
+        let mut app = dir.app();
         assert_eq!(app.entries[0].name, "sub");
         app.apply(Action::Enter);
         assert!(app.cwd.ends_with("sub"));
         assert_eq!(app.entries[0].name, "inner.txt");
-
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn enter_nested_expanded_dir_navigates_correctly() {
-        let dir = tmp();
+        let dir = TestDir::new();
         let sub = dir.join("aaa");
         let nested = sub.join("bbb");
         fs::create_dir_all(&nested).unwrap();
         fs::write(nested.join("deep.txt"), "found").unwrap();
 
-        let mut app = App::new(dir.clone());
+        let mut app = dir.app();
         // "aaa/" is first entry at depth 0
         assert_eq!(app.entries[0].name, "aaa");
         // Expand aaa/
@@ -3344,23 +2770,21 @@ mod tests {
         // cwd should now be dir/aaa/bbb, NOT dir/bbb
         assert_eq!(app.cwd, dir.join("aaa").join("bbb"));
         assert_eq!(app.entries[0].name, "deep.txt");
-
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn right_toggles_tree() {
-        let dir = tmp();
+        let dir = TestDir::new();
         let sub = dir.join("sub");
         fs::create_dir(&sub).unwrap();
         fs::write(sub.join("inner.txt"), "hello").unwrap();
 
-        let mut app = App::new(dir.clone());
+        let mut app = dir.app();
         assert_eq!(app.entries[0].name, "sub");
         assert!(!app.entries[0].expanded);
 
         app.apply(Action::ToggleTree);
-        assert_eq!(app.cwd, dir);
+        assert_eq!(app.cwd, *dir);
         assert!(app.entries[0].expanded);
         assert_eq!(app.entries[1].name, "inner.txt");
         assert_eq!(app.entries[1].depth, 1);
@@ -3368,67 +2792,57 @@ mod tests {
         app.apply(Action::ToggleTree);
         assert!(!app.entries[0].expanded);
         assert_eq!(app.entries.len(), 1);
-
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn enter_on_file_does_nothing() {
-        let dir = tmp();
+        let dir = TestDir::new();
         fs::write(dir.join("f.txt"), "").unwrap();
-        let mut app = App::new(dir.clone());
+        let mut app = dir.app();
 
         let cwd_before = app.cwd.clone();
         app.apply(Action::Enter);
         assert_eq!(app.cwd, cwd_before);
-
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn go_back() {
-        let dir = tmp();
+        let dir = TestDir::new();
         let sub = dir.join("sub");
         fs::create_dir(&sub).unwrap();
 
         let mut app = App::new(sub);
         app.apply(Action::Back);
-        assert_eq!(app.cwd, dir);
+        assert_eq!(app.cwd, *dir);
         // Focus should remain on the directory we just exited
         let sel = app.state.selected().unwrap();
         assert_eq!(app.entries[sel].name, "sub");
-
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn quit_returns_true() {
-        let dir = tmp();
+        let dir = TestDir::new();
         fs::write(dir.join("f"), "").unwrap();
-        let mut app = App::new(dir.clone());
+        let mut app = dir.app();
 
         assert!(!app.apply(Action::Down));
         assert!(app.apply(Action::Quit));
-
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     // -- preview --
 
     #[test]
     fn preview_file_content() {
-        let dir = tmp();
+        let dir = TestDir::new();
         fs::write(dir.join("hello.txt"), "world").unwrap();
-        let app = App::new(dir.clone());
+        let app = dir.app();
 
         assert_eq!(app.preview.content, "world");
-
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn preview_cache_hit_and_metadata_invalidation() {
-        let dir = tmp();
+        let dir = TestDir::new();
         let path = dir.join("cached.txt");
         fs::write(&path, "one").unwrap();
         let first_metadata = fs::metadata(&path).unwrap();
@@ -3455,8 +2869,6 @@ mod tests {
         let second_len = second_metadata.len();
         assert_ne!((first_mtime, first_len), (second_mtime, second_len));
         assert!(cache.get(&path, second_mtime, second_len).is_none());
-
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -3494,10 +2906,10 @@ mod tests {
 
     #[test]
     fn preview_cache_hit_matches_fresh_preview_state() {
-        let dir = tmp();
+        let dir = TestDir::new();
         fs::write(dir.join("sample.rs"), "fn main() {\n    println!(\"hi\");\n}\n").unwrap();
-        let fresh = App::new(dir.clone());
-        let mut cached = App::new(dir.clone());
+        let fresh = dir.app();
+        let mut cached = dir.app();
         assert_eq!(cached.preview_cache.entries.len(), 1);
 
         cached.preview.content = "stale".to_string();
@@ -3520,15 +2932,13 @@ mod tests {
             fresh.preview.hl_state.is_some()
         );
         assert!(cached.preview.image.is_none());
-
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn preview_large_file() {
         use std::io::{Seek, SeekFrom};
 
-        let dir = tmp();
+        let dir = TestDir::new();
         let big = dir.join("big.log");
         let mut file = fs::File::create(&big).unwrap();
         let first_row = b"first sample row\n";
@@ -3537,7 +2947,7 @@ mod tests {
         file.set_len(8 * 1024 * 1024 * 1024).unwrap();
         drop(file);
 
-        let mut app = App::new(dir.clone());
+        let mut app = dir.app();
         assert!(app.preview.content.is_empty());
         assert!(app.preview.line_spans.is_empty());
         let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(100, 24)).unwrap();
@@ -3575,8 +2985,6 @@ mod tests {
         assert!(app.preview.stream.is_none());
         assert_eq!(app.preview.content, "rewritten\n");
         assert_eq!(app.preview.scroll, 0);
-
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     fn wait_for_file_page(stream: &mut preview::TextStream) {
@@ -3589,7 +2997,7 @@ mod tests {
 
     #[test]
     fn streamed_preview_scrolls_and_reflows_a_long_line() {
-        let dir = tmp();
+        let dir = TestDir::new();
         let path = dir.join("one-long-line.log");
         let long_line_chars = 5 * 64 * 1024_usize;
         let mut file = fs::File::create(&path).unwrap();
@@ -3597,7 +3005,7 @@ mod tests {
         file.write_all("🍏\r\nabc\tX\r\n\r\nlast".as_bytes()).unwrap();
         drop(file);
 
-        let mut app = App::new(dir.clone());
+        let mut app = dir.app();
         let stream = app.preview.stream.as_mut().unwrap();
         stream.scroll(long_line_chars.div_ceil(17) as isize);
         stream.request_page(17, 3);
@@ -3623,62 +3031,55 @@ mod tests {
         wait_for_file_page(stream);
         assert_eq!(stream.rows.len(), 1);
         assert_eq!(&*stream.rows[0].text, "t");
-
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn streamed_preview_detects_binary_in_the_prefix() {
-        let dir = tmp();
+        let dir = TestDir::new();
         let file = fs::File::create(dir.join("large.bin")).unwrap();
         file.set_len(IN_MEMORY_PREVIEW_BYTES + 1).unwrap();
         drop(file);
-        let mut app = App::new(dir.clone());
+        let mut app = dir.app();
         let stream = app.preview.stream.as_mut().unwrap();
         stream.request_page(40, 10);
         wait_for_file_page(stream);
         assert_eq!(stream.error, Some("(binary file)"));
         assert!(stream.rows.is_empty());
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn preview_empty_for_directory() {
-        let dir = tmp();
+        let dir = TestDir::new();
         let sub = dir.join("mydir");
         fs::create_dir(&sub).unwrap();
         fs::write(sub.join("x"), "").unwrap();
 
-        let app = App::new(dir.clone());
+        let app = dir.app();
         assert_eq!(app.entries[0].name, "mydir");
         assert!(app.preview.content.is_empty(), "directory preview should be empty");
-
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn preview_updates_on_move() {
-        let dir = tmp();
+        let dir = TestDir::new();
         fs::write(dir.join("a.txt"), "content_a").unwrap();
         fs::write(dir.join("b.txt"), "content_b").unwrap();
-        let mut app = App::new(dir.clone());
+        let mut app = dir.app();
 
         assert_eq!(app.preview.content, "content_a");
         app.apply(Action::Down);
         // Navigation defers the rebuild to the next frame; draw() flushes it.
         app.flush_nav_preview();
         assert_eq!(app.preview.content, "content_b");
-
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn nav_coalesces_preview_rebuild() {
-        let dir = tmp();
+        let dir = TestDir::new();
         fs::write(dir.join("a.txt"), "content_a").unwrap();
         fs::write(dir.join("b.txt"), "content_b").unwrap();
         fs::write(dir.join("c.txt"), "content_c").unwrap();
-        let mut app = App::new(dir.clone());
+        let mut app = dir.app();
 
         // A burst of nav keys leaves the preview untouched (one rebuild per
         // frame, not per key)…
@@ -3691,38 +3092,32 @@ mod tests {
         app.flush_nav_preview();
         assert_eq!(app.preview.content, "content_c");
         assert!(!app.preview.nav_dirty);
-
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn preview_binary_file() {
-        let dir = tmp();
+        let dir = TestDir::new();
         fs::write(dir.join("bin"), b"\x00\x01\xff\xfe").unwrap();
-        let app = App::new(dir.clone());
+        let app = dir.app();
 
         assert!(app.preview.content.is_empty());
         assert_eq!(app.preview.placeholder, Some("(binary file)"));
-
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[cfg(unix)]
     #[test]
     fn preview_skips_special_files_and_device_symlinks() {
-        let dir = tmp();
+        let dir = TestDir::new();
         std::os::unix::fs::symlink("/dev/null", dir.join("device")).unwrap();
-        let mut app = App::new(dir.clone());
+        let mut app = dir.app();
         app.update_preview();
         assert_eq!(app.preview.placeholder, Some("(not a regular file)"));
         assert!(app.preview.content.is_empty());
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn diff_too_large_skips_line_differ() {
-        let dir = tmp();
-        git_init(&dir);
+        let dir = TestDir::with_initial_commit();
         git_commit_file(&dir, "big.txt", "small original\n");
         // Overwrite with a body past the diff cap. Building a full-file diff
         // view here would be O(file size) on the UI thread; instead the guard
@@ -3730,8 +3125,7 @@ mod tests {
         let huge = "x\n".repeat(crate::git::diff::DIFF_MAX_BYTES / 2 + 1024);
         fs::write(dir.join("big.txt"), &huge).unwrap();
 
-        let mut app = App::new(dir.clone());
-        app.load_git_status(); // synchronous baseline (App::new's scan is async since wave 2)
+        let mut app = dir.app_with_status();
         let idx = unstaged_idx(&app, "big.txt");
         app.state.select(Some(idx));
         app.update_preview_auto();
@@ -3750,21 +3144,17 @@ mod tests {
         stream.request_page(40, 10);
         wait_for_file_page(stream);
         assert_eq!(&*stream.rows[0].text, "x");
-
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn diff_binary_content_skips_line_differ() {
-        let dir = tmp();
-        git_init(&dir);
+        let dir = TestDir::with_initial_commit();
         git_commit_file(&dir, "data", "text original\n");
         // A NUL byte (valid UTF-8 as U+0000) makes the workdir side read as a
         // string, but the binary heuristic must still divert it.
         fs::write(dir.join("data"), b"abc\x00def\n").unwrap();
 
-        let mut app = App::new(dir.clone());
-        app.load_git_status(); // synchronous baseline (App::new's scan is async since wave 2)
+        let mut app = dir.app_with_status();
         let idx = unstaged_idx(&app, "data");
         app.state.select(Some(idx));
         app.update_preview_auto();
@@ -3774,8 +3164,6 @@ mod tests {
         assert_eq!(app.preview.diff.view.len(), 1);
         assert_eq!(app.preview.diff.view[0].spans[0].text(), "Binary file modified");
         assert!(app.preview.diff.hunks.is_empty());
-
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -3785,12 +3173,10 @@ mod tests {
         // Added: a brand-new untracked file containing a NUL byte. No line diff
         // is possible, but the placeholder must say which way the change went —
         // and color it like an addition (green).
-        let dir = tmp();
-        git_init(&dir);
+        let dir = TestDir::with_initial_commit();
         fs::write(dir.join("added.bin"), b"\x00new binary\x00").unwrap();
 
-        let mut app = App::new(dir.clone());
-        app.load_git_status(); // synchronous baseline (App::new's scan is async since wave 2)
+        let mut app = dir.app_with_status();
         let idx = unstaged_idx(&app, "added.bin");
         app.state.select(Some(idx));
         app.update_preview_auto();
@@ -3798,18 +3184,16 @@ mod tests {
         assert_eq!(app.preview.diff.view.len(), 1);
         assert!(matches!(app.preview.diff.view[0].kind, DiffLineKind::Added));
         assert_eq!(app.preview.diff.view[0].spans[0].text(), "Binary file added");
-        fs::remove_dir_all(&dir).unwrap();
+
 
         // Deleted: a committed binary file removed from disk → red placeholder.
-        let dir = tmp();
-        git_init(&dir);
+        let dir = TestDir::with_initial_commit();
         fs::write(dir.join("gone.bin"), b"\x00committed\x00").unwrap();
         git_run(&dir, &["add", "gone.bin"]);
         git_run(&dir, &["commit", "-m", "add bin", "-q"]);
         fs::remove_file(dir.join("gone.bin")).unwrap();
 
-        let mut app = App::new(dir.clone());
-        app.load_git_status(); // synchronous baseline (App::new's scan is async since wave 2)
+        let mut app = dir.app_with_status();
         let idx = unstaged_idx(&app, "gone.bin");
         app.state.select(Some(idx));
         app.update_preview_auto();
@@ -3817,7 +3201,6 @@ mod tests {
         assert_eq!(app.preview.diff.view.len(), 1);
         assert!(matches!(app.preview.diff.view[0].kind, DiffLineKind::Removed));
         assert_eq!(app.preview.diff.view[0].spans[0].text(), "Binary file deleted");
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     // -- inline image preview --
@@ -3854,9 +3237,9 @@ mod tests {
 
     #[test]
     fn preview_image_decodes_lazily_and_renders_halfblocks() {
-        let dir = tmp();
+        let dir = TestDir::new();
         fs::write(dir.join("photo.png"), test_png(4, 2)).unwrap();
-        let mut app = App::new(dir.clone());
+        let mut app = dir.app();
 
         // Selection stashes bytes; nothing decoded yet (no idle slice ran).
         assert!(matches!(app.preview.image, Some(img::PaneImg::Pending { .. })));
@@ -3903,24 +3286,20 @@ mod tests {
         // The image area is excluded from text copy — the mirror holds blanks
         // where the image sits (exercised via the selection overlay path).
         assert!(!app.preview.image_areas.is_empty());
-
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn preview_image_too_large_shows_placeholder() {
-        let dir = tmp();
+        let dir = TestDir::new();
         // Header of a real PNG followed by junk padding past the cap — never
         // read, the metadata size check trips first.
         let mut bytes = test_png(2, 2);
         bytes.resize(crate::img::IMG_MAX_BYTES as usize + 1, 0);
         fs::write(dir.join("huge.png"), &bytes).unwrap();
 
-        let app = App::new(dir.clone());
+        let app = dir.app();
         assert!(app.preview.image.is_none());
         assert_eq!(app.preview.placeholder, Some("(image too large to preview)"));
-
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[cfg(unix)]
@@ -3928,21 +3307,20 @@ mod tests {
     fn image_reader_rejects_a_fifo_without_waiting_for_a_writer() {
         use std::{process::Command, sync::mpsc, time::Duration};
 
-        let dir = tmp();
+        let dir = TestDir::new();
         let path = dir.join("pipe.png");
         assert!(Command::new("mkfifo").arg(&path).status().unwrap().success());
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || { let _ = tx.send(img::read_image_file(&path)); });
         assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap().unwrap_err(), "(not a regular file)");
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn image_worker_never_paints_a_stale_navigation_result() {
-        let dir = tmp();
+        let dir = TestDir::new();
         fs::write(dir.join("a.png"), test_png(4, 2)).unwrap();
         fs::write(dir.join("b.png"), test_png(7, 3)).unwrap();
-        let mut app = App::new(dir.clone());
+        let mut app = dir.app();
 
         // Start a.png, then navigate away before the event thread has polled
         // its worker result. The worker may already be done, but the old job
@@ -3959,15 +3337,13 @@ mod tests {
             Some(img::PaneImg::Ready { dims, .. }) => assert_eq!(*dims, (7, 3)),
             _ => panic!("new selection never received its own decode result"),
         }
-
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn image_renderer_discards_stale_viewports_and_rebuilds_from_source() {
-        let dir = tmp();
+        let dir = TestDir::new();
         fs::write(dir.join("a.png"), test_png(800, 400)).unwrap();
-        let mut app = App::new(dir.clone());
+        let mut app = dir.app();
         app.preview.rect = Rect::new(0, 0, 82, 22);
         finish_visible_images(&mut app);
         let source = match &app.preview.image {
@@ -4000,15 +3376,14 @@ mod tests {
             }
             _ => panic!("larger viewport never rendered"),
         }
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn image_renderer_never_installs_a_previous_files_protocol() {
-        let dir = tmp();
+        let dir = TestDir::new();
         fs::write(dir.join("a.png"), test_png(40, 20)).unwrap();
         fs::write(dir.join("b.png"), test_png(70, 30)).unwrap();
-        let mut app = App::new(dir.clone());
+        let mut app = dir.app();
         app.preview.rect = Rect::new(0, 0, 82, 22);
         finish_visible_images(&mut app);
         app.invalidate_image_protocols();
@@ -4024,21 +3399,18 @@ mod tests {
             }
             _ => panic!("new file never rendered"),
         }
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn git_mode_entry_drops_pending_pane_image() {
-        let dir = tmp();
-        git_init(&dir);
+        let dir = TestDir::with_initial_commit();
         // A tracked, unmodified image opens in the plain file view (no diff),
         // so its bytes sit Pending in the pane state.
         fs::write(dir.join("photo.png"), test_png(4, 2)).unwrap();
         git_run(&dir, &["add", "photo.png"]);
         git_run(&dir, &["commit", "-m", "add photo", "-q"]);
 
-        let mut app = App::new(dir.clone());
-        app.load_git_status(); // synchronous baseline (App::new's scan is async since wave 2)
+        let mut app = dir.app_with_status();
         let idx = app.entries.iter().position(|e| e.name == "photo.png").unwrap();
         app.state.select(Some(idx));
         app.update_preview_auto();
@@ -4057,23 +3429,19 @@ mod tests {
         // Leaving git mode rebuilds the file view and re-arms the image.
         app.exit_git_mode();
         assert!(matches!(app.preview.image, Some(img::PaneImg::Pending { .. })));
-
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn diff_image_modified_shows_old_and_new_blocks() {
         use crate::git::DiffLineKind;
 
-        let dir = tmp();
-        git_init(&dir);
+        let dir = TestDir::with_initial_commit();
         fs::write(dir.join("icon.png"), test_png(4, 2)).unwrap();
         git_run(&dir, &["add", "icon.png"]);
         git_run(&dir, &["commit", "-m", "add icon", "-q"]);
         fs::write(dir.join("icon.png"), test_png(6, 4)).unwrap();
 
-        let mut app = App::new(dir.clone());
-        app.load_git_status(); // synchronous baseline (App::new's scan is async since wave 2)
+        let mut app = dir.app_with_status();
         let idx = unstaged_idx(&app, "icon.png");
         app.state.select(Some(idx));
         app.update_preview_auto();
@@ -4116,20 +3484,16 @@ mod tests {
         assert!(app.preview.diff.images.iter().all(|s| s.proto.is_some()));
         assert_eq!(app.preview.diff.view[0].spans[0].text(), "4\u{d7}2 · text preview");
         assert_eq!(app.preview.diff.view[rows + 1].spans[0].text(), "6\u{d7}4 · text preview");
-
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn diff_image_added_shows_single_new_block() {
         use crate::git::DiffLineKind;
 
-        let dir = tmp();
-        git_init(&dir);
+        let dir = TestDir::with_initial_commit();
         fs::write(dir.join("new.png"), test_png(2, 2)).unwrap();
 
-        let mut app = App::new(dir.clone());
-        app.load_git_status(); // synchronous baseline (App::new's scan is async since wave 2)
+        let mut app = dir.app_with_status();
         let idx = unstaged_idx(&app, "new.png");
         app.state.select(Some(idx));
         app.update_preview_auto();
@@ -4138,14 +3502,11 @@ mod tests {
         assert!(!app.preview.diff.images[0].spec.old_side);
         assert!(matches!(app.preview.diff.view[0].kind, DiffLineKind::Added));
         assert!(app.preview.diff.view[0].spans.is_empty());
-
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn commit_full_diff_embeds_image_block_between_text_diffs() {
-        let dir = tmp();
-        git_init(&dir);
+        let dir = TestDir::with_initial_commit();
         git_commit_file(&dir, "a.txt", "one\n");
         fs::write(dir.join("logo.png"), test_png(3, 3)).unwrap();
         fs::write(dir.join("a.txt"), "one\ntwo\n").unwrap();
@@ -4183,8 +3544,6 @@ mod tests {
         // relayout — only single-file diffs stretch to the pane.
         assert!(matches!(result.img_sizing, git::diff::ImgSizing::Fixed));
         assert_eq!(spec.rows, crate::img::IMG_DIFF_ROWS);
-
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -4193,12 +3552,10 @@ mod tests {
         // nav_dirty flush (draw-time rebuild), not a direct update_preview —
         // the image diff must come up, and once the worker result lands the
         // reserved rows render as half-block cells.
-        let dir = tmp();
-        git_init(&dir);
+        let dir = TestDir::with_initial_commit();
         fs::write(dir.join("a.png"), test_png(4, 2)).unwrap();
 
-        let mut app = App::new(dir.clone());
-        app.load_git_status(); // synchronous baseline (App::new's scan is async since wave 2)
+        let mut app = dir.app_with_status();
         let mut term = test_terminal();
         // Initial selection is the `.git/` dir row in this minimal repo.
         app.apply(Action::Down);
@@ -4232,18 +3589,14 @@ mod tests {
             snapshot.contains("4\u{d7}2"),
             "label must show the bare resolution:\n{snapshot}"
         );
-
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn single_file_image_diff_relayouts_to_pane() {
-        let dir = tmp();
-        git_init(&dir);
+        let dir = TestDir::with_initial_commit();
         fs::write(dir.join("tall.png"), test_png(4, 300)).unwrap();
 
-        let mut app = App::new(dir.clone());
-        app.load_git_status(); // synchronous baseline (App::new's scan is async since wave 2)
+        let mut app = dir.app_with_status();
         let idx = unstaged_idx(&app, "tall.png");
         app.state.select(Some(idx));
         app.update_preview_auto();
@@ -4271,18 +3624,14 @@ mod tests {
         app.preview.height = 10;
         assert!(app.relayout_images_if_needed());
         assert_eq!(app.preview.diff.images[0].spec.rows, 9);
-
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn image_pending_scoped_to_visible_window() {
-        let dir = tmp();
-        git_init(&dir);
+        let dir = TestDir::with_initial_commit();
         fs::write(dir.join("pic.png"), test_png(2, 2)).unwrap();
 
-        let mut app = App::new(dir.clone());
-        app.load_git_status(); // synchronous baseline (App::new's scan is async since wave 2)
+        let mut app = dir.app_with_status();
         let idx = unstaged_idx(&app, "pic.png");
         app.state.select(Some(idx));
         app.update_preview_auto();
@@ -4298,8 +3647,6 @@ mod tests {
         assert!(app.preview.image_pending_for(app.preview.page_height()));
         finish_visible_images(&mut app);
         assert!(!app.preview.image_pending_for(app.preview.page_height()));
-
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     // -- rendering --
@@ -4338,14 +3685,14 @@ mod tests {
 
     #[test]
     fn no_stale_content_after_switching_files() {
-        let dir = tmp();
+        let dir = TestDir::new();
         // File with many lines
         let long_content = (0..20).map(|i| format!("LONG_LINE_{i}")).collect::<Vec<_>>().join("\n");
         fs::write(dir.join("a_long.txt"), &long_content).unwrap();
         // File with one line
         fs::write(dir.join("b_short.txt"), "tiny").unwrap();
 
-        let mut app = App::new(dir.clone());
+        let mut app = dir.app();
         let mut term = test_terminal();
 
         // Frame 1: preview of long file
@@ -4360,19 +3707,17 @@ mod tests {
         let snap2 = render_snapshot(&mut term, &mut app);
         assert!(snap2.contains("tiny"), "short file content must be visible");
         assert!(!snap2.contains("LONG_LINE"), "stale content from long file leaked into frame 2");
-
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn no_stale_content_after_entering_directory() {
-        let dir = tmp();
+        let dir = TestDir::new();
         let sub = dir.join("sub");
         fs::create_dir(&sub).unwrap();
         fs::write(sub.join("inner.txt"), "").unwrap();
         fs::write(dir.join("z_file.txt"), "MARKER_TEXT_ABC").unwrap();
 
-        let mut app = App::new(dir.clone());
+        let mut app = dir.app();
         let mut term = test_terminal();
 
         // Navigate to file, render its preview
@@ -4387,8 +3732,6 @@ mod tests {
         // Render inside sub/ — old preview must be gone
         let snap2 = render_snapshot(&mut term, &mut app);
         assert!(!snap2.contains("MARKER_TEXT_ABC"), "stale preview leaked after entering directory");
-
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     /// The real artifact test: render two frames through ratatui's diff pipeline,
@@ -4396,13 +3739,13 @@ mod tests {
     /// Compare cell-by-cell. Any difference means the diff left stale content.
     #[test]
     fn diff_matches_fresh_render() {
-        let dir = tmp();
+        let dir = TestDir::new();
         let long = (0..20).map(|i| format!("LONG_LINE_{i}")).collect::<Vec<_>>().join("\n");
         fs::write(dir.join("a_long.txt"), &long).unwrap();
         fs::write(dir.join("b_short.txt"), "tiny").unwrap();
 
         // Path 1: render long file, then switch to short file (diff path)
-        let mut app = App::new(dir.clone());
+        let mut app = dir.app();
         let mut term = test_terminal();
         term.draw(|f| draw(f, &mut app)).unwrap(); // frame 1: long file
         app.apply(Action::Down);
@@ -4410,7 +3753,7 @@ mod tests {
         let diffed = term.backend().buffer().clone();
 
         // Path 2: render short file from scratch (no prior frame)
-        let mut app2 = App::new(dir.clone());
+        let mut app2 = dir.app();
         app2.apply(Action::Down); // select short file
         let mut fresh_term = test_terminal();
         fresh_term.draw(|f| draw(f, &mut app2)).unwrap();
@@ -4428,8 +3771,6 @@ mod tests {
                 );
             }
         }
-
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     /// Perf lock-in for the tmux win: a forced full repaint (`swap_buffers`×2,
@@ -4439,7 +3780,7 @@ mod tests {
     /// unconditional `swap_buffers`×2 was reintroduced before every `draw`).
     #[test]
     fn incremental_draw_emits_fewer_bytes_than_full_repaint() {
-        let dir = tmp();
+        let dir = TestDir::new();
         for i in 0..8 {
             fs::write(
                 dir.join(format!("f{i}.txt")),
@@ -4447,7 +3788,7 @@ mod tests {
             )
             .unwrap();
         }
-        let mut app = App::new(dir.clone());
+        let mut app = dir.app();
         let mut term = ansi_terminal(80, 24);
         term.draw(|f| draw(f, &mut app)).unwrap(); // frame 1 (prev buffer was blank)
 
@@ -4470,7 +3811,6 @@ mod tests {
              selection-move frame emitted {incremental}; the full repaint \
              should be far larger (did the cell-diff regress to full repaint?)",
         );
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A one-row selection move should change only a small fraction of cells —
@@ -4479,11 +3819,11 @@ mod tests {
     /// are identical frame-to-frame, so ratatui's diff has little to emit.
     #[test]
     fn selection_move_changes_few_cells() {
-        let dir = tmp();
+        let dir = TestDir::new();
         for i in 0..8 {
             fs::write(dir.join(format!("f{i}.txt")), format!("content {i}\n")).unwrap();
         }
-        let mut app = App::new(dir.clone());
+        let mut app = dir.app();
         let mut term = test_terminal();
         term.draw(|f| draw(f, &mut app)).unwrap();
         let prev = term.backend().buffer().clone();
@@ -4501,7 +3841,6 @@ mod tests {
             "a one-row selection move changed {changed} of {total} cells; \
              expected a small fraction",
         );
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     /// End-to-end artifact test: uses CrosstermBackend writing to a buffer,
@@ -4509,12 +3848,12 @@ mod tests {
     /// that no stale content from the previous frame remains on screen.
     #[test]
     fn no_artifacts_through_crossterm_backend() {
-        let dir = tmp();
+        let dir = TestDir::new();
         let long = (0..20).map(|i| format!("LONG_LINE_{i}")).collect::<Vec<_>>().join("\n");
         fs::write(dir.join("a_long.txt"), &long).unwrap();
         fs::write(dir.join("b_short.txt"), "tiny").unwrap();
 
-        let mut app = App::new(dir.clone());
+        let mut app = dir.app();
         let mut term = ansi_terminal(80, 24);
 
         // Frame 1: long file preview
@@ -4539,8 +3878,6 @@ mod tests {
                 "artifact on row {row}: {line:?}"
             );
         }
-
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     /// Helper: render current app state through CrosstermBackend + vt100,
@@ -4561,13 +3898,13 @@ mod tests {
 
     #[test]
     fn highlight_does_not_stick() {
-        let dir = tmp();
+        let dir = TestDir::new();
         fs::write(dir.join("aaa.txt"), "a").unwrap();
         fs::write(dir.join("bbb.txt"), "b").unwrap();
         fs::write(dir.join("ccc.txt"), "c").unwrap();
         fs::write(dir.join("ddd.txt"), "d").unwrap();
 
-        let mut app = App::new(dir.clone());
+        let mut app = dir.app();
         let (w, h) = (60u16, 10u16);
 
         // Navigate down through all files, then back up
@@ -4618,7 +3955,6 @@ mod tests {
             }
         }
 
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     // Regression: the idle event loop must stop fast-polling once the *visible*
@@ -4691,13 +4027,13 @@ mod tests {
 
     #[test]
     fn visual_inspection() {
-        let dir = tmp();
+        let dir = TestDir::new();
         fs::create_dir(dir.join("src")).unwrap();
         fs::write(dir.join("src").join("main.rs"), "fn main() {\n    println!(\"hello\");\n}\n").unwrap();
         fs::write(dir.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
         fs::write(dir.join("README.md"), "# Demo\nA test project.\n").unwrap();
 
-        let mut app = App::new(dir.clone());
+        let mut app = dir.app();
 
         // Frame 1: first entry selected (src/ directory)
         let screen = vt_screenshot(&mut app, 60, 15);
@@ -4721,13 +4057,11 @@ mod tests {
         for line in &screen {
             eprintln!("|{line}|");
         }
-
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn interactive_session_no_artifacts() {
-        let dir = tmp();
+        let dir = TestDir::new();
         fs::create_dir(dir.join("src")).unwrap();
         fs::write(dir.join("src").join("main.rs"), "fn main() {\n    println!(\"hello\");\n}\n").unwrap();
         fs::write(dir.join("src").join("lib.rs"), "pub fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n").unwrap();
@@ -4736,7 +4070,7 @@ mod tests {
         fs::write(dir.join("Cargo.toml"), "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n").unwrap();
         fs::write(dir.join("README.md"), "# My Project\nThis is a demo.\n").unwrap();
 
-        let mut app = App::new(dir.clone());
+        let mut app = dir.app();
         let (w, h) = (70, 18);
 
         let steps: &[(&str, Option<Action>)] = &[
@@ -4758,7 +4092,7 @@ mod tests {
         ];
 
         // Collect the "expected" screen for each state rendered fresh
-        let mut app_fresh = App::new(dir.clone());
+        let mut app_fresh = dir.app();
         let mut fresh_screens: Vec<Vec<String>> = Vec::new();
 
         // Replay same actions on fresh app, each time rendering from scratch
@@ -4797,15 +4131,13 @@ mod tests {
                 );
             }
         }
-
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn all_cells_covered_by_widgets() {
-        let dir = tmp();
+        let dir = TestDir::new();
         fs::write(dir.join("test.txt"), "hello").unwrap();
-        let mut app = App::new(dir.clone());
+        let mut app = dir.app();
         let mut term = test_terminal();
 
         // Render two frames (double-buffer needs two frames to expose gaps)
@@ -4826,20 +4158,18 @@ mod tests {
                 );
             }
         }
-
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn staged_tree_structure() {
-        // Test that staged_dir_children builds proper tree from flat paths
+        // Staged directories group the flat file list.
         let files = vec![
             ("src/main.rs".to_owned(), GitFileStatus::Modified, Some((2, 1))),
             ("src/components/foo.rs".to_owned(), GitFileStatus::Added, None),
             ("README.md".to_owned(), GitFileStatus::Modified, Some((1, 0))),
         ];
 
-        let tree = build_staged_tree(&files);
+        let tree = staged_tree(&files, "", 0, |_| true);
 
         // Should have: src/ (dir, expanded), main.rs, components/ (dir, expanded), foo.rs, README.md
         // Sorted: dirs first, then files, case-insensitive
@@ -4886,7 +4216,7 @@ mod tests {
             ("a.rs".to_owned(), GitFileStatus::Modified, None),
             ("b.rs".to_owned(), GitFileStatus::Added, None),
         ];
-        let tree = build_staged_tree(&files);
+        let tree = staged_tree(&files, "", 0, |_| true);
         assert_eq!(tree.len(), 2);
         // staged_visual_len = 1 (header) + 2 (entries) = 3
     }
@@ -4967,30 +4297,14 @@ mod tests {
 
     // ── M0: TDD guardrails for untested paths ────────────────────
 
-    /// Initialize a git repository at `dir` with user config and an initial empty commit.
-    fn git_init(dir: &std::path::Path) {
-        git_run(dir, &["init", "-q"]);
-        git_run(dir, &["symbolic-ref", "HEAD", "refs/heads/main"]);
-        git_run(dir, &["config", "user.email", "t@t.t"]);
-        git_run(dir, &["config", "user.name", "t"]);
-        git_run(dir, &["commit", "--allow-empty", "-m", "init", "-q"]);
+    /// Write `content` to `rel` inside `dir` and commit it.
+    fn entry_idx(app: &App, rel: &str) -> usize {
+        app.entries.iter().position(|e| e.rel_path == rel)
+            .unwrap_or_else(|| panic!("{rel} not in entries"))
     }
 
-    /// Write `content` to `rel` inside `dir` and commit it.
     fn git_commit_file(dir: &std::path::Path, rel: &str, content: &str) {
         git_commit_file_with_message(dir, rel, content, &["c"]);
-    }
-
-    /// Run `git <args>` in `dir`, panic on failure.
-    fn git_run(dir: &std::path::Path, args: &[&str]) {
-        let ok = std::process::Command::new("git")
-            .args(args)
-            .current_dir(dir)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .map_or(false, |s| s.success());
-        assert!(ok, "git {args:?} failed");
     }
 
     /// Unified-list index of an unstaged entry by rel_path.
@@ -5002,13 +4316,11 @@ mod tests {
 
     #[test]
     fn stage_file_moves_entry_to_staged_section() {
-        let dir = tmp();
-        git_init(&dir);
+        let dir = TestDir::with_initial_commit();
         git_commit_file(&dir, "a.rs", "original\nsecond\n");
         fs::write(dir.join("a.rs"), "modified\nsecond\n").unwrap();
 
-        let mut app = App::new(dir.clone());
-        app.load_git_status(); // synchronous baseline (App::new's scan is async since wave 2)
+        let mut app = dir.app_with_status();
         let idx = unstaged_idx(&app, "a.rs");
         app.state.select(Some(idx));
 
@@ -5016,14 +4328,11 @@ mod tests {
 
         assert!(app.staged_files.iter().any(|(p, _, _)| p == "a.rs"),
             "a.rs should be in staged_files after StageFile");
-
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn file_operations_treat_wildcard_names_literally() {
-        let dir = tmp();
-        git_init(&dir);
+        let dir = TestDir::with_initial_commit();
         for name in ["a*.rs", "abc.rs"] {
             fs::write(dir.join(name), "original\n").unwrap();
         }
@@ -5032,8 +4341,7 @@ mod tests {
         for name in ["a*.rs", "abc.rs"] {
             fs::write(dir.join(name), "modified\n").unwrap();
         }
-        let mut app = App::new(dir.clone());
-        app.load_git_status();
+        let mut app = dir.app_with_status();
         app.state.select(Some(unstaged_idx(&app, "a*.rs")));
         app.apply(Action::StageFile);
         assert_eq!(app.staged_files.len(), 1, "only the selected file should be staged");
@@ -5042,19 +4350,16 @@ mod tests {
         git::ops::discard_file(&mut app, Path::new("a*.rs"), true);
         assert_eq!(fs::read(dir.join("a*.rs")).unwrap(), b"original\n");
         assert_eq!(fs::read(dir.join("abc.rs")).unwrap(), b"modified\n");
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn changing_directory_drops_previous_staged_paths_immediately() {
-        let dir = tmp();
-        git_init(&dir);
+        let dir = TestDir::with_initial_commit();
         fs::write(dir.join("staged.rs"), "staged\n").unwrap();
         git_run(&dir, &["add", "staged.rs"]);
         fs::create_dir(dir.join("sub")).unwrap();
         fs::write(dir.join("sub/child.rs"), "child\n").unwrap();
-        let mut app = App::new(dir.clone());
-        app.load_git_status();
+        let mut app = dir.app_with_status();
         assert!(!app.staged_entries.is_empty());
         app.state.select(Some(unstaged_idx(&app, "sub")));
 
@@ -5064,23 +4369,30 @@ mod tests {
         assert!(app.staged_entries.is_empty());
         assert!(app.staged_files.is_empty());
         assert_eq!(app.selected_entry().unwrap().rel_path, "child.rs");
-        assert_eq!(app.git.repo_root.as_ref(), Some(&dir));
-        fs::remove_dir_all(dir).unwrap();
+        assert_eq!(app.git.repo_root.as_deref(), Some(&*dir));
+    }
+
+    #[track_caller]
+    fn wait_for_status_scan(app: &mut App, seconds: u64) {
+        use std::time::{Duration, Instant};
+        let deadline = Instant::now() + Duration::from_secs(seconds);
+        while !app.try_finish_git_status() {
+            assert!(Instant::now() < deadline, "background status scan timed out");
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 
     #[test]
     fn async_git_status_matches_sync() {
         // The offloaded scan + apply must produce exactly the same badges,
         // staged section, and diff stats as the synchronous path.
-        let dir = tmp();
-        git_init(&dir);
+        let dir = TestDir::with_initial_commit();
         git_commit_file(&dir, "a.rs", "original\nsecond\n");
         git_commit_file(&dir, "keep.rs", "kept\n");
         fs::write(dir.join("a.rs"), "modified\nsecond\n").unwrap(); // unstaged modify
         fs::write(dir.join("new.rs"), "brand new\n").unwrap(); // untracked
 
-        let mut app = App::new(dir.clone());
-        app.load_git_status(); // synchronous baseline
+        let mut app = dir.app_with_status();
         let sync_badges: Vec<(String, GitFileStatus)> = app
             .entries
             .iter()
@@ -5096,15 +4408,7 @@ mod tests {
         app.spawn_git_status();
         assert!(app.git_status_loading && !app.git_status_spawn);
 
-        let mut finished = false;
-        for _ in 0..3000 {
-            if app.try_finish_git_status() {
-                finished = true;
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-        assert!(finished, "background scan never completed");
+        wait_for_status_scan(&mut app, 3);
         assert!(!app.git_status_loading, "loading must clear on completion");
 
         let async_badges: Vec<(String, GitFileStatus)> = app
@@ -5117,45 +4421,27 @@ mod tests {
         assert_eq!(async_badges, sync_badges, "async badges must match the sync scan");
         assert_eq!(async_stats, sync_stats, "async diff stats must match");
         assert_eq!(app.staged_files, sync_staged, "async staged section must match");
-
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn persistent_status_worker_handles_multiple_app_scans() {
-        let dir = tmp();
-        git_init(&dir);
+        let dir = TestDir::with_initial_commit();
         git_commit_file(&dir, "a.rs", "one\n");
-        let mut app = App::new(dir.clone());
+        let mut app = dir.app();
 
         app.spawn_git_status();
-        for _ in 0..3000 {
-            if app.try_finish_git_status() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
+        wait_for_status_scan(&mut app, 3);
         assert!(!app.git_status_loading, "first worker scan must finish");
-        assert!(app.status_worker_tx.is_some(), "worker must remain installed");
-        assert!(
-            app.git_status_rx.is_none() && app.status_worker_rx.is_some(),
-            "persistent reply receiver must survive the existing drain reset"
-        );
+        assert!(app.status_worker.is_some(), "worker and reply channel must remain installed");
+        assert!(!app.try_finish_git_status(), "idle worker has no other result");
 
         fs::write(dir.join("a.rs"), "two\n").unwrap();
         app.request_git_status();
         app.spawn_git_status();
-        for _ in 0..3000 {
-            if app.try_finish_git_status() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
+        wait_for_status_scan(&mut app, 3);
         assert!(!app.git_status_loading, "second worker scan must finish");
         let entry = app.entries.iter().find(|e| e.rel_path == "a.rs").unwrap();
         assert_eq!(entry.git_status, GitFileStatus::Modified);
-
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -5163,26 +4449,16 @@ mod tests {
         // While the commit browser is open, the background status scan carries
         // the staged/unstaged pseudo-node file lists (include_working) so the
         // UI thread never re-walks the index/workdir on watch/focus refreshes.
-        let dir = tmp();
-        git_init(&dir);
+        let dir = TestDir::with_initial_commit();
         git_commit_file(&dir, "a.rs", "one\n");
-        let mut app = App::new(dir.clone());
-        app.load_git_status(); // synchronous baseline (App::new's scan is async since wave 2)
+        let mut app = dir.app_with_status();
         app.enter_git_mode();
         assert!(app.git_mode.unstaged.is_none(), "clean tree: no unstaged node");
 
         fs::write(dir.join("a.rs"), "two\n").unwrap();
         app.request_git_status();
         app.spawn_git_status();
-        let mut finished = false;
-        for _ in 0..3000 {
-            if app.try_finish_git_status() {
-                finished = true;
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-        assert!(finished, "background scan never completed");
+        wait_for_status_scan(&mut app, 3);
 
         let unstaged = app
             .git_mode
@@ -5191,15 +4467,12 @@ mod tests {
             .expect("async scan must refresh the unstaged working node");
         assert_eq!(unstaged.files.len(), 1);
         assert_eq!(unstaged.files[0].rel_path, "a.rs");
-
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn git_status_request_coalesces_while_loading() {
-        let dir = tmp();
-        git_init(&dir);
-        let mut app = App::new(dir.clone());
+        let dir = TestDir::with_initial_commit();
+        let mut app = dir.app();
 
         // An idle request arms the spawn flag.
         app.git_status_loading = false;
@@ -5210,8 +4483,7 @@ mod tests {
 
         // A request that arrives while a scan is in flight defers via `rescan`
         // instead of spawning a second worker.
-        app.git_status_spawn = false;
-        app.git_status_loading = true;
+        app.spawn_git_status();
         app.request_git_status();
         assert!(
             app.git_status_rescan && !app.git_status_spawn,
@@ -5220,25 +4492,25 @@ mod tests {
 
         // When the in-flight scan lands, rearm turns the pending rescan into a
         // single fresh spawn.
-        app.rearm_git_status();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !app.try_finish_git_status() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
         assert!(
             app.git_status_spawn && !app.git_status_rescan,
             "rearm must convert a pending rescan into one spawn",
         );
-
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn unstage_file_moves_back_to_files() {
-        let dir = tmp();
-        git_init(&dir);
+        let dir = TestDir::with_initial_commit();
         git_commit_file(&dir, "a.rs", "original\n");
         fs::write(dir.join("a.rs"), "modified\n").unwrap();
         git_run(&dir, &["add", "a.rs"]);
 
-        let mut app = App::new(dir.clone());
-        app.load_git_status(); // synchronous baseline (App::new's scan is async since wave 2)
+        let mut app = dir.app_with_status();
         assert!(app.staged_files.iter().any(|(p, _, _)| p == "a.rs"),
             "precondition: a.rs staged");
 
@@ -5254,21 +4526,17 @@ mod tests {
                 && e.git_status == GitFileStatus::Modified),
             "a.rs should return to entries as Modified"
         );
-
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn file_diff_hunk_keys_stay_at_the_end_after_scrolling() {
-        let dir = tmp();
-        git_init(&dir);
+        let dir = TestDir::with_initial_commit();
         let original: String = (0..40).map(|i| format!("line {i}\n")).collect();
         git_commit_file(&dir, "a.rs", &original);
         let modified = original.replace("line 5\n", "first\n").replace("line 25\n", "second\n");
         fs::write(dir.join("a.rs"), modified).unwrap();
 
-        let mut app = App::new(dir.clone());
-        app.load_git_status();
+        let mut app = dir.app_with_status();
         app.state.select(Some(unstaged_idx(&app, "a.rs")));
         app.update_preview_auto();
         let [first, second] = app.preview.diff.hunk_starts[..] else {
@@ -5293,14 +4561,11 @@ mod tests {
         assert_eq!(app.preview.scroll, first - 1);
         input::process_key(&mut app, previous);
         assert_eq!(app.preview.scroll, first - 1);
-
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn stage_hunk_reduces_diff() {
-        let dir = tmp();
-        git_init(&dir);
+        let dir = TestDir::with_initial_commit();
         let orig: String = (0..50).map(|i| format!("line {i}\n")).collect();
         git_commit_file(&dir, "a.rs", &orig);
         let modified: String = (0..50).map(|i| match i {
@@ -5310,8 +4575,7 @@ mod tests {
         }).collect();
         fs::write(dir.join("a.rs"), &modified).unwrap();
 
-        let mut app = App::new(dir.clone());
-        app.load_git_status(); // synchronous baseline (App::new's scan is async since wave 2)
+        let mut app = dir.app_with_status();
         let idx = unstaged_idx(&app, "a.rs");
         app.state.select(Some(idx));
         app.update_preview_auto();
@@ -5321,15 +4585,12 @@ mod tests {
 
         assert_eq!(app.preview.diff.hunks.len(), 1,
             "after staging hunk 0, one unstaged hunk should remain");
-
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[cfg(unix)]
     #[test]
     fn working_diffs_read_symlink_targets_instead_of_target_contents() {
-        let dir = tmp();
-        git_init(&dir);
+        let dir = TestDir::with_initial_commit();
         fs::write(dir.join("old-target"), "unrelated old content\n").unwrap();
         fs::write(dir.join("new-target"), "unrelated new content\n").unwrap();
         std::os::unix::fs::symlink("old-target", dir.join("link")).unwrap();
@@ -5337,11 +4598,10 @@ mod tests {
         git_run(&dir, &["commit", "-qm", "link"]);
         fs::remove_file(dir.join("link")).unwrap();
         std::os::unix::fs::symlink("new-target", dir.join("link")).unwrap();
-        let mut app = App::new(dir.clone());
-        app.load_git_status();
+        let mut app = dir.app_with_status();
         app.state.select(Some(unstaged_idx(&app, "link")));
         app.update_preview_auto();
-        assert_eq!(&*app.preview.diff.segs[0].content_new, "new-target");
+        assert_eq!(&*app.preview.diff.segs[0].new.content, "new-target");
         let link = app.selected_entry().unwrap().clone();
         let result = app.git_mode_load_working_file_diff(false, &link).unwrap();
         assert_eq!(&*result.segments[0].content_new, "new-target");
@@ -5351,7 +4611,6 @@ mod tests {
         assert_eq!(repo.find_blob(ie.id).unwrap().content(), b"new-target");
         assert!(git::ops::apply_patch(&app, 0, &["--reverse"]));
         assert_eq!(fs::read_link(dir.join("link")).unwrap(), Path::new("old-target"));
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[cfg(unix)]
@@ -5359,16 +4618,14 @@ mod tests {
     fn staging_new_file_hunks_preserves_executable_and_symlink_modes() {
         use std::os::unix::fs::PermissionsExt;
         for mode in [0o100755, 0o120000] {
-            let dir = tmp();
-            git_init(&dir);
+            let dir = TestDir::with_initial_commit();
             if mode == 0o120000 {
                 std::os::unix::fs::symlink("missing-target", dir.join("new-file")).unwrap();
             } else {
                 fs::write(dir.join("new-file"), "#!/bin/sh\necho hello\n").unwrap();
                 fs::set_permissions(dir.join("new-file"), fs::Permissions::from_mode(0o755)).unwrap();
             }
-            let mut app = App::new(dir.clone());
-            app.load_git_status();
+            let mut app = dir.app_with_status();
             app.state.select(Some(unstaged_idx(&app, "new-file")));
             app.update_preview_auto();
             assert!(git::ops::apply_patch(&app, 0, &["--cached"]));
@@ -5386,7 +4643,7 @@ mod tests {
             } else {
                 assert_ne!(metadata.permissions().mode() & 0o111, 0);
             }
-            fs::remove_dir_all(dir).unwrap();
+
         }
     }
 
@@ -5395,14 +4652,12 @@ mod tests {
     fn staging_a_new_hunk_uses_gits_owner_execute_bit_rule() {
         use std::os::unix::fs::PermissionsExt;
 
-        let dir = tmp();
-        git_init(&dir);
+        let dir = TestDir::with_initial_commit();
         git_run(&dir, &["config", "core.filemode", "true"]);
         let file = dir.join("new-file");
         fs::write(&file, "line\n").unwrap();
         fs::set_permissions(&file, fs::Permissions::from_mode(0o654)).unwrap();
-        let mut app = App::new(dir.clone());
-        app.load_git_status();
+        let mut app = dir.app_with_status();
         app.state.select(Some(unstaged_idx(&app, "new-file")));
         app.update_preview_auto();
 
@@ -5410,18 +4665,15 @@ mod tests {
         let repo = git2::Repository::open(&dir).unwrap();
         let index = repo.index().unwrap();
         assert_eq!(index.get_path(Path::new("new-file"), 0).unwrap().mode, 0o100644);
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn hunk_patches_quote_unusual_file_names() {
         for name in ["tab\tname.rs", "line\nname.rs", "quote\"name.rs", "back\\slash.rs", "имя.rs"] {
-            let dir = tmp();
-            git_init(&dir);
+            let dir = TestDir::with_initial_commit();
             git_commit_file(&dir, name, "old\n");
             fs::write(dir.join(name), "new\n").unwrap();
-            let mut app = App::new(dir.clone());
-            app.load_git_status();
+            let mut app = dir.app_with_status();
             app.state.select(Some(unstaged_idx(&app, name)));
             app.update_preview_auto();
             assert!(git::ops::apply_patch(&app, 0, &["--cached"]), "{name:?}");
@@ -5430,19 +4682,17 @@ mod tests {
             assert_eq!(repo.find_blob(ie.id).unwrap().content(), b"new\n");
             assert!(git::ops::apply_patch(&app, 0, &["--reverse"]));
             assert_eq!(fs::read(dir.join(name)).unwrap(), b"old\n");
-            fs::remove_dir_all(dir).unwrap();
+
         }
     }
 
     #[test]
     fn whitespace_only_diff_has_no_hunks() {
-        let dir = tmp();
-        git_init(&dir);
+        let dir = TestDir::with_initial_commit();
         git_commit_file(&dir, "a.rs", "fn main() {\n    call();\n}\n");
         let formatted = "fn main (){ \n\tcall ();\t\n} \n";
         fs::write(dir.join("a.rs"), formatted).unwrap();
-        let mut app = App::new(dir.clone());
-        app.load_git_status();
+        let mut app = dir.app_with_status();
         app.state.select(Some(unstaged_idx(&app, "a.rs")));
         app.update_preview_auto();
         assert!(app.preview.diff.hunks.is_empty());
@@ -5450,23 +4700,20 @@ mod tests {
         assert_eq!(app.preview.diff.view.len(), 3);
         assert!(app.preview.diff.view.iter().all(|l| l.kind == git::DiffLineKind::Unchanged));
         assert_eq!(app.preview.diff.view[1].spans[0].text(), "\tcall ();\t");
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn whitespace_context_survives_hunk_actions() {
         for staged in [false, true] {
             for discard in [false, true] {
-                let dir = tmp();
-                git_init(&dir);
+                let dir = TestDir::with_initial_commit();
                 let original = "before();\nold();\nafter();\n";
                 let modified = "  before (); \nnew();\n\tafter ();\n";
                 let formatting_only = "  before (); \nold();\n\tafter ();\n";
                 git_commit_file(&dir, "a.rs", original);
                 fs::write(dir.join("a.rs"), modified).unwrap();
                 if staged { git_run(&dir, &["add", "a.rs"]); }
-                let mut app = App::new(dir.clone());
-                app.load_git_status();
+                let mut app = dir.app_with_status();
                 app.state.select(Some(if staged { 1 } else { unstaged_idx(&app, "a.rs") }));
                 app.update_preview_auto();
                 assert_eq!(app.preview.diff.hunks.len(), 1);
@@ -5480,7 +4727,7 @@ mod tests {
                 assert_eq!(repo.find_blob(ie.id).unwrap().content(), expected_index.as_bytes());
                 assert_eq!(fs::read(dir.join("a.rs")).unwrap(),
                     if discard { formatting_only } else { modified }.as_bytes());
-                fs::remove_dir_all(dir).unwrap();
+
             }
         }
     }
@@ -5493,12 +4740,10 @@ mod tests {
             ("old", "new\n"),
             ("first\r\nold\r\nlast\r\n", "first\r\nnew\r\nlast\r\n"),
         ] {
-            let dir = tmp();
-            git_init(&dir);
+            let dir = TestDir::with_initial_commit();
             git_commit_file(&dir, "a.rs", old);
             fs::write(dir.join("a.rs"), new).unwrap();
-            let mut app = App::new(dir.clone());
-            app.load_git_status();
+            let mut app = dir.app_with_status();
             app.state.select(Some(unstaged_idx(&app, "a.rs")));
             app.update_preview_auto();
             assert_eq!(app.preview.diff.hunks.len(), 1);
@@ -5508,7 +4753,7 @@ mod tests {
             assert_eq!(repo.find_blob(ie.id).unwrap().content(), new.as_bytes());
             assert!(git::ops::apply_patch(&app, 0, &["--reverse"]));
             assert_eq!(fs::read(dir.join("a.rs")).unwrap(), old.as_bytes());
-            fs::remove_dir_all(dir).unwrap();
+
         }
     }
 
@@ -5517,16 +4762,14 @@ mod tests {
         for old in [None, Some(""), Some("old\n")] {
             for new in [None, Some(""), Some("new\n")] {
                 if old.unwrap_or("") == new.unwrap_or("") { continue; }
-                let dir = tmp();
-                git_init(&dir);
+                let dir = TestDir::with_initial_commit();
                 if let Some(content) = old { git_commit_file(&dir, "a.rs", content); }
                 if let Some(content) = new {
                     fs::write(dir.join("a.rs"), content).unwrap();
                 } else {
                     fs::remove_file(dir.join("a.rs")).unwrap();
                 }
-                let mut app = App::new(dir.clone());
-                app.load_git_status();
+                let mut app = dir.app_with_status();
                 app.state.select(Some(unstaged_idx(&app, "a.rs")));
                 app.update_preview_auto();
                 assert!(git::ops::apply_patch(&app, 0, &["--cached"]), "{old:?} -> {new:?}");
@@ -5541,21 +4784,19 @@ mod tests {
                 index.read(true).unwrap();
                 let ie = index.get_path(Path::new("a.rs"), 0);
                 assert_eq!(ie.is_some(), old.is_some(), "reverse {old:?} -> {new:?}");
-                fs::remove_dir_all(dir).unwrap();
+
             }
         }
     }
 
     #[test]
     fn discard_hunk_unstaged_reverts_workdir() {
-        let dir = tmp();
-        git_init(&dir);
+        let dir = TestDir::with_initial_commit();
         let orig = "hello\nworld\n";
         git_commit_file(&dir, "a.rs", orig);
         fs::write(dir.join("a.rs"), "hello\nCHANGED\n").unwrap();
 
-        let mut app = App::new(dir.clone());
-        app.load_git_status(); // synchronous baseline (App::new's scan is async since wave 2)
+        let mut app = dir.app_with_status();
         let idx = unstaged_idx(&app, "a.rs");
         app.state.select(Some(idx));
         app.update_preview_auto();
@@ -5565,21 +4806,17 @@ mod tests {
 
         let content = fs::read_to_string(dir.join("a.rs")).unwrap();
         assert_eq!(content, orig, "workdir content must revert to committed");
-
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn discard_hunk_staged_removes_from_index_and_workdir() {
-        let dir = tmp();
-        git_init(&dir);
+        let dir = TestDir::with_initial_commit();
         let orig = "a\nb\nc\n";
         git_commit_file(&dir, "f.rs", orig);
         fs::write(dir.join("f.rs"), "a\nX\nc\n").unwrap();
         git_run(&dir, &["add", "f.rs"]);
 
-        let mut app = App::new(dir.clone());
-        app.load_git_status(); // synchronous baseline (App::new's scan is async since wave 2)
+        let mut app = dir.app_with_status();
         assert!(app.staged_files.iter().any(|(p, _, _)| p == "f.rs"));
 
         app.state.select(Some(1));
@@ -5593,19 +4830,15 @@ mod tests {
             "staged entry for f.rs removed after discard");
         let content = fs::read_to_string(dir.join("f.rs")).unwrap();
         assert_eq!(content, orig, "workdir reverted to original");
-
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn hunk_discard_requires_confirmation_for_the_same_patch() {
-        let dir = tmp();
+        let dir = TestDir::with_initial_commit();
         let file = dir.join("a.rs");
-        git_init(&dir);
         git_commit_file(&dir, "a.rs", "original\n");
         fs::write(&file, "edited\n").unwrap();
-        let mut app = App::new(dir.clone());
-        app.load_git_status();
+        let mut app = dir.app_with_status();
         app.state.select(Some(unstaged_idx(&app, "a.rs")));
         app.update_preview_auto();
         let key = |code| crossterm::event::KeyEvent::new(code, NONE);
@@ -5633,19 +4866,16 @@ mod tests {
         assert_eq!(fs::read_to_string(&file).unwrap(), "new edit\n");
         input::process_key(&mut app, key(KeyCode::Char('y')));
         assert_eq!(fs::read_to_string(&file).unwrap(), "original\n");
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn discard_staged_hunk_refuses_overlapping_workdir_edit() {
-        let dir = tmp();
-        git_init(&dir);
+        let dir = TestDir::with_initial_commit();
         git_commit_file(&dir, "f.rs", "original\n");
         fs::write(dir.join("f.rs"), "staged\n").unwrap();
         git_run(&dir, &["add", "f.rs"]);
         fs::write(dir.join("f.rs"), "unstaged edit\n").unwrap();
-        let mut app = App::new(dir.clone());
-        app.load_git_status();
+        let mut app = dir.app_with_status();
         app.state.select(Some(1));
         app.update_preview_auto();
 
@@ -5656,18 +4886,15 @@ mod tests {
         let ie = repo.index().unwrap().get_path(Path::new("f.rs"), 0).unwrap();
         assert_eq!(repo.find_blob(ie.id).unwrap().content(), b"staged\n");
         assert_eq!(fs::read(dir.join("f.rs")).unwrap(), b"unstaged edit\n");
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn full_diff_loads_for_modified_file() {
-        let dir = tmp();
-        git_init(&dir);
+        let dir = TestDir::with_initial_commit();
         git_commit_file(&dir, "a.rs", "x\ny\nz\n");
         fs::write(dir.join("a.rs"), "x\nY\nz\n").unwrap();
 
-        let mut app = App::new(dir.clone());
-        app.load_git_status(); // synchronous baseline (App::new's scan is async since wave 2)
+        let mut app = dir.app_with_status();
         let idx = unstaged_idx(&app, "a.rs");
         app.state.select(Some(idx));
         app.update_preview_auto();
@@ -5676,19 +4903,15 @@ mod tests {
         assert!(!app.preview.diff.view.is_empty(), "diff view populated");
         assert!(app.preview.diff.hunks.len() >= 1, "at least one hunk");
         assert!(app.preview.diff.max_new_lineno > 0, "max_new_lineno set");
-
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn diff_mode_snapshot_stable() {
-        let dir = tmp();
-        git_init(&dir);
+        let dir = TestDir::with_initial_commit();
         git_commit_file(&dir, "a.rs", "alpha\nbravo\ncharlie\n");
         fs::write(dir.join("a.rs"), "alpha\nBRAVO\ncharlie\n").unwrap();
 
-        let mut app = App::new(dir.clone());
-        app.load_git_status(); // synchronous baseline (App::new's scan is async since wave 2)
+        let mut app = dir.app_with_status();
         let idx = unstaged_idx(&app, "a.rs");
         app.state.select(Some(idx));
         app.update_preview_auto();
@@ -5701,34 +4924,28 @@ mod tests {
             "diff UI must render ' Stage ' button:\n{joined}");
         assert!(joined.contains(" Discard "),
             "diff UI must render ' Discard ' button:\n{joined}");
-
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn staged_section_header_rendered() {
-        let dir = tmp();
-        git_init(&dir);
+        let dir = TestDir::with_initial_commit();
         git_commit_file(&dir, "a.rs", "a\n");
         fs::write(dir.join("a.rs"), "A\n").unwrap();
         git_run(&dir, &["add", "a.rs"]);
 
-        let mut app = App::new(dir.clone());
-        app.load_git_status(); // synchronous baseline (App::new's scan is async since wave 2)
+        let mut app = dir.app_with_status();
         let screen = vt_screenshot(&mut app, 80, 24);
         let joined = screen.join("\n");
 
         assert!(joined.contains(" Staged (1) "),
             "staged section header must contain ' Staged (1) ':\n{joined}");
-
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn sync_button_pressed_state_inverts_colors() {
-        let dir = tmp();
+        let dir = TestDir::new();
         fs::write(dir.join("f"), "").unwrap();
-        let mut app = App::new(dir.clone());
+        let mut app = dir.app();
         app.git.branch = Some("main".into());
         app.git.ahead_behind = Some((1, 0));
         app.sel.pressed_button = Some(PressedButton::Sync);
@@ -5749,15 +4966,13 @@ mod tests {
         }
         assert!(inverted_count > 0,
             "pressed sync button must render with inverted fg (C_BTN_SYNC_BG)");
-
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn confirm_discard_dialog_rendered_last() {
-        let dir = tmp();
+        let dir = TestDir::new();
         fs::write(dir.join("some.rs"), "hello world content here").unwrap();
-        let mut app = App::new(dir.clone());
+        let mut app = dir.app();
         app.dialog.confirm_discard = Some(("some.rs".into(), false));
 
         let mut term = test_terminal();
@@ -5765,14 +4980,11 @@ mod tests {
 
         assert!(snap.contains("Discard all changes to some.rs?"),
             "discard dialog title must overlay preview:\n{snap}");
-
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn refresh_diff_if_changed_preserves_scroll() {
-        let dir = tmp();
-        git_init(&dir);
+        let dir = TestDir::with_initial_commit();
         let orig: String = (0..60).map(|i| format!("line {i}\n")).collect();
         git_commit_file(&dir, "a.rs", &orig);
         let modified: String = (0..60).map(|i| {
@@ -5780,8 +4992,7 @@ mod tests {
         }).collect();
         fs::write(dir.join("a.rs"), &modified).unwrap();
 
-        let mut app = App::new(dir.clone());
-        app.load_git_status(); // synchronous baseline (App::new's scan is async since wave 2)
+        let mut app = dir.app_with_status();
         let idx = unstaged_idx(&app, "a.rs");
         app.state.select(Some(idx));
         app.update_preview_auto();
@@ -5802,23 +5013,20 @@ mod tests {
         assert!(app.preview.scroll < view_len,
             "scroll out of bounds: scroll={}, view_len={view_len}",
             app.preview.scroll);
-
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn sync_uses_configured_upstream_remote_and_branch() {
-        let dir = tmp();
-        let remote = tmp();
-        let peer = tmp();
-        git_init(&dir);
+        let dir = TestDir::with_initial_commit();
+        let remote = TestDir::new();
+        let peer = TestDir::new();
         git_run(&dir, &["branch", "-M", "feature"]);
         git_run(&remote, &["init", "--bare", "-q"]);
         git_run(&dir, &["remote", "add", "upstream", remote.to_str().unwrap()]);
         git_run(&dir, &["push", "-u", "upstream", "feature:trunk"]);
         git_commit_file(&dir, "local.rs", "local\n");
 
-        let result = git::sync::run_git_sync(dir.clone(), "feature".into(), 1, 0, git::SyncMode::Background);
+        let result = git::sync::run_git_sync(dir.to_path_buf(), "feature".into(), 1, 0, git::SyncMode::Background);
         assert!(result.error.is_none(), "{:?}", result.error);
         let repo = git2::Repository::open(&dir).unwrap();
         let bare = git2::Repository::open_bare(&remote).unwrap();
@@ -5834,16 +5042,14 @@ mod tests {
         let permission = git::autofetch::AutoFetchRepo::open(&dir).unwrap();
         permission.set_enabled(&settings, true).unwrap();
         assert!(git::sync::run_git_fetch(&git::autofetch::AutoFetchRepo::approved(&dir, &settings).unwrap()));
-        let result = git::sync::run_git_sync(dir.clone(), "feature".into(), 0, 1, git::SyncMode::Background);
+        let result = git::sync::run_git_sync(dir.to_path_buf(), "feature".into(), 0, 1, git::SyncMode::Background);
         assert!(result.error.is_none(), "{:?}", result.error);
         assert_eq!(fs::read(dir.join("remote.rs")).unwrap(), b"remote\n");
-        for path in [dir, remote, peer] { fs::remove_dir_all(path).unwrap(); }
     }
 
     #[test]
     fn git_state_branch_and_repo_root_for_clean_repo() {
-        let dir = tmp();
-        git_init(&dir);
+        let dir = TestDir::with_initial_commit();
         let repo = git2::Repository::open(&dir).unwrap();
         let state = GitState::from_repo(&repo);
 
@@ -5853,14 +5059,11 @@ mod tests {
         // No upstream configured → ahead_behind stays None
         assert!(state.ahead_behind.is_none(),
             "ahead_behind must be None when no upstream exists");
-
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn git_state_detached_head_shows_short_hash() {
-        let dir = tmp();
-        git_init(&dir);
+        let dir = TestDir::with_initial_commit();
         git_run(&dir, &["checkout", "-q", "--detach"]);
         let repo = git2::Repository::open(&dir).unwrap();
         let state = GitState::from_repo(&repo);
@@ -5870,14 +5073,11 @@ mod tests {
             "detached HEAD must render as @shorthash, got {b:?}");
         assert!(state.ahead_behind.is_none(),
             "ahead_behind must be None for a detached HEAD");
-
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn git_state_op_badge_for_merge_in_progress() {
-        let dir = tmp();
-        git_init(&dir);
+        let dir = TestDir::with_initial_commit();
         let repo = git2::Repository::open(&dir).unwrap();
         assert!(GitState::from_repo(&repo).op.is_none(),
             "clean repo must have no op badge");
@@ -5886,14 +5086,11 @@ mod tests {
         let head = repo.head().unwrap().target().unwrap();
         fs::write(dir.join(".git").join("MERGE_HEAD"), format!("{head}\n")).unwrap();
         assert_eq!(GitState::from_repo(&repo).op.as_deref(), Some("MERGING"));
-
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn git_state_op_badge_for_rebase_with_progress() {
-        let dir = tmp();
-        git_init(&dir);
+        let dir = TestDir::with_initial_commit();
         let rm = dir.join(".git").join("rebase-merge");
         fs::create_dir_all(&rm).unwrap();
         fs::write(rm.join("msgnum"), "2\n").unwrap();
@@ -5901,14 +5098,11 @@ mod tests {
 
         let repo = git2::Repository::open(&dir).unwrap();
         assert_eq!(GitState::from_repo(&repo).op.as_deref(), Some("REBASING 2/5"));
-
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn git_state_stash_count() {
-        let dir = tmp();
-        git_init(&dir);
+        let dir = TestDir::with_initial_commit();
         let repo = git2::Repository::open(&dir).unwrap();
         assert_eq!(GitState::from_repo(&repo).stash_count, 0);
 
@@ -5917,15 +5111,13 @@ mod tests {
         git_run(&dir, &["stash", "-q"]);
         assert_eq!(GitState::from_repo(&repo).stash_count, 1,
             "one stash entry must be counted");
-
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn header_renders_op_badge_and_stash_count() {
-        let dir = tmp();
+        let dir = TestDir::new();
         fs::write(dir.join("f"), "").unwrap();
-        let mut app = App::new(dir.clone());
+        let mut app = dir.app();
         app.git.branch = Some("main".into());
         app.git.op = Some("REBASING 2/5".into());
         app.git.stash_count = 2;
@@ -5936,13 +5128,11 @@ mod tests {
             "header must show the in-progress op badge:\n{joined}");
         assert!(joined.contains("main *2"),
             "header must show the stash count after the branch:\n{joined}");
-
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn watcher_fetch_backoff_doubles_and_resets() {
-        let dir = tmp();
+        let dir = TestDir::new();
         let mut w = crate::watcher::Watchers::new(&dir);
         let base = w.test_current_fetch_interval();
 
@@ -5965,8 +5155,6 @@ mod tests {
         finish_fetch(&mut w, true);
         assert_eq!(w.test_current_fetch_interval(), base,
             "a successful fetch must reset the backoff");
-
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     fn test_commit(n: u8, subject: &str) -> crate::git::log::Commit {
@@ -5989,17 +5177,12 @@ mod tests {
         let mut gm = GitModeState::default();
         gm.active = true;
         gm.commits = vec![test_commit(2, "second"), test_commit(1, "first")];
-        gm.expanded = vec![true, false];
-        gm.files_cache = vec![
-            Some(vec![CommitFile {
-                rel_path: "a.rs".into(),
-                status: GitFileStatus::Modified,
-                added: 1,
-                removed: 0,
-            }]),
-            None,
-        ];
-        gm.expanded_messages.insert(0);
+        let view = gm.views.entry(gm.commits[0].oid).or_default();
+        view.expanded = true;
+        view.files = Some(vec![CommitFile {
+            rel_path: "a.rs".into(), status: GitFileStatus::Modified, added: 1, removed: 0,
+        }]);
+        view.message_expanded = true;
         gm.rebuild_rows();
         let file_row = gm.rows.iter()
             .position(|r| matches!(r, GitRow::File { .. }))
@@ -6015,11 +5198,11 @@ mod tests {
         ]).unwrap();
         assert!(gm.try_finish_load(), "finished load must report rows rebuilt");
 
-        assert_eq!(gm.expanded, vec![false, true, false],
+        assert_eq!([0, 1, 2].map(|i| gm.commit_view(i).is_some_and(|v| v.expanded)), [false, true, false],
             "expansion must follow the commit OID, not the index");
-        assert!(gm.files_cache[1].is_some(),
+        assert!(gm.commit_view(1).unwrap().files.is_some(),
             "files cache must follow the commit OID");
-        assert!(gm.expanded_messages.contains(&1) && !gm.expanded_messages.contains(&0),
+        assert!(gm.is_header_expanded(1) && !gm.is_header_expanded(0),
             "expanded-message flag must follow the commit OID");
         match gm.current_row() {
             Some(GitRow::File { ci, entry }) => {
@@ -6045,7 +5228,7 @@ mod tests {
                 })
                 .collect(),
             expanded: false,
-            dirs_expanded: std::collections::HashMap::new(),
+            collapsed_dirs: HashSet::new(),
             added: files.len(),
             removed: 0,
         }
@@ -6058,8 +5241,6 @@ mod tests {
         let mut gm = GitModeState::default();
         gm.active = true;
         gm.commits = vec![test_commit(2, "second"), test_commit(1, "first")];
-        gm.expanded = vec![false, false];
-        gm.files_cache = vec![None, None];
         gm.staged = Some(working_node(&[("staged.rs", GitFileStatus::Added)]));
         gm.unstaged = Some(working_node(&[
             ("src/a.rs", GitFileStatus::Modified),
@@ -6099,8 +5280,6 @@ mod tests {
         let mut gm = GitModeState::default();
         gm.active = true;
         gm.commits = vec![test_commit(2, "second"), test_commit(1, "first")];
-        gm.expanded = vec![false, false];
-        gm.files_cache = vec![None, None];
         gm.unstaged = Some(working_node(&[("src/a.rs", GitFileStatus::Modified)]));
         gm.unstaged.as_mut().unwrap().expanded = true;
         gm.rebuild_rows();
@@ -6182,8 +5361,8 @@ mod tests {
         use crate::git_mode::RowIdentity;
         use crossterm::event::KeyEvent;
 
-        let dir = tmp();
-        let mut app = App::start(dir.clone());
+        let dir = TestDir::new();
+        let mut app = App::start(dir.to_path_buf());
         let files = [
             ("src/nested/a.rs", GitFileStatus::Modified),
             ("src/nested/b.rs", GitFileStatus::Added),
@@ -6198,8 +5377,7 @@ mod tests {
         app.git_mode.staged = Some(working_node(&files));
         app.git_mode.unstaged = Some(working_node(&files));
         app.git_mode.commits.push(commit);
-        app.git_mode.expanded.push(false);
-        app.git_mode.files_cache.push(Some(working_node(&files).files));
+        app.git_mode.views.entry(app.git_mode.commits[0].oid).or_default().files = Some(working_node(&files).files);
         app.git_mode.rebuild_rows();
 
         let press = |app: &mut App, code| input::process_key(app, KeyEvent::new(code, NONE));
@@ -6230,7 +5408,6 @@ mod tests {
             assert_eq!(app.git_mode.state.selected(), Some(start));
             assert!(!app.git_mode.preview_dirty);
         }
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -6240,8 +5417,6 @@ mod tests {
         let mut gm = GitModeState::default();
         gm.active = true;
         gm.commits = vec![test_commit(2, "will be amended"), test_commit(1, "first")];
-        gm.expanded = vec![false, false];
-        gm.files_cache = vec![None, None];
         gm.rebuild_rows();
         gm.state.select(Some(0));
 
@@ -6258,8 +5433,7 @@ mod tests {
     fn working_nodes_split_staged_from_unstaged() {
         use crate::git_mode::GitRow;
 
-        let dir = tmp();
-        git_init(&dir);
+        let dir = TestDir::with_initial_commit();
         git_commit_file(&dir, "staged.rs", "one\n");
         git_commit_file(&dir, "unstaged.rs", "one\n");
 
@@ -6270,8 +5444,7 @@ mod tests {
         fs::write(dir.join("unstaged.rs"), "two\n").unwrap();
         fs::write(dir.join("fresh.rs"), "new\n").unwrap();
 
-        let mut app = App::new(dir.clone());
-        app.load_git_status(); // synchronous baseline (App::new's scan is async since wave 2)
+        let mut app = dir.app_with_status();
         app.enter_git_mode();
 
         let files = |w: &crate::git_mode::WorkingNode| {
@@ -6314,29 +5487,24 @@ mod tests {
             )),
             "working node preview must be the combined per-file diff"
         );
-
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn working_nodes_absent_on_clean_tree() {
-        let dir = tmp();
-        git_init(&dir);
+        let dir = TestDir::with_initial_commit();
         git_commit_file(&dir, "a.rs", "a\n");
 
-        let mut app = App::new(dir.clone());
+        let mut app = dir.app();
         app.enter_git_mode();
         assert!(
             app.git_mode.staged.is_none() && app.git_mode.unstaged.is_none(),
             "a clean tree must show no uncommitted-changes nodes"
         );
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn cached_repo_handle_builds_diff_after_external_amend() {
-        let dir = tmp();
-        git_init(&dir);
+        let dir = TestDir::with_initial_commit();
         git_commit_file(&dir, "a.rs", "a\n");
         let repo = git2::Repository::open(&dir).unwrap();
         // Prime the handle the way the app does: status scan + head lookup.
@@ -6353,15 +5521,13 @@ mod tests {
             .head().unwrap().target().unwrap();
         assert!(crate::git::load_commit_full_diff(&repo, new_oid).is_some(),
             "stale cached handle must still resolve and diff the new commit");
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn commit_full_diff_header_carries_status_and_stats() {
         use crate::git::DiffLineKind;
 
-        let dir = tmp();
-        git_init(&dir);
+        let dir = TestDir::with_initial_commit();
         git_commit_file(&dir, "a.rs", "one\ntwo\nthree\n");
         // Drop a line, append two → a Modified file with both +/- counts.
         git_commit_file(&dir, "a.rs", "one\nthree\nfour\nfive\n");
@@ -6387,16 +5553,13 @@ mod tests {
         assert!(added > 0 && removed > 0, "modified file shows +{added} -{removed}");
         assert_eq!(added, shown_added, "header +N matches rendered additions");
         assert_eq!(removed, shown_removed, "header -M matches rendered removals");
-
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn commit_full_diff_labels_binary_file() {
         use crate::git::DiffLineKind;
 
-        let dir = tmp();
-        git_init(&dir);
+        let dir = TestDir::with_initial_commit();
         fs::write(dir.join("logo.bin"), b"\x00\x01PNG\x00\x02").unwrap();
         git_run(&dir, &["add", "logo.bin"]);
         git_run(&dir, &["commit", "-m", "add logo", "-q"]);
@@ -6418,19 +5581,15 @@ mod tests {
             result.view.iter().any(|l| l.spans.iter().any(|s| s.text() == "Binary file added")),
             "binary add must be labeled in the combined diff"
         );
-
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn git_event_refresh_must_not_clobber_git_mode_diff() {
-        let dir = tmp();
-        git_init(&dir);
+        let dir = TestDir::with_initial_commit();
         git_commit_file(&dir, "a.rs", "a\n");
         fs::write(dir.join("a.rs"), "modified\n").unwrap();
 
-        let mut app = App::new(dir.clone());
-        app.load_git_status(); // synchronous baseline (App::new's scan is async since wave 2)
+        let mut app = dir.app_with_status();
         // Select a.rs (Modified) in the main view → diff_mode sticks while
         // git mode is open — the precondition for the clobber.
         let idx = unstaged_idx(&app, "a.rs");
@@ -6444,8 +5603,6 @@ mod tests {
         let mut c = test_commit(1, "init");
         c.oid = head_oid;
         app.git_mode.commits = vec![c];
-        app.git_mode.expanded = vec![false];
-        app.git_mode.files_cache = vec![None];
         app.git_mode.rebuild_rows();
         app.git_mode
             .state
@@ -6467,19 +5624,16 @@ mod tests {
             "refresh_diff_if_changed must not rebuild the git-mode preview");
         assert!(is_commit_diff(&app),
             "git-mode commit diff must survive a git-event refresh");
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn run_git_sync_pull_failure_returns_error() {
-        let dir = tmp();
-        let result = git::sync::run_git_sync(dir.clone(), "main".into(), 0, 1, git::SyncMode::Background);
+        let dir = TestDir::new();
+        let result = git::sync::run_git_sync(dir.to_path_buf(), "main".into(), 0, 1, git::SyncMode::Background);
         assert!(result.error.is_some(),
             "run_git_sync on non-git dir with behind=1 must report an error");
         assert!(!result.auth_failed,
             "a 'not a git repository' failure is not a credentials error");
-
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -6522,9 +5676,8 @@ mod tests {
     #[test]
     fn confirm_auth_dialog_is_modal_and_enter_arms_retry() {
         use crossterm::event::KeyEvent;
-        let dir = tmp();
-        git_init(&dir);
-        let mut app = App::new(dir.clone());
+        let dir = TestDir::with_initial_commit();
+        let mut app = dir.app();
 
         let request = SyncRequest {
             root: app.git.repo_root.clone().unwrap(), branch: "main".into(), ahead: 1, behind: 0,
@@ -6547,26 +5700,23 @@ mod tests {
         input::process_key(&mut app, KeyEvent::new(KeyCode::Enter, NONE));
         assert!(app.dialog.confirm_auth.is_none(), "Enter must clear confirm_auth");
         assert_eq!(app.exit.auth_retry.as_ref(), Some(&request));
-
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     // ── M12: watcher debounce guardrails ───────────────────────────
 
     #[test]
     fn watcher_drain_fs_event_within_debounce_returns_false() {
-        let dir = tmp();
+        let dir = TestDir::new();
         let mut w = crate::watcher::Watchers::new(&dir);
         w.test_mark_fs_dirty_now();
         // Immediately ask: debounce (250ms) not yet elapsed, must return false.
         assert!(matches!(w.take_fs_refresh(), watcher::FsRefresh::None),
             "fs debounce must NOT fire instantly");
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn watcher_drain_after_debounce_returns_true() {
-        let dir = tmp();
+        let dir = TestDir::new();
         let mut w = crate::watcher::Watchers::new(&dir);
         // Pretend the event arrived 500ms ago: past the 250ms fs_debounce.
         let past = Instant::now() - Duration::from_millis(500);
@@ -6576,28 +5726,20 @@ mod tests {
         // Second call must NOT fire again (flag cleared).
         assert!(matches!(w.take_fs_refresh(), watcher::FsRefresh::None),
             "debounce flag must be cleared after firing");
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn watcher_fetch_due_first_call_is_false() {
-        let dir = tmp();
+        let dir = TestDir::new();
         let mut w = crate::watcher::Watchers::new(&dir);
         // Brand-new Watchers: last_fetch = now; fetch_due requires 60s elapsed.
         assert!(!w.take_fetch_due(),
             "fetch must NOT be due on first tick (last_fetch just set)");
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn folder_with_deleted_file_is_not_styled_as_deleted() {
-        fn entry_idx(app: &App, rel: &str) -> usize {
-            app.entries.iter().position(|e| e.rel_path == rel)
-                .unwrap_or_else(|| panic!("{rel} not in entries"))
-        }
-
-        let dir = tmp();
-        git_init(&dir);
+        let dir = TestDir::with_initial_commit();
         git_commit_file(&dir, "pkg/keep.rs", "keep\n");
         git_commit_file(&dir, "pkg/gone.rs", "gone\n");
         git_commit_file(&dir, "top.rs", "top\n");
@@ -6605,8 +5747,7 @@ mod tests {
         fs::remove_file(dir.join("pkg/gone.rs")).unwrap();
         fs::remove_file(dir.join("top.rs")).unwrap();
 
-        let mut app = App::new(dir.clone());
-        app.load_git_status(); // synchronous baseline (App::new's scan is async since wave 2)
+        let app = dir.app_with_status();
 
         // The folder containing the deletion must NOT take Deleted status — the
         // renderer paints that red + struck-through, which reads as if the whole
@@ -6625,19 +5766,11 @@ mod tests {
         let top = &app.entries[entry_idx(&app, "top.rs")];
         assert!(!top.is_dir);
         assert_eq!(top.git_status, GitFileStatus::Deleted);
-
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn deleted_inject_lands_sorted_depth0_and_nested_without_duplicates() {
-        fn entry_idx(app: &App, rel: &str) -> usize {
-            app.entries.iter().position(|e| e.rel_path == rel)
-                .unwrap_or_else(|| panic!("{rel} not in entries"))
-        }
-
-        let dir = tmp();
-        git_init(&dir);
+        let dir = TestDir::with_initial_commit();
         git_commit_file(&dir, "a_dir/keep.txt", "x\n");
         git_commit_file(&dir, "z_dir/keep.txt", "x\n");
         git_commit_file(&dir, "aa_file.txt", "x\n");
@@ -6658,7 +5791,7 @@ mod tests {
         fs::remove_file(dir.join("z_file.txt")).unwrap();
         fs::remove_file(dir.join("src/aaa.rs")).unwrap();
 
-        let mut app = App::new(dir.clone());
+        let mut app = dir.app();
         app.expand_dir(entry_idx(&app, "src"));
         app.load_git_status();
 
@@ -6702,8 +5835,24 @@ mod tests {
         app.load_git_status();
         assert_eq!(app.entries.len(), len_before,
             "re-applied scan must dedup injected deleted files via the existing-set guard");
+    }
 
-        fs::remove_dir_all(&dir).unwrap();
+    #[test]
+    fn deleted_files_follow_the_last_expanded_subtree() {
+        let mut app = App::default();
+        for (path, dir, depth) in [("outer", true, 0), ("outer/sub", true, 1), ("outer/sub/keep", false, 2)]
+        {
+            app.entries.push(Entry { expanded: dir, ..Entry::new(path.into(), dir, depth) });
+        }
+        app.inject_deleted_entries(["gone", "outer/absent", "outer/sub/lost"].into_iter());
+        let paths: Vec<_> = app.entries.iter().map(|e| e.rel_path.as_str()).collect();
+        assert_eq!(
+            paths,
+            ["outer", "outer/sub", "outer/sub/keep", "outer/sub/lost", "outer/absent", "gone"]
+        );
+        collapse_tree(&mut app.entries, 0);
+        assert_eq!(app.entries.len(), 2);
+        assert_eq!(app.entries[1].rel_path, "gone");
     }
 
     #[test]
@@ -6713,8 +5862,8 @@ mod tests {
         // ~7 s measured for 2000 deletions × 100k entries. The binary-search +
         // single-merge rewrite must stay two orders of magnitude under a
         // generous 1 s (debug build, slow CI).
-        let dir = tmp();
-        let mut app = App::new(dir.clone());
+        let dir = TestDir::new();
+        let mut app = dir.app();
         app.entries = (0..100_000)
             .map(|i| {
                 let name = format!("file{i:05}.txt");
@@ -6742,9 +5891,9 @@ mod tests {
             .map(|i| (format!("file{:05}x.txt", i * 37 % 100_000), GitFileStatus::Deleted))
             .collect();
         let result = crate::git::GitStatusResult {
-            cwd: dir.clone(),
+            cwd: dir.to_path_buf(),
             git: crate::git::GitState {
-                repo_root: Some(dir.clone()),
+                repo_root: Some(dir.to_path_buf()),
                 ..Default::default()
             },
             rel_prefix: String::new(),
@@ -6769,19 +5918,16 @@ mod tests {
             "injection must keep the flat list sorted");
         assert!(elapsed < std::time::Duration::from_secs(1),
             "2000 deletions × 100k entries took {elapsed:?}; the O(deleted × entries) scan is back");
-
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn collapsed_untracked_directory_badges_displayed_descendants() {
-        let dir = tmp();
-        git_init(&dir);
+        let dir = TestDir::with_initial_commit();
         fs::create_dir_all(dir.join("newdir/sub")).unwrap();
         fs::write(dir.join("newdir/one.txt"), "one\n").unwrap();
         fs::write(dir.join("newdir/sub/two.txt"), "two\n").unwrap();
 
-        let mut app = App::new(dir.clone());
+        let mut app = dir.app();
         let newdir = app
             .entries
             .iter()
@@ -6810,21 +5956,17 @@ mod tests {
         }
         let newdir = app.entries.iter().find(|e| e.rel_path == "newdir").unwrap();
         assert_eq!(newdir.git_dir_summary.as_deref(), Some("[1?]"));
-
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn collapsed_untracked_child_preserves_mixed_directory_summary() {
-        let dir = tmp();
-        git_init(&dir);
+        let dir = TestDir::with_initial_commit();
         git_commit_file(&dir, "mixed/tracked.txt", "old\n");
         fs::write(dir.join("mixed/tracked.txt"), "new\n").unwrap();
         fs::create_dir_all(dir.join("mixed/newdir")).unwrap();
         fs::write(dir.join("mixed/newdir/fresh.txt"), "fresh\n").unwrap();
 
-        let mut app = App::new(dir.clone());
-        app.load_git_status();
+        let app = dir.app_with_status();
         let mixed = app.entries.iter().find(|e| e.rel_path == "mixed").unwrap();
 
         assert_eq!(mixed.git_status, GitFileStatus::Modified);
@@ -6833,16 +5975,13 @@ mod tests {
             Some("[1M 1?]"),
             "collapsing the untracked child must preserve mixed-status summary math"
         );
-
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn expand_dir_badges_pop_in_via_async_scan() {
-        let dir = tmp();
-        git_init(&dir);
+        let dir = TestDir::with_initial_commit();
         git_commit_file(&dir, "src/keep.rs", "original\n");
-        let mut app = App::new(dir.clone());
+        let mut app = dir.app();
         // Consume the startup scan request so this test observes the
         // expand-triggered one specifically.
         app.git_status_spawn = false;
@@ -6860,40 +5999,27 @@ mod tests {
 
         // Land the scan (the event loop spawns + drains it; drive it here).
         app.spawn_git_status();
-        let mut landed = false;
-        for _ in 0..5000 {
-            if app.try_finish_git_status() { landed = true; break; }
-            std::thread::sleep(std::time::Duration::from_millis(2));
-        }
-        assert!(landed, "background scan never completed");
+        wait_for_status_scan(&mut app, 10);
         let child_idx = app.entries.iter().position(|e| e.rel_path == "src/keep.rs").unwrap();
         assert_eq!(app.entries[child_idx].git_status, GitFileStatus::Modified,
             "badges pop in when the async scan lands");
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn load_dir_badges_land_via_async_scan() {
-        let dir = tmp();
-        git_init(&dir);
+        let dir = TestDir::with_initial_commit();
         git_commit_file(&dir, "a.rs", "original\n");
-        let mut app = App::new(dir.clone());
+        let mut app = dir.app();
         let a = app.entries.iter().position(|e| e.rel_path == "a.rs").unwrap();
         assert_eq!(app.entries[a].git_status, GitFileStatus::Clean,
             "App::new must not run a synchronous O(repo) scan");
         assert!(app.git_status_spawn, "load_dir must arm the async scan");
         fs::write(dir.join("a.rs"), "modified\n").unwrap();
         app.spawn_git_status();
-        let mut landed = false;
-        for _ in 0..5000 {
-            if app.try_finish_git_status() { landed = true; break; }
-            std::thread::sleep(std::time::Duration::from_millis(2));
-        }
-        assert!(landed, "background scan never completed");
+        wait_for_status_scan(&mut app, 10);
         let a = app.entries.iter().position(|e| e.rel_path == "a.rs").unwrap();
         assert_eq!(app.entries[a].git_status, GitFileStatus::Modified,
             "badges land a frame later via the async scan");
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -6910,7 +6036,7 @@ mod tests {
 
     #[test]
     fn watcher_fs_scope_accumulates_parents_dedups_and_skips_pruned() {
-        let dir = tmp();
+        let dir = TestDir::new();
         let mut w = crate::watcher::Watchers::new(&dir);
         let (tx, rx) = std::sync::mpsc::channel();
         w.test_install_rx(rx);
@@ -6931,7 +6057,7 @@ mod tests {
         w.test_mark_fs_dirty_span(past, past); // expire the debounce
         match w.take_fs_refresh() {
             crate::watcher::FsRefresh::Scoped { root, dirs } => {
-                assert_eq!(root, dir, "scope root is the watched cwd");
+                assert_eq!(root, *dir, "scope root is the watched cwd");
                 assert_eq!(dirs, vec![dir.join("a"), dir.join("b")],
                     "scope holds deduped changed parents, pruned and git paths excluded");
             }
@@ -6939,12 +6065,11 @@ mod tests {
         }
         assert!(matches!(w.take_fs_refresh(), crate::watcher::FsRefresh::None),
             "scope is consumed by the take");
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn watcher_fs_scope_overflows_to_full_marker_past_cap() {
-        let dir = tmp();
+        let dir = TestDir::new();
         let mut w = crate::watcher::Watchers::new(&dir);
         let (tx, rx) = std::sync::mpsc::channel();
         w.test_install_rx(rx);
@@ -6961,19 +6086,16 @@ mod tests {
         w.test_mark_fs_dirty_span(past, past);
         assert!(matches!(w.take_fs_refresh(), crate::watcher::FsRefresh::Full),
             "past FS_SCOPE_CAP distinct dirs the scope must degrade to a full reload");
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn scoped_reload_replaces_only_scoped_range_and_preserves_untouched_subtrees() {
-        let dir = tmp();
-        git_init(&dir);
+        let dir = TestDir::with_initial_commit();
         git_commit_file(&dir, "src/old.rs", "x\n");
         git_commit_file(&dir, "src/deep/inner.rs", "x\n");
         git_commit_file(&dir, "top.rs", "x\n");
 
-        let mut app = App::new(dir.clone());
-        app.load_git_status();
+        let mut app = dir.app_with_status();
         // Expand src/, then src/deep/ inside it.
         let src = app.entries.iter().position(|e| e.rel_path == "src").unwrap();
         app.state.select(Some(src));
@@ -6992,7 +6114,7 @@ mod tests {
         // A new file lands in src/ on disk; nothing else changes.
         fs::write(dir.join("src/new.rs"), "x\n").unwrap();
         app.reload_dir_bg_scoped(crate::watcher::FsRefresh::Scoped {
-            root: dir.clone(),
+            root: dir.to_path_buf(),
             dirs: vec![dir.join("src")],
         });
 
@@ -7011,54 +6133,49 @@ mod tests {
         let sv = app.staged_visual_len();
         assert_eq!(app.entries[sel - sv].rel_path, "src/old.rs",
             "selection is restored by rel_path");
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn scoped_reload_falls_back_on_vanished_dir_and_cwd_mismatch() {
         // (a) The scoped dir vanished between the event and the reload:
         // rebuild_region reports Err and the caller degrades to a full reload.
-        let dir = tmp();
-        git_init(&dir);
+        let dir = TestDir::with_initial_commit();
         git_commit_file(&dir, "src/old.rs", "x\n");
         git_commit_file(&dir, "top.rs", "x\n");
-        let mut app = App::new(dir.clone());
-        app.load_git_status();
+        let mut app = dir.app_with_status();
         let src = app.entries.iter().position(|e| e.rel_path == "src").unwrap();
         app.state.select(Some(src));
         app.apply(Action::ToggleTree);
         fs::remove_dir_all(dir.join("src")).unwrap();
         app.reload_dir_bg_scoped(crate::watcher::FsRefresh::Scoped {
-            root: dir.clone(),
+            root: dir.to_path_buf(),
             dirs: vec![dir.join("src")],
         });
         assert!(!app.entries.iter().any(|e| e.rel_path == "src"),
             "full fallback re-reads cwd: the vanished dir's rows are gone");
         assert!(app.entries.iter().any(|e| e.rel_path == "top.rs"));
-        fs::remove_dir_all(&dir).unwrap();
+
 
         // (b) Scope root != cwd: the scope is meaningless — full reload of the
         // actual cwd.
-        let dir_a = tmp();
-        git_init(&dir_a);
+        let dir_a = TestDir::with_initial_commit();
         git_commit_file(&dir_a, "in_a.rs", "x\n");
-        let dir_b = tmp();
-        let mut app = App::new(dir_a.clone());
+        let dir_b = TestDir::new();
+        let mut app = App::new(dir_a.to_path_buf());
         app.reload_dir_bg_scoped(crate::watcher::FsRefresh::Scoped {
-            root: dir_b.clone(),
+            root: dir_b.to_path_buf(),
             dirs: vec![dir_b.join("somewhere")],
         });
         assert!(app.entries.iter().any(|e| e.rel_path == "in_a.rs"),
             "cwd mismatch must fall back to a full reload of the actual cwd");
         assert!(app.entries.iter().all(|e| !e.rel_path.ends_with("somewhere")));
-        fs::remove_dir_all(&dir_a).unwrap();
-        fs::remove_dir_all(&dir_b).unwrap();
+
     }
 
     #[test]
     fn watcher_drain_collects_mixed_bursts_before_debounce() {
         use notify::event::{DataChange, ModifyKind};
-        let dir = tmp();
+        let dir = TestDir::new();
         let mut w = crate::watcher::Watchers::new(&dir);
         // Scripted channel: the real stream's events go to the discarded
         // receiver and cannot pollute this sequence.
@@ -7092,22 +6209,14 @@ mod tests {
         w.drain_events();
         assert!(!w.test_fs_dirty(), "the drained burst must not re-arm a new debounce");
         assert!(!w.test_git_dirty());
-
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn reload_dir_updates_deep_file_git_status_and_ancestor_summary() {
-        fn entry_idx(app: &App, rel: &str) -> usize {
-            app.entries.iter().position(|e| e.rel_path == rel)
-                .unwrap_or_else(|| panic!("{rel} not in entries"))
-        }
-
-        let dir = tmp();
-        git_init(&dir);
+        let dir = TestDir::with_initial_commit();
         git_commit_file(&dir, "src/ui/deep/file.rs", "original\n");
 
-        let mut app = App::new(dir.clone());
+        let mut app = dir.app();
         // Expand src/ and src/ui/; leave "deep/" collapsed so we also cover the
         // collapsed-summary refresh path.
         app.expand_dir(entry_idx(&app, "src"));
@@ -7135,8 +6244,6 @@ mod tests {
         app.load_git_status();
         assert_eq!(app.entries[entry_idx(&app, "src/ui/deep/file.rs")].git_status,
             GitFileStatus::Modified, "deep file must be marked Modified after reload");
-
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -7148,16 +6255,10 @@ mod tests {
         // decoration blanked for the frame(s) between the dir re-read and the
         // scan's apply_git_status, so every save flickered its badges off and
         // back on. reload_dir_bg must preserve the prior decoration synchronously.
-        fn entry_idx(app: &App, rel: &str) -> usize {
-            app.entries.iter().position(|e| e.rel_path == rel)
-                .unwrap_or_else(|| panic!("{rel} not in entries"))
-        }
-
-        let dir = tmp();
-        git_init(&dir);
+        let dir = TestDir::with_initial_commit();
         git_commit_file(&dir, "file.rs", "original\n");
 
-        let mut app = App::new(dir.clone());
+        let mut app = dir.app();
         fs::write(dir.join("file.rs"), "modified\n").unwrap();
         // Synchronous reload establishes the Modified badge + `+N −M` stat — the
         // decoration a live session is already showing when the next save fires.
@@ -7179,8 +6280,6 @@ mod tests {
             "reload_dir_bg must carry the Modified badge across the async gap (no flicker)");
         assert!(app.entries[i].diff_stat.is_some(),
             "reload_dir_bg must carry the +N −M stat across the async gap");
-
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -7192,13 +6291,11 @@ mod tests {
         // blanking the commit diff ("no diffs") until the user next navigated,
         // at which point git_mode_refresh_preview rebuilt it correctly. While
         // git mode owns the preview, reload_dir must leave it untouched.
-        let dir = tmp();
-        git_init(&dir);
+        let dir = TestDir::with_initial_commit();
         git_commit_file(&dir, "a.rs", "one\ntwo\n");
         git_commit_file(&dir, "a.rs", "one\ntwo\nthree\n");
 
-        let mut app = App::new(dir.clone());
-        app.load_git_status(); // synchronous baseline (App::new's scan is async since wave 2)
+        let mut app = dir.app_with_status();
         app.enter_git_mode();
 
         // Drive the background commit-list load to completion synchronously,
@@ -7222,14 +6319,12 @@ mod tests {
 
         assert_eq!(app.preview.diff.view.len(), shown,
             "reload_dir must not clobber the git-mode commit diff");
-
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn watcher_recursive_catches_deep_file_event() {
         // Regression test: NonRecursive cwd watch missed deep edits; Recursive must catch them.
-        let dir = tmp();
+        let dir = TestDir::new();
         fs::create_dir_all(dir.join("a/b")).unwrap();
         let mut w = crate::watcher::Watchers::new(&dir);
         // Allow notify to finish binding recursive watches on macOS/Linux.
@@ -7250,14 +6345,13 @@ mod tests {
             std::thread::sleep(Duration::from_millis(50));
         }
         assert!(fired, "recursive watch must fire on deeply-nested file creation");
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn watcher_prunes_heavy_dirs_keeps_source() {
         // The whole point of the pruned manual recursion: source dirs at every
         // depth are watched, but node_modules/.pnpm-store are never descended.
-        let dir = tmp();
+        let dir = TestDir::new();
         fs::create_dir_all(dir.join("src/inner")).unwrap();
         fs::create_dir_all(dir.join("packages/app/node_modules/dep")).unwrap();
         fs::create_dir_all(dir.join(".pnpm-store/v3")).unwrap();
@@ -7273,15 +6367,13 @@ mod tests {
             "node_modules children must be pruned");
         assert!(!w.test_is_watching(&dir.join(".pnpm-store")),
             ".pnpm-store must be pruned");
-
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn watcher_watches_newly_created_dir() {
         // A dir created after startup must get its own watch (manual recursion
         // has no kernel-side auto-cover), so edits inside it still fire.
-        let dir = tmp();
+        let dir = TestDir::new();
         let mut w = crate::watcher::Watchers::new(&dir);
         std::thread::sleep(Duration::from_millis(100));
         fs::create_dir_all(dir.join("new/deep")).unwrap();
@@ -7303,22 +6395,20 @@ mod tests {
         }
         assert!(wrote, "newly-created deep dir must become watched");
         assert!(fired, "edits in a newly-watched dir must fire fs_dirty");
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn watcher_polls_if_new_directory_cannot_be_watched() {
-        let dir = tmp();
+        let dir = TestDir::new();
         let mut watchers = watcher::Watchers::new(&dir);
         watchers.on_dir_changed(&dir.join("vanished"));
         watchers.test_set_git_refresh_interval(Duration::ZERO);
         assert!(watchers.fallback_poll_due());
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn watcher_fallback_poll_fires_after_interval() {
-        let dir = tmp();
+        let dir = TestDir::new();
         let mut w = crate::watcher::Watchers::new(&dir);
         // Without this, fallback_poll_due returns false because watcher is Some.
         w.test_drop_watcher();
@@ -7330,7 +6420,6 @@ mod tests {
         // Immediately after firing, timer reset — second call must be false.
         assert!(!w.fallback_poll_due(),
             "fallback_poll_due must reset its timer on each fire");
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -7339,7 +6428,7 @@ mod tests {
         // writing every <250ms) used to postpone the refresh indefinitely.
         // Once events have been arriving for DEBOUNCE_MAX_WAIT the refresh
         // must fire even though the latest event is fresh.
-        let dir = tmp();
+        let dir = TestDir::new();
         let mut w = crate::watcher::Watchers::new(&dir);
         let now = Instant::now();
         w.test_mark_fs_dirty_span(now - Duration::from_millis(1500), now);
@@ -7350,7 +6439,6 @@ mod tests {
         w.test_mark_fs_dirty_now();
         assert!(matches!(w.take_fs_refresh(), watcher::FsRefresh::None),
             "fresh burst must still debounce");
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -7359,7 +6447,7 @@ mod tests {
         // path must be watched (edits inside it fire), and the moved-away
         // name's stale bookkeeping must be dropped so a later re-create under
         // that name gets a real watch instead of reading "already watched".
-        let dir = tmp();
+        let dir = TestDir::new();
         fs::create_dir(dir.join("sub")).unwrap();
         let mut w = crate::watcher::Watchers::new(&dir);
         std::thread::sleep(Duration::from_millis(100));
@@ -7387,7 +6475,6 @@ mod tests {
         }
         assert!(wrote, "renamed-in dir must become watched and the stale name dropped");
         assert!(fired, "edits inside a renamed-in dir must fire fs events");
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -7395,10 +6482,10 @@ mod tests {
         // Listing a directory must not probe every subdirectory for emptiness
         // (that's one opendir per child — a syscall storm on huge dirs); the
         // probe runs lazily for on-screen rows and is cached on the entry.
-        let dir = tmp();
+        let dir = TestDir::new();
         fs::create_dir(dir.join("hollow")).unwrap();
         fs::write(dir.join("z.txt"), "x").unwrap();
-        let mut app = App::new(dir.clone());
+        let mut app = dir.app();
         let i = app.entries.iter().position(|e| e.name == "hollow").unwrap();
         assert_eq!(app.entries[i].item_count, None, "read_dir must not probe subdirs");
 
@@ -7407,21 +6494,17 @@ mod tests {
         assert!(snap.contains("empty"), "empty tag must render for the on-screen dir:\n{snap}");
         let i = app.entries.iter().position(|e| e.name == "hollow").unwrap();
         assert_eq!(app.entries[i].item_count, Some(0), "probe result cached on the entry");
-
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn git_mode_windowed_list_scrolls_selection_into_view() {
         // The commit list builds only on-screen rows; the offset it writes
         // back must keep the (variable-height) selected row fully visible.
-        let dir = tmp();
+        let dir = TestDir::new();
         fs::write(dir.join("f"), "").unwrap();
-        let mut app = App::new(dir.clone());
+        let mut app = dir.app();
         app.git_mode.active = true;
         app.git_mode.commits = (0..40u8).map(|i| test_commit(i, "subject")).collect();
-        app.git_mode.expanded = vec![false; 40];
-        app.git_mode.files_cache = vec![None; 40];
         app.git_mode.rebuild_rows();
         let last = app.git_mode.rows.len() - 1;
         app.git_mode.state.select(Some(last));
@@ -7434,7 +6517,6 @@ mod tests {
         let h = app.git_mode.list_rect.height as usize;
         let used: usize = (off..=last).map(|i| app.git_mode.row_height(i) as usize).sum();
         assert!(used <= h, "selected row must be fully visible: {used} lines used of {h}");
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -7449,13 +6531,11 @@ mod tests {
         // must shrink to what fits so a mid-list cursor keeps at least one
         // context row on each side, and neither edge may push the cursor out
         // of the window.
-        let dir = tmp();
+        let dir = TestDir::new();
         fs::write(dir.join("f"), "").unwrap();
-        let mut app = App::new(dir.clone());
+        let mut app = dir.app();
         app.git_mode.active = true;
         app.git_mode.commits = (0..40u8).map(|i| test_commit(i, "subject")).collect();
-        app.git_mode.expanded = vec![false; 40];
-        app.git_mode.files_cache = vec![None; 40];
         app.git_mode.rebuild_rows();
         let total = app.git_mode.rows.len();
 
@@ -7516,8 +6596,9 @@ mod tests {
         // must outrank the fill-the-viewport cap, or the file row is clamped
         // right off the bottom edge (regression guard for the offset clamp).
         let n = app.git_mode.commits.len();
-        app.git_mode.expanded[n - 1] = true;
-        app.git_mode.files_cache[n - 1] = Some(vec![CommitFile {
+        let view = app.git_mode.views.entry(app.git_mode.commits[n - 1].oid).or_default();
+        view.expanded = true;
+        view.files = Some(vec![CommitFile {
             rel_path: "f.rs".into(),
             status: GitFileStatus::Modified,
             added: 1,
@@ -7540,8 +6621,6 @@ mod tests {
             "selected trailing 1-line file row must be fully visible, not clipped or \
              hidden: {used} of {h} (off={off})",
         );
-
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -7549,13 +6628,11 @@ mod tests {
         // A text file with a stray invalid-UTF-8 byte (no NUL, so not binary)
         // must still produce a diff — strict read_to_string used to bail and
         // silently drop the whole diff view.
-        let dir = tmp();
-        git_init(&dir);
+        let dir = TestDir::with_initial_commit();
         git_commit_file(&dir, "latin.txt", "cafe nights\n");
         fs::write(dir.join("latin.txt"), b"caf\xE9 nights forever\n").unwrap();
 
-        let mut app = App::new(dir.clone());
-        app.load_git_status(); // synchronous baseline (App::new's scan is async since wave 2)
+        let mut app = dir.app_with_status();
         let idx = unstaged_idx(&app, "latin.txt");
         app.state.select(Some(idx));
         app.update_preview_auto();
@@ -7563,40 +6640,34 @@ mod tests {
         assert!(app.preview.diff_mode, "modified file opens in diff mode");
         assert!(!app.preview.diff.view.is_empty(), "invalid-UTF-8 text must still diff");
         assert!(!app.preview.diff.hunks.is_empty(), "hunks must still build");
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn failed_git_op_shows_error_dialog() {
         // A failing stage/unstage/discard must surface the error-dialog
         // invariant instead of silently no-opping.
-        let dir = tmp();
-        git_init(&dir);
+        let dir = TestDir::with_initial_commit();
         git_commit_file(&dir, "a.rs", "one\n");
-        let mut app = App::new(dir.clone());
-        app.load_git_status(); // synchronous baseline (App::new's scan is async since wave 2)
+        let mut app = dir.app_with_status();
 
         let ok = git::ops::run_git_on_file(
             &mut app, &["checkout", "HEAD", "--"], Path::new("no_such_file.rs"), false,
         );
         assert!(!ok, "checkout of a path not in HEAD must fail");
         assert!(app.dialog.error.is_some(), "failure must raise the error dialog");
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn wheel_scroll_preserves_selection_and_keyboard_restores_focus() {
         for git_mode in [false, true] {
-            let dir = tmp();
+            let dir = TestDir::new();
             for i in 0..80 {
                 fs::write(dir.join(format!("f{i:02}.txt")), "content").unwrap();
             }
-            let mut app = App::new(dir.clone());
+            let mut app = dir.app();
             if git_mode {
                 app.git_mode.active = true;
                 app.git_mode.commits = (0..80u8).map(|i| test_commit(i, "subject")).collect();
-                app.git_mode.expanded = vec![false; 80];
-                app.git_mode.files_cache = vec![None; 80];
                 app.git_mode.rebuild_rows();
                 app.git_mode.state.select(Some(0));
             }
@@ -7619,19 +6690,19 @@ mod tests {
             assert_eq!(state.offset(), offset - 1);
             assert_eq!(state.selected(), Some(0));
             // Up at the first row must restore focus even without changing selection.
-            if git_mode { app.git_mode_move(-1); } else { app.apply(Action::Up); }
+            if git_mode { app.git_mode.move_selection(-1); } else { app.apply(Action::Up); }
             term.draw(|f| draw(f, &mut app)).unwrap();
             let state = if git_mode { &app.git_mode.state } else { &app.state };
             assert_eq!(state.offset(), 0);
             for _ in 0..40 {
                 input::process_mouse(&mut app, mouse_at(MouseEventKind::ScrollDown, lr.x + 1, lr.y + 1));
             }
-            if git_mode { app.git_mode_move(1); } else { app.apply(Action::Down); }
+            if git_mode { app.git_mode.move_selection(1); } else { app.apply(Action::Down); }
             term.draw(|f| draw(f, &mut app)).unwrap();
             let state = if git_mode { &app.git_mode.state } else { &app.state };
             assert_eq!(state.selected(), Some(1));
             assert!(state.offset() <= 1);
-            fs::remove_dir_all(&dir).unwrap();
+
         }
     }
 
@@ -7647,8 +6718,8 @@ mod tests {
 
     #[test]
     fn mouse_down_on_sync_button_sets_pressed() {
-        let dir = tmp();
-        let mut app = App::new(dir.clone());
+        let dir = TestDir::new();
+        let mut app = dir.app();
         // Simulate sync button rendered at (30,0..6,1) in an area outside list/preview.
         app.sync.rect = Rect::new(30, 0, 6, 1);
         app.list_rect = Rect::new(0, 2, 20, 20);
@@ -7661,14 +6732,12 @@ mod tests {
 
         assert!(redraw, "sync button press should request redraw");
         assert_eq!(app.sel.pressed_button, Some(PressedButton::Sync));
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn mouse_up_on_sync_button_fires_sync() {
-        let dir = tmp();
-        git_init(&dir);
-        let mut app = App::new(dir.clone());
+        let dir = TestDir::with_initial_commit();
+        let mut app = dir.app();
         app.git.branch = Some("main".into());
         app.git.ahead_behind = Some((1, 0));
         app.sync.rect = Rect::new(30, 0, 6, 1);
@@ -7684,13 +6753,12 @@ mod tests {
         assert!(redraw, "sync button release should request redraw");
         assert_eq!(app.sel.pressed_button, None);
         assert!(app.sync.pending.is_some(), "Action::GitSync must set sync.pending");
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn mouse_up_outside_sync_cancels() {
-        let dir = tmp();
-        let mut app = App::new(dir.clone());
+        let dir = TestDir::new();
+        let mut app = dir.app();
         app.sync.rect = Rect::new(30, 0, 6, 1);
         app.list_rect = Rect::new(0, 2, 20, 20);
         app.preview.rect = Rect::new(20, 2, 60, 20);
@@ -7704,16 +6772,15 @@ mod tests {
         assert!(redraw, "Up while pressed still requests redraw");
         assert_eq!(app.sel.pressed_button, None, "pressed cleared by Up");
         assert!(app.sync.pending.is_none(), "sync must NOT fire when Up is off-button");
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn mouse_click_on_list_row_selects_entry() {
-        let dir = tmp();
+        let dir = TestDir::new();
         fs::write(dir.join("a.txt"), "").unwrap();
         fs::write(dir.join("b.txt"), "").unwrap();
         fs::write(dir.join("c.txt"), "").unwrap();
-        let mut app = App::new(dir.clone());
+        let mut app = dir.app();
         // Render so rects are populated.
         let mut term = test_terminal();
         term.draw(|f| draw(f, &mut app)).unwrap();
@@ -7728,7 +6795,7 @@ mod tests {
         );
 
         assert_eq!(app.state.selected(), Some(2), "third row must be selected");
-        fs::remove_dir_all(&dir).unwrap();
+
     }
 
     // The list now renders only its visible window and writes the scroll offset
@@ -7736,11 +6803,11 @@ mod tests {
     // entry through that offset.
     #[test]
     fn large_list_click_maps_through_scroll_offset() {
-        let dir = tmp();
+        let dir = TestDir::new();
         for i in 0..100 {
             fs::write(dir.join(format!("f{i:03}.txt")), "").unwrap();
         }
-        let mut app = App::new(dir.clone());
+        let mut app = dir.app();
         let mut term = test_terminal();
         for _ in 0..60 {
             app.apply(Action::Down);
@@ -7760,16 +6827,15 @@ mod tests {
             mouse_at(MouseEventKind::Down(MouseButton::Left), list_rect.x + 2, list_rect.y),
         );
         assert_eq!(app.state.selected(), Some(off), "click maps row→entry through the offset");
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn mouse_click_on_directory_toggles_expansion() {
-        let dir = tmp();
+        let dir = TestDir::new();
         fs::create_dir_all(dir.join("sub")).unwrap();
         fs::write(dir.join("sub/inside.txt"), "").unwrap();
         fs::write(dir.join("z.txt"), "").unwrap();
-        let mut app = App::new(dir.clone());
+        let mut app = dir.app();
         let mut term = test_terminal();
         term.draw(|f| draw(f, &mut app)).unwrap();
 
@@ -7793,15 +6859,14 @@ mod tests {
             mouse_at(MouseEventKind::Down(MouseButton::Left), list_rect.x + 2, row),
         );
         assert!(!app.entries[sub_idx].expanded, "dir must collapse on second click");
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn mouse_scroll_down_on_preview_advances_scroll() {
-        let dir = tmp();
+        let dir = TestDir::new();
         let long: String = (0..200).map(|i| format!("line {i}\n")).collect();
         fs::write(dir.join("long.txt"), &long).unwrap();
-        let mut app = App::new(dir.clone());
+        let mut app = dir.app();
         let mut term = test_terminal();
         term.draw(|f| draw(f, &mut app)).unwrap();
         let before = app.preview.scroll;
@@ -7813,13 +6878,11 @@ mod tests {
         assert!(app.preview.scroll >= before + 1,
             "ScrollDown on preview must advance scroll (before={before}, after={})",
             app.preview.scroll);
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn mouse_click_on_hunk_button_sets_pressed_stage() {
-        let dir = tmp();
-        git_init(&dir);
+        let dir = TestDir::with_initial_commit();
         let orig: String = (0..30).map(|i| format!("line {i}\n")).collect();
         git_commit_file(&dir, "a.rs", &orig);
         let modified: String = (0..30).map(|i| if i == 5 {
@@ -7829,8 +6892,7 @@ mod tests {
         }).collect();
         fs::write(dir.join("a.rs"), &modified).unwrap();
 
-        let mut app = App::new(dir.clone());
-        app.load_git_status(); // synchronous baseline (App::new's scan is async since wave 2)
+        let mut app = dir.app_with_status();
         let idx = unstaged_idx(&app, "a.rs");
         app.state.select(Some(idx));
         app.update_preview_auto();
@@ -7850,7 +6912,6 @@ mod tests {
 
         assert_eq!(app.sel.pressed_button, Some(PressedButton::Stage(0)),
             "Stage hunk button press must set PressedButton::Stage(0)");
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     // ── Global search UI rendering tests ─────────────────────────
@@ -7897,9 +6958,9 @@ mod tests {
 
     #[test]
     fn overlay_folder_hit_highlights_basename_not_prefix() {
-        let dir = tmp();
+        let dir = TestDir::new();
         fs::create_dir_all(dir.join("src/ui/search")).unwrap();
-        let mut app = App::new(dir.clone());
+        let mut app = dir.app();
         seed_search(
             &mut app, "search",
             vec![search::SearchHit::Folder {
@@ -7913,14 +6974,13 @@ mod tests {
         // Highlight must cover exactly "search" — the BASENAME — not "src/ui".
         assert_eq!(runs, vec!["search"],
             "folder hit highlight must cover the matched basename, got {:?}", runs);
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn overlay_line_hit_highlights_all_matches_on_line() {
-        let dir = tmp();
+        let dir = TestDir::new();
         fs::write(dir.join("a.txt"), "foo bar foo baz foo\n").unwrap();
-        let mut app = App::new(dir.clone());
+        let mut app = dir.app();
         seed_search(
             &mut app, "foo",
             vec![search::SearchHit::Line {
@@ -7936,14 +6996,13 @@ mod tests {
         let runs = collect_search_highlights(&term);
         assert_eq!(runs, vec!["foo", "foo", "foo"],
             "overlay must highlight all three 'foo' matches on the line, got {:?}", runs);
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn preview_persistent_highlights_cover_all_line_matches() {
-        let dir = tmp();
+        let dir = TestDir::new();
         fs::write(dir.join("repeat.txt"), "foo foo foo\n").unwrap();
-        let mut app = App::new(dir.clone());
+        let mut app = dir.app();
         // After closing the search overlay, persistent highlights are driven
         // by `has_persistent_results` — needs query + results + cwd match.
         app.search.query = "foo".into();
@@ -7966,12 +7025,11 @@ mod tests {
         // Each of the three 'foo' occurrences gets its own highlighted run.
         assert_eq!(runs, vec!["foo", "foo", "foo"],
             "preview persistent highlight must cover every match on the line, got {:?}", runs);
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn overlay_long_line_match_shifts_into_view() {
-        let dir = tmp();
+        let dir = TestDir::new();
         // Build a line where the match sits far past the right edge of an
         // 80-col overlay. The rendered row should shift so the match becomes
         // visible, introducing an ellipsis prefix.
@@ -7982,7 +7040,7 @@ mod tests {
         let match_end = match_start + needle.len();
         fs::write(dir.join("long.txt"), &line_text).unwrap();
 
-        let mut app = App::new(dir.clone());
+        let mut app = dir.app();
         seed_search(
             &mut app, needle,
             vec![search::SearchHit::Line {
@@ -7998,17 +7056,16 @@ mod tests {
         let runs = collect_search_highlights(&term);
         assert_eq!(runs, vec!["NEEDLE"],
             "overlay should shift long lines so the match is visible, got {:?}", runs);
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn overlay_line_hit_preserves_highlight_starting_in_whitespace() {
         // A match that begins inside the leading whitespace MUST still render.
         // Historically `saturating_sub` after trim_start could crush the range.
-        let dir = tmp();
+        let dir = TestDir::new();
         let raw = "    hello";
         fs::write(dir.join("w.txt"), raw).unwrap();
-        let mut app = App::new(dir.clone());
+        let mut app = dir.app();
         seed_search(
             &mut app, "  ",
             vec![search::SearchHit::Line {
@@ -8024,7 +7081,6 @@ mod tests {
         let runs = collect_search_highlights(&term);
         assert_eq!(runs, vec!["  "],
             "highlight that starts in leading whitespace must survive, got {:?}", runs);
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     // -- git mode --
@@ -8077,13 +7133,11 @@ mod tests {
 
     #[test]
     fn git_mode_loads_commits_and_selects_first() {
-        let dir = tmp();
-        git_init(&dir);
+        let dir = TestDir::with_initial_commit();
         git_commit_file(&dir, "a.rs", "one\n");
         git_commit_file(&dir, "b.rs", "two\n");
 
-        let mut app = App::new(dir.clone());
-        app.load_git_status(); // synchronous baseline (App::new's scan is async since wave 2)
+        let mut app = dir.app_with_status();
         git_mode_sync_load(&mut app);
 
         assert!(app.git_mode.active);
@@ -8097,14 +7151,11 @@ mod tests {
             "unexpected head subject: {}",
             app.git_mode.commits[0].subject
         );
-
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn git_mode_initial_focus_skips_working_nodes() {
-        let dir = tmp();
-        git_init(&dir);
+        let dir = TestDir::with_initial_commit();
         git_commit_file(&dir, "a.rs", "one\n");
         // Dirty the tree both ways → a staged and an unstaged pseudo-node sit
         // above the real commits on entry.
@@ -8112,8 +7163,7 @@ mod tests {
         git_run(&dir, &["add", "a.rs"]);
         fs::write(dir.join("b.rs"), "fresh\n").unwrap();
 
-        let mut app = App::new(dir.clone());
-        app.load_git_status(); // synchronous baseline (App::new's scan is async since wave 2)
+        let mut app = dir.app_with_status();
         git_mode_sync_load(&mut app);
 
         // The working nodes are present (and topmost)...
@@ -8130,15 +7180,13 @@ mod tests {
             ),
             "entry focus must land on the first commit, not the uncommitted-changes nodes"
         );
-
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn git_mode_working_toggle_does_not_invalidate_unchanged_preview() {
-        let dir = tmp();
+        let dir = TestDir::new();
         fs::write(dir.join("f"), "").unwrap();
-        let mut app = App::new(dir.clone());
+        let mut app = dir.app();
         app.git_mode.active = true;
         app.git_mode.unstaged = crate::git_mode::WorkingNode::rebuilt(
             (0..150)
@@ -8181,14 +7229,13 @@ mod tests {
         app.git_mode.toggle_selected();
         assert!(!app.git_mode.unstaged.as_ref().unwrap().expanded);
         assert!(!app.git_mode.preview_dirty);
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn git_mode_working_header_preview_is_queued_not_built_on_flush() {
-        let dir = tmp();
+        let dir = TestDir::new();
         fs::write(dir.join("f"), "").unwrap();
-        let mut app = App::new(dir.clone());
+        let mut app = dir.app();
         app.git_mode.active = true;
         app.git_mode.unstaged = crate::git_mode::WorkingNode::rebuilt(
             (0..150)
@@ -8211,7 +7258,7 @@ mod tests {
             app.git_mode.working_preview_pending(),
             "flush must leave the combined diff queued for an off-thread worker"
         );
-        assert!(app.git_mode.loading, "queued preview must drive the header spinner");
+        assert!(app.git_mode.loading(), "queued preview must drive the header spinner");
         assert_eq!(app.preview.placeholder, Some("(loading diff…)"));
         assert!(
             app.preview.diff.view.is_empty(),
@@ -8223,20 +7270,17 @@ mod tests {
             .expect("request must remain spawnable after the placeholder draw");
         assert!(!staged);
         app.git_mode.cancel_working_preview();
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn git_mode_working_preview_rejects_stale_delivery_and_applies_fresh() {
-        let dir = tmp();
-        git_init(&dir);
+        let dir = TestDir::with_initial_commit();
         git_commit_file(&dir, "staged.rs", "one\n");
         fs::write(dir.join("staged.rs"), "two\n").unwrap();
         git_run(&dir, &["add", "staged.rs"]);
         fs::write(dir.join("unstaged.rs"), "fresh\n").unwrap();
 
-        let mut app = App::new(dir.clone());
-        app.load_git_status();
+        let mut app = dir.app_with_status();
         app.enter_git_mode();
         let unstaged_header = app.git_mode.working_header_index(false).unwrap();
         let staged_header = app.git_mode.working_header_index(true).unwrap();
@@ -8274,18 +7318,15 @@ mod tests {
             "current generation on the selected side must apply normally"
         );
         assert_eq!(app.preview.placeholder, None);
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn git_mode_expand_commit_loads_files_asynchronously_and_preserves_selection() {
-        let dir = tmp();
-        git_init(&dir);
+        let dir = TestDir::with_initial_commit();
         git_commit_file(&dir, "src/a.rs", "one\n");
         git_commit_file(&dir, "src/b.rs", "two\n");
 
-        let mut app = App::new(dir.clone());
-        app.load_git_status(); // synchronous baseline (App::new's scan is async since wave 2)
+        let mut app = dir.app_with_status();
         git_mode_sync_load(&mut app);
 
         let target_oid = app.git_mode.commits[0].oid;
@@ -8297,14 +7338,14 @@ mod tests {
             started.elapsed() < std::time::Duration::from_millis(50),
             "expansion must return immediately without loading commit files"
         );
-        assert!(app.git_mode.expanded[0]);
-        assert!(app.git_mode.files_cache[0].is_none());
+        assert!(app.git_mode.commit_view(0).unwrap().expanded);
+        assert!(app.git_mode.commit_view(0).unwrap().files.is_none());
         assert_eq!(
             app.git_mode.rows.len(),
             before,
             "no file rows appear before the async result lands"
         );
-        assert!(app.git_mode.loading, "expansion must show the header spinner");
+        assert!(app.git_mode.loading(), "expansion must show the header spinner");
         let mut term = test_terminal();
         let snapshot = render_snapshot(&mut term, &mut app);
         assert!(
@@ -8322,7 +7363,7 @@ mod tests {
         let files = git::load_commit_files(&repo, load_oid);
         tx.send((load_oid, files)).unwrap();
         assert!(app.git_mode.try_finish_load());
-        assert!(!app.git_mode.loading);
+        assert!(!app.git_mode.loading());
         let current_oid = match app.git_mode.current_row() {
             Some(git_mode::GitRow::Commit { ci }) => app.git_mode.commits[*ci].oid,
             _ => panic!("selection must remain on the later commit header"),
@@ -8339,31 +7380,27 @@ mod tests {
         app.git_mode.state.select(Some(target_header));
         app.git_mode.toggle_selected();
         app.git_mode.toggle_selected();
-        assert!(!app.git_mode.loading);
-        assert!(app.git_mode.files_cache[0].is_some());
+        assert!(!app.git_mode.loading());
+        assert!(app.git_mode.commit_view(0).unwrap().files.is_some());
         assert!(app.git_mode.rows.iter().any(
             |row| matches!(row, git_mode::GitRow::File { ci: 0, .. })
         ));
-
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn git_mode_collapse_during_file_load_clears_loading() {
-        let dir = tmp();
-        git_init(&dir);
+        let dir = TestDir::with_initial_commit();
         git_commit_file(&dir, "a.rs", "one\n");
-        let mut app = App::new(dir.clone());
-        app.load_git_status();
+        let mut app = dir.app_with_status();
         git_mode_sync_load(&mut app);
 
         app.git_mode.toggle_selected();
         let (oid, tx) = app.git_mode.begin_file_load().unwrap();
-        assert!(app.git_mode.loading);
+        assert!(app.git_mode.loading());
         app.git_mode.toggle_selected(); // collapse the same commit before delivery
 
-        assert!(!app.git_mode.loading);
-        assert!(app.git_mode.files_cache[0].is_none());
+        assert!(!app.git_mode.loading());
+        assert!(app.git_mode.commit_view(0).unwrap().files.is_none());
         assert!(
             tx.send((
                 oid,
@@ -8378,22 +7415,18 @@ mod tests {
             "cancelled workers retain their slot until delivery"
         );
         assert!(app.git_mode.try_finish_load());
-        assert!(app.git_mode.files_cache[0].is_none());
+        assert!(app.git_mode.commit_view(0).unwrap().files.is_none());
         assert!(app.git_mode.rows.iter().all(
             |row| !matches!(row, git_mode::GitRow::File { ci: 0, .. })
         ));
-
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn git_mode_exit_restores_normal_preview() {
-        let dir = tmp();
-        git_init(&dir);
+        let dir = TestDir::with_initial_commit();
         git_commit_file(&dir, "a.rs", "one\n");
 
-        let mut app = App::new(dir.clone());
-        app.load_git_status(); // synchronous baseline (App::new's scan is async since wave 2)
+        let mut app = dir.app_with_status();
         git_mode_sync_load(&mut app);
         assert!(app.git_mode.active);
 
@@ -8401,20 +7434,16 @@ mod tests {
         assert!(!app.git_mode.active);
         // Preview state should be clean (no leftover commit diff).
         assert!(app.preview.diff.view.is_empty());
-
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn git_mode_file_selection_loads_single_file_diff() {
-        let dir = tmp();
-        git_init(&dir);
+        let dir = TestDir::with_initial_commit();
         git_commit_file(&dir, "a.rs", "one\ntwo\nthree\n");
         // Change the file in a new commit so the file diff has multiple hunks.
         git_commit_file(&dir, "a.rs", "ONE\ntwo\nTHREE\nfour\n");
 
-        let mut app = App::new(dir.clone());
-        app.load_git_status(); // synchronous baseline (App::new's scan is async since wave 2)
+        let mut app = dir.app_with_status();
         assert!(!app.preview.diff_mode, "the main browser shows a clean file");
         git_mode_sync_load(&mut app);
 
@@ -8443,14 +7472,11 @@ mod tests {
         assert_eq!(app.preview.scroll, second - 1);
         input::process_key(&mut app, previous);
         assert_eq!(app.preview.scroll, first.saturating_sub(1));
-
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn git_mode_commit_diff_shows_only_hunks() {
-        let dir = tmp();
-        git_init(&dir);
+        let dir = TestDir::with_initial_commit();
         // 50-line file: lines "line 01", "line 02", ..., "line 50".
         let original: String = (1..=50)
             .map(|i| format!("line {:02}\n", i))
@@ -8468,8 +7494,7 @@ mod tests {
             .collect();
         git_commit_file(&dir, "f.txt", &modified);
 
-        let mut app = App::new(dir.clone());
-        app.load_git_status(); // synchronous baseline (App::new's scan is async since wave 2)
+        let mut app = dir.app_with_status();
         git_mode_sync_load(&mut app);
         // HEAD (the edit commit) is auto-selected at index 0. Stay on the
         // commit row so the preview reflects the combined commit diff.
@@ -8517,14 +7542,11 @@ mod tests {
             "edited content must appear in view; view was:\n{}",
             rendered
         );
-
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn git_mode_single_file_diff_shows_whole_file() {
-        let dir = tmp();
-        git_init(&dir);
+        let dir = TestDir::with_initial_commit();
         let original: String = (1..=50).map(|i| format!("line {:02}\n", i)).collect();
         git_commit_file(&dir, "f.txt", &original);
         let modified: String = (1..=50)
@@ -8538,8 +7560,7 @@ mod tests {
             .collect();
         git_commit_file(&dir, "f.txt", &modified);
 
-        let mut app = App::new(dir.clone());
-        app.load_git_status(); // synchronous baseline (App::new's scan is async since wave 2)
+        let mut app = dir.app_with_status();
         git_mode_sync_load(&mut app);
         // Expand HEAD, pick the file row — this is the single-file focus path.
         app.git_mode.toggle_selected();
@@ -8571,7 +7592,6 @@ mod tests {
             );
         }
 
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     // A commit's combined diff (every file's diff back-to-back in one view) must
@@ -8580,8 +7600,7 @@ mod tests {
     // rendered with no syntax colors at all.
     #[test]
     fn git_mode_combined_diff_highlights_each_file_per_language() {
-        let dir = tmp();
-        git_init(&dir);
+        let dir = TestDir::with_initial_commit();
         // Baseline: two files in different languages.
         git_commit_file(&dir, "a.rs", "fn old() {}\n");
         git_commit_file(&dir, "b.py", "def old():\n    pass\n");
@@ -8591,8 +7610,7 @@ mod tests {
         git_run(&dir, &["add", "a.rs", "b.py"]);
         git_run(&dir, &["commit", "-m", "edit both", "-q"]);
 
-        let mut app = App::new(dir.clone());
-        app.load_git_status(); // synchronous baseline (App::new's scan is async since wave 2)
+        let mut app = dir.app_with_status();
         git_mode_sync_load(&mut app);
         // HEAD (the two-file edit) is auto-selected → combined commit diff.
         app.git_mode_refresh_preview();
@@ -8614,7 +7632,7 @@ mod tests {
         // Both files are now highlighted in their own language (new side populated).
         for s in &app.preview.diff.segs {
             assert!(s.hl_inited, "segment {} must be inited after the pass", s.name);
-            assert!(!s.hl_new.is_empty(), "segment {} new side must be highlighted", s.name);
+            assert!(!s.new.spans.is_empty(), "segment {} new side must be highlighted", s.name);
         }
 
         // A changed (Added) row maps back to the right file's highlighter.
@@ -8630,17 +7648,14 @@ mod tests {
             .seg_for_view(added_idx)
             .expect("added row has an owning segment");
         assert!(
-            seg.hl_new.get(new_lineno - 1).is_some_and(|spans| !spans.is_empty()),
+            seg.new.spans.get(new_lineno - 1).is_some_and(|spans| !spans.is_empty()),
             "the added line's highlight resolves through its file segment"
         );
-
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn git_mode_enter_on_file_exits_and_selects() {
-        let dir = tmp();
-        git_init(&dir);
+        let dir = TestDir::with_initial_commit();
         git_commit_file(&dir, "src/a.rs", "one\ntwo\n");
         git_commit_file(&dir, "src/a.rs", "one\nTWO\n");
         fs::write(dir.join("src/0.rs"), "first file\n").unwrap();
@@ -8648,7 +7663,7 @@ mod tests {
         fs::write(dir.join("elsewhere/src/a.rs"), "unrelated\n").unwrap();
 
         for (cwd, expected) in [
-            (dir.clone(), "src/a.rs"),
+            (dir.to_path_buf(), "src/a.rs"),
             (dir.join("src"), "a.rs"),
             (dir.join("elsewhere"), "src"),
         ] {
@@ -8667,8 +7682,6 @@ mod tests {
             assert!(!app.git_mode.active, "Enter must return to the file browser");
             assert_eq!(app.selected_entry().unwrap().path, Path::new(expected), "cwd {cwd:?}");
         }
-
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     /// Commit `content` to `rel` with a custom multi-paragraph message.
@@ -8688,15 +7701,13 @@ mod tests {
 
     #[test]
     fn git_mode_inner_header_collapses_long_message_with_toggle() {
-        let dir = tmp();
-        git_init(&dir);
+        let dir = TestDir::with_initial_commit();
         let subject = "Refactor search: dedupe preview overlay and drop redundant state";
         let body_para1 = "The previous implementation kept two copies of the highlight ranges — one for the overlay row and one for the preview pane — which drifted out of sync whenever the user toggled match-case mid-search.";
         let body_para2 = "This change unifies them behind a single SearchHit vector and collapses the overlay/preview rendering paths.";
         git_commit_file_with_message(&dir, "a.rs", "x\n", &[subject, body_para1, body_para2]);
 
-        let mut app = App::new(dir.clone());
-        app.load_git_status(); // synchronous baseline (App::new's scan is async since wave 2)
+        let mut app = dir.app_with_status();
         git_mode_sync_load(&mut app);
 
         let mut term = test_terminal();
@@ -8728,17 +7739,14 @@ mod tests {
         let snap = render_snapshot(&mut term, &mut app);
         assert!(!snap.contains("unifies"),
             "paragraph 2 must be hidden again after second toggle, got:\n{snap}");
-
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn git_mode_inner_header_no_button_for_short_message() {
-        let dir = tmp();
-        git_init(&dir);
+        let dir = TestDir::with_initial_commit();
         git_commit_file(&dir, "a.rs", "short\n"); // message is just "c"
 
-        let mut app = App::new(dir.clone());
+        let mut app = dir.app();
         git_mode_sync_load(&mut app);
 
         let mut term = test_terminal();
@@ -8746,18 +7754,15 @@ mod tests {
 
         assert!(app.git_mode.header_button_rect.is_none(),
             "no button should render for a short message");
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn git_mode_inner_header_shows_author_subject_and_email() {
-        let dir = tmp();
-        git_init(&dir);
-        // git_init() configures user "t <t@t.t>" — use that identity.
+        let dir = TestDir::with_initial_commit();
+        // The test repository uses "t <t@t.t>" — use that identity.
         git_commit_file(&dir, "a.rs", "one\ntwo\n");
 
-        let mut app = App::new(dir.clone());
-        app.load_git_status(); // synchronous baseline (App::new's scan is async since wave 2)
+        let mut app = dir.app_with_status();
         git_mode_sync_load(&mut app);
 
         let mut term = test_terminal();
@@ -8789,19 +7794,15 @@ mod tests {
             .expect("author email must appear after time");
         assert!(hash_pos < time_pos && time_pos < author_pos,
             "identity row order must be hash → time → author, got row:\n{row}");
-
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn git_mode_stacks_at_every_width() {
-        let dir = tmp();
-        git_init(&dir);
+        let dir = TestDir::with_initial_commit();
         git_commit_file(&dir, "a.rs", "one\n");
         git_commit_file(&dir, "b.rs", "two\n");
 
-        let mut app = App::new(dir.clone());
-        app.load_git_status(); // synchronous baseline (App::new's scan is async since wave 2)
+        let mut app = dir.app_with_status();
         git_mode_sync_load(&mut app);
 
         for width in [60, 89, 90, 120, 200] {
@@ -8817,18 +7818,14 @@ mod tests {
                 "diff sits below the list and separator at width {width}",
             );
         }
-
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn git_mode_shift_g_toggles_in_and_out() {
-        let dir = tmp();
-        git_init(&dir);
+        let dir = TestDir::with_initial_commit();
         git_commit_file(&dir, "a.rs", "one\n");
 
-        let mut app = App::new(dir.clone());
-        app.load_git_status(); // synchronous baseline (App::new's scan is async since wave 2)
+        let mut app = dir.app_with_status();
         // Directly exercise the input path that Shift+G takes.
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
         let ev = KeyEvent::new(KeyCode::Char('G'), KeyModifiers::SHIFT);
@@ -8837,18 +7834,14 @@ mod tests {
 
         input::process_key(&mut app, ev);
         assert!(!app.git_mode.active, "Shift+G must exit git mode when active");
-
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn git_mode_header_sync_click_starts_sync() {
-        let dir = tmp();
-        git_init(&dir);
+        let dir = TestDir::with_initial_commit();
         git_commit_file(&dir, "a.rs", "one\n");
 
-        let mut app = App::new(dir.clone());
-        app.load_git_status(); // synchronous baseline (App::new's scan is async since wave 2)
+        let mut app = dir.app_with_status();
         git_mode_sync_load(&mut app);
         // Force a non-zero ahead/behind so the sync button renders clickable.
         app.git.branch = Some("main".into());
@@ -8883,27 +7876,23 @@ mod tests {
             app.sync.pending.is_some(),
             "Up on sync button in git mode must fire Action::GitSync (sync.pending = true)"
         );
-
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     // ── Branch switcher (modal picker) ──────────────────────────
 
     /// Repo with `main` (checked out) + `feature/picker`.
-    fn two_branch_app() -> (PathBuf, App) {
-        let dir = tmp();
-        git_init(&dir);
+    fn two_branch_app() -> (TestDir, App) {
+        let dir = TestDir::with_initial_commit();
         git_commit_file(&dir, "a.rs", "one\n");
         git_run(&dir, &["branch", "feature/picker"]);
-        let mut app = App::new(dir.clone());
-        app.load_git_status(); // synchronous baseline (App::new's scan is async since wave 2)
+        let app = dir.app_with_status();
         (dir, app)
     }
 
     #[test]
     fn branch_picker_opens_on_b_and_enter_arms_switch() {
         use crossterm::event::KeyEvent;
-        let (dir, mut app) = two_branch_app();
+        let (_dir, mut app) = two_branch_app();
 
         input::process_key(&mut app, KeyEvent::new(KeyCode::Char('b'), NONE));
         assert!(app.picker.open, "b must open the branch picker");
@@ -8929,14 +7918,12 @@ mod tests {
         app.go_to_parent();
         assert_eq!(app.switch.pending, Some((original_root, "feature/picker".into())),
             "Enter must arm the background switch");
-
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn branch_picker_esc_cancels_and_current_branch_is_noop() {
         use crossterm::event::KeyEvent;
-        let (dir, mut app) = two_branch_app();
+        let (_dir, mut app) = two_branch_app();
 
         // Esc cancels without arming a switch.
         app.open_branch_picker();
@@ -8954,13 +7941,11 @@ mod tests {
         assert!(!app.picker.open);
         assert!(app.switch.pending.is_none(),
             "accepting the already-checked-out branch must not arm a switch");
-
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn branch_picker_mouse_row_click_and_outside_click() {
-        let (dir, mut app) = two_branch_app();
+        let (_dir, mut app) = two_branch_app();
 
         // Draw once so picker.rect / list_rect are real.
         app.open_branch_picker();
@@ -8991,13 +7976,11 @@ mod tests {
         assert!(!app.picker.open, "click outside the modal must cancel");
         assert!(app.switch.pending.is_none());
         let _ = row0_is_current;
-
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn branch_picker_renders_in_modal_frame() {
-        let (dir, mut app) = two_branch_app();
+        let (_dir, mut app) = two_branch_app();
         app.open_branch_picker();
         let mut term = test_terminal();
         let snap = render_snapshot(&mut term, &mut app);
@@ -9006,13 +7989,11 @@ mod tests {
         assert!(snap.contains("\u{2713}"), "current branch must carry a ✓ mark");
         assert!(snap.contains("╭") && snap.contains("╯"),
             "picker must render inside the standardized modal frame");
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn run_git_switch_switches_and_reports_refusal() {
-        let dir = tmp();
-        git_init(&dir);
+        let dir = TestDir::with_initial_commit();
         git_commit_file(&dir, "a.rs", "one\n");
         git_run(&dir, &["branch", "feature/picker"]);
 
@@ -9023,14 +8004,11 @@ mod tests {
         // A refused switch (unknown branch) surfaces a "Switch failed" message.
         let err = git::run_git_switch(&dir, "no-such-branch").unwrap_err();
         assert!(err.starts_with("Switch failed:"), "got: {err}");
-
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn run_git_switch_preserves_edits_when_branch_disappears() {
-        let dir = tmp();
-        git_init(&dir);
+        let dir = TestDir::with_initial_commit();
         git_commit_file(&dir, "topic", "committed\n");
         git_run(&dir, &["branch", "topic"]);
         git_run(&dir, &["branch", "-d", "topic"]);
@@ -9038,12 +8016,11 @@ mod tests {
 
         assert!(git::run_git_switch(&dir, "topic").is_err());
         assert_eq!(fs::read_to_string(dir.join("topic")).unwrap(), "unsaved in Git\n");
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn header_branch_click_opens_picker() {
-        let (dir, mut app) = two_branch_app();
+        let (_dir, mut app) = two_branch_app();
 
         // Draw once so the header writes the branch hit-rect.
         let mut term = test_terminal();
@@ -9058,7 +8035,6 @@ mod tests {
         input::process_mouse(&mut app, mouse_at(MouseEventKind::Up(MouseButton::Left), cx, cy));
         assert!(app.picker.open, "Up on the branch name must open the picker");
 
-        fs::remove_dir_all(&dir).unwrap();
     }
 }
 

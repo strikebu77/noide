@@ -48,14 +48,7 @@ impl PickerState {
     }
 
     pub(crate) fn close(&mut self) {
-        self.open = false;
-        self.branches.clear();
-        self.max_item_width = 0;
-        self.filtered.clear();
-        self.query.clear();
-        self.cursor = 0;
-        self.selected = 0;
-        self.scroll = 0;
+        *self = Self::default();
     }
 
     /// Recompute `filtered` for the current query (ASCII case-insensitive
@@ -100,13 +93,11 @@ impl PickerState {
         (idx < self.filtered.len()).then_some(idx)
     }
 
-    // ── Query editing (byte-cursor ops, mirroring the search overlay) ──
-
-    pub(crate) fn insert_char(&mut self, ch: char) {
-        let appending = self.cursor == self.query.len();
-        self.query.insert(self.cursor, ch);
-        self.cursor += ch.len_utf8();
-        if appending {
+    pub(crate) fn edit_query(&mut self, key: crossterm::event::KeyEvent) {
+        let old_len = self.query.len();
+        let at_end = self.cursor == old_len;
+        if !crate::input::edit_query(&mut self.query, &mut self.cursor, key) { return; }
+        if at_end && self.query.len() > old_len {
             // An appended query can only narrow the previous matches.
             let needle = self.query.to_ascii_lowercase();
             self.filtered.retain(|&i| self.branches[i].name.to_ascii_lowercase().contains(&needle));
@@ -116,45 +107,13 @@ impl PickerState {
             self.refilter();
         }
     }
-
-    pub(crate) fn backspace(&mut self) {
-        if self.cursor > 0 {
-            let prev = self.query.floor_char_boundary(self.cursor - 1);
-            self.query.replace_range(prev..self.cursor, "");
-            self.cursor = prev;
-            self.refilter();
-        }
-    }
-
-    pub(crate) fn delete(&mut self) {
-        if self.cursor < self.query.len() {
-            self.query.remove(self.cursor);
-            self.refilter();
-        }
-    }
-
-    pub(crate) fn cursor_left(&mut self) {
-        if self.cursor > 0 {
-            self.cursor = self.query.floor_char_boundary(self.cursor - 1);
-        }
-    }
-
-    pub(crate) fn cursor_right(&mut self) {
-        if self.cursor < self.query.len() {
-            self.cursor = self.query.ceil_char_boundary(self.cursor + 1);
-        }
-    }
-
-    pub(crate) fn clear_query(&mut self) {
-        self.query.clear();
-        self.cursor = 0;
-        self.refilter();
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    fn key(code: KeyCode) -> KeyEvent { KeyEvent::new(code, KeyModifiers::NONE) }
 
     fn branch(name: &str, is_head: bool, time: i64) -> BranchInfo {
         BranchInfo {
@@ -191,14 +150,14 @@ mod tests {
     fn filter_is_case_insensitive_and_keeps_order() {
         let mut p = open_test_picker();
         for ch in "IC".chars() {
-            p.insert_char(ch);
+            p.edit_query(key(KeyCode::Char(ch)));
         }
         // "IC" matches Feature/P<ic>ker only — case-insensitive on both sides.
         let labels: Vec<&str> = p.filtered.iter().map(|&i| p.branches[i].name.as_str()).collect();
         assert_eq!(labels, vec!["Feature/Picker"]);
         assert_eq!(p.selected, 0);
 
-        p.clear_query();
+        p.edit_query(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
         let labels: Vec<&str> = p.filtered.iter().map(|&i| p.branches[i].name.as_str()).collect();
         assert_eq!(labels, vec!["main", "Feature/Picker", "fix/watcher"]);
     }
@@ -208,11 +167,11 @@ mod tests {
         let mut p = open_test_picker();
         p.move_selection(1);
         assert_eq!(p.selected_item().unwrap().name, "fix/watcher");
-        p.insert_char('f');
+        p.edit_query(key(KeyCode::Char('f')));
         // Selection snapped to the top match after the query changed.
         assert_eq!(p.selected, 0);
         assert_eq!(p.filtered.len(), 2); // Feature/Picker, fix/watcher
-        p.backspace();
+        p.edit_query(key(KeyCode::Backspace));
         assert_eq!(p.query, "");
         assert_eq!(p.filtered.len(), 3);
     }
@@ -220,11 +179,11 @@ mod tests {
     #[test]
     fn inserting_inside_query_can_restore_an_excluded_branch() {
         let mut p = open_test_picker();
-        p.insert_char('f');
-        p.insert_char('x');
+        p.edit_query(key(KeyCode::Char('f')));
+        p.edit_query(key(KeyCode::Char('x')));
         assert!(p.filtered.is_empty());
-        p.cursor_left();
-        p.insert_char('i');
+        p.edit_query(key(KeyCode::Left));
+        p.edit_query(key(KeyCode::Char('i')));
         assert_eq!(p.selected_item().unwrap().name, "fix/watcher");
     }
 
@@ -235,7 +194,7 @@ mod tests {
         assert_eq!(p.selected, 2);
         p.move_selection(-100);
         assert_eq!(p.selected, 0);
-        p.insert_char('z'); // no matches
+        p.edit_query(key(KeyCode::Char('z'))); // no matches
         assert!(p.filtered.is_empty());
         assert!(p.selected_item().is_none());
         p.move_selection(1); // must not panic on empty

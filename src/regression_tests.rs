@@ -3,55 +3,17 @@ use std::io::Write;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-struct Fixture(PathBuf);
-impl Fixture {
-    fn new(label: &str) -> Self {
-        let path = std::env::temp_dir().join(format!(
-            "noide_review_{}_{}_{}",
-            label,
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir(&path).unwrap();
-        let path = fs::canonicalize(path).unwrap();
-        git_cmd(&path, &["init", "-q"]);
-        git_cmd(&path, &["config", "user.email", "review@example.invalid"]);
-        git_cmd(&path, &["config", "user.name", "Review fixture"]);
-        git_cmd(&path, &["config", "core.hooksPath", "/dev/null"]);
-        Self(path)
-    }
-}
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-fn git_cmd(root: &Path, args: &[&str]) -> Vec<u8> {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args(args)
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "git {args:?}: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    out.stdout
-}
+use crate::test_support::{TestDir, git as git_cmd};
+
 #[test]
 fn auto_fetch_requires_confirmation_for_each_repository() {
     use crate::git::autofetch::AutoFetchRepo;
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-    let first = Fixture::new("fetch_permission");
-    let second = Fixture::new("fetch_neighbor");
-    let settings_dir = Fixture::new("user_settings");
+    let first = TestDir::git();
+    let second = TestDir::git();
+    let settings_dir = TestDir::git();
     let settings = settings_dir.0.join("noide/auto-fetch.conf");
-    let mut app = App::new(first.0.clone());
+    let mut app = first.app();
     app.sync.auto_fetch_settings = Some(settings.clone());
     let key = |app: &mut App, code| input::process_key(app, KeyEvent::new(code, KeyModifiers::NONE));
 
@@ -91,10 +53,10 @@ fn worktree_diff(repo: &git2::Repository, root: &Path, file: &Entry) -> git::dif
 fn trash_confirmation_cancels_when_a_file_is_replaced_by_a_directory() {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-    let f = Fixture::new("trash_replacement");
+    let f = TestDir::git();
     let path = f.0.join("selected");
     fs::write(&path, "first").unwrap();
-    let mut app = App::new(f.0.clone());
+    let mut app = f.app();
     app.entries = vec![entry("selected")];
     app.state.select(Some(0));
     let key = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
@@ -117,7 +79,7 @@ fn trash_confirmation_revalidates_the_parent_and_preserves_leaf_symlinks() {
     use crate::trash_target::TrashTarget;
     use std::os::unix::fs::symlink;
 
-    let f = Fixture::new("trash_links");
+    let f = TestDir::git();
     let first = f.0.join("first");
     let other = f.0.join("other");
     let alias = f.0.join("alias");
@@ -140,7 +102,7 @@ fn trash_confirmation_revalidates_the_parent_and_preserves_leaf_symlinks() {
 fn trash_confirmation_detects_a_new_file_with_the_same_name_and_size() {
     use crate::trash_target::TrashTarget;
 
-    let f = Fixture::new("trash_same_name");
+    let f = TestDir::git();
     let path = f.0.join("a");
     fs::write(&path, "abc").unwrap();
     let target = TrashTarget::capture(&f.0, Path::new("a")).unwrap();
@@ -151,7 +113,7 @@ fn trash_confirmation_detects_a_new_file_with_the_same_name_and_size() {
 
 #[test]
 fn search_reveal_loads_git_status_for_newly_expanded_files() {
-    let f = Fixture::new("search_reveal_status");
+    let f = TestDir::git();
     let path = "src/nested/a.rs";
     fs::create_dir_all(f.0.join("src/nested")).unwrap();
     fs::write(f.0.join(path), "original\n").unwrap();
@@ -159,8 +121,7 @@ fn search_reveal_loads_git_status_for_newly_expanded_files() {
     git_cmd(&f.0, &["commit", "-qm", "base"]);
     fs::write(f.0.join(path), "modified\n").unwrap();
 
-    let mut app = App::new(f.0.clone());
-    app.load_git_status();
+    let mut app = f.app_with_status();
     app.git_status_spawn = false;
     assert!(app.find_unified_index(Path::new(path), false).is_none());
     app.search.open();
@@ -188,10 +149,10 @@ fn search_reveal_loads_git_status_for_newly_expanded_files() {
 
 #[test]
 fn search_result_navigation_clears_the_previous_text_selection() {
-    let f = Fixture::new("search_stale_selection");
+    let f = TestDir::git();
     fs::write(f.0.join("a.txt"), "alpha\n").unwrap();
     fs::write(f.0.join("b.txt"), "bravo\n").unwrap();
-    let mut app = App::new(f.0.clone());
+    let mut app = f.app();
     app.state.select(app.find_unified_index(Path::new("a.txt"), false));
     app.update_preview_auto();
     preview_cells(&mut app);
@@ -221,7 +182,7 @@ fn search_result_navigation_clears_the_previous_text_selection() {
 
 #[test]
 fn tracked_files_inside_ignored_directory_keep_their_status() {
-    let f = Fixture::new("ignored_tracked");
+    let f = TestDir::git();
     let dir = f.0.join("generated");
     fs::create_dir(&dir).unwrap();
     for name in ["clean", "modified", "staged"] {
@@ -248,16 +209,15 @@ fn tracked_files_inside_ignored_directory_keep_their_status() {
     assert_eq!(app.staged_files[0].0, "staged");
 }
 
-fn refresh_fixture() -> (Fixture, App, String) {
-    let f = Fixture::new("preview_refresh");
+fn refresh_fixture() -> (TestDir, App, String) {
+    let f = TestDir::git();
     let original: String = (0..160).map(|i| format!("let value_{i} = {i};\n")).collect();
     fs::write(f.0.join("a.rs"), &original).unwrap();
     git_cmd(&f.0, &["add", "a.rs"]);
     git_cmd(&f.0, &["commit", "-qm", "base"]);
     let changed = original.replace("value_10 = 10", "value_10 = 999");
     fs::write(f.0.join("a.rs"), &changed).unwrap();
-    let mut app = App::new(f.0.clone());
-    app.load_git_status();
+    let mut app = f.app_with_status();
     app.state.select(app.find_unified_index(Path::new("a.rs"), false));
     app.update_preview_auto();
     app.preview.content_w = 60;
@@ -267,7 +227,7 @@ fn refresh_fixture() -> (Fixture, App, String) {
 #[test]
 #[ignore = "manual release-mode diff refresh measurement"]
 fn diff_refresh_measurement() {
-    let f = Fixture::new("diff_refresh_measurement");
+    let f = TestDir::git();
     let path = f.0.join("settings.txt");
     let contents = |changed: bool| -> String {
         (0..8_000).map(|i| {
@@ -279,7 +239,7 @@ fn diff_refresh_measurement() {
     git_cmd(&f.0, &["add", "settings.txt"]);
     git_cmd(&f.0, &["commit", "-qm", "base"]);
     fs::write(&path, contents(true)).unwrap();
-    let mut app = App::new(f.0.clone());
+    let mut app = f.app();
     let mut term = Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
     for staged in [false, true] {
         if staged { git_cmd(&f.0, &["add", "settings.txt"]); }
@@ -317,7 +277,7 @@ fn diff_navigation_measurement() {
 
 fn measure_diff_navigation(move_sections: bool) {
     let change = if move_sections { "two moved sections" } else { "1,000 value edits" };
-    let f = Fixture::new("diff_navigation_measurement");
+    let f = TestDir::git();
     let names = ["first.txt", "second.txt"];
     let write_files = |changed: bool| {
         for name in names {
@@ -335,7 +295,7 @@ fn measure_diff_navigation(move_sections: bool) {
     git_cmd(&f.0, &["add", "."]);
     git_cmd(&f.0, &["commit", "-qm", "base"]);
     write_files(true);
-    let mut app = App::new(f.0.clone());
+    let mut app = f.app();
     let mut term = Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
     for staged in [false, true] {
         if staged { git_cmd(&f.0, &["add", "."]); }
@@ -364,14 +324,14 @@ fn measure_diff_navigation(move_sections: bool) {
         let header = app.git_mode.working_header_index(staged).unwrap();
         app.git_mode.state.select(Some(header));
         app.git_mode.toggle_selected();
-        app.git_mode_move(1);
+        app.git_mode.move_selection(1);
         app.git_mode_refresh_preview();
         term.draw(|frame| draw(frame, &mut app)).unwrap();
         samples.clear();
         for i in 0..24 {
             let down = i % 2 == 0;
             let start = Instant::now();
-            app.git_mode_move(if down { 1 } else { -1 });
+            app.git_mode.move_selection(if down { 1 } else { -1 });
             app.git_mode_refresh_preview();
             term.draw(|frame| draw(frame, &mut app)).unwrap();
             let elapsed = start.elapsed();
@@ -429,7 +389,7 @@ fn refresh_keeps_diff_anchor_when_hunks_are_inserted_above_it() {
     fs::write(f.0.join("a.rs"), changed.replace("value_40 = 40", "value_40 = 888")).unwrap();
     app.reload_dir_bg();
     assert_eq!(app.preview.diff.view[app.preview.scroll].new_lineno, Some(71));
-    assert!(!app.preview.diff.segs[0].hl_new.is_empty(), "a save must not blank all syntax colors");
+    assert!(!app.preview.diff.segs[0].new.spans.is_empty(), "a save must not blank all syntax colors");
 }
 
 #[test]
@@ -454,15 +414,14 @@ fn refresh_updates_index_only_diff_changes() {
 
 #[test]
 fn refresh_revalidates_raw_patch_bytes_and_the_on_disk_index() {
-    let f = Fixture::new("diff_input");
+    let f = TestDir::git();
     let path = f.0.join("data.txt");
     fs::write(&path, b"base\n").unwrap();
     git_cmd(&f.0, &["add", "data.txt"]);
     git_cmd(&f.0, &["commit", "-qm", "base"]);
     fs::write(&path, b"value \xff\n").unwrap();
     let mtime = fs::metadata(&path).unwrap().modified().unwrap();
-    let mut app = App::new(f.0.clone());
-    app.load_git_status();
+    let mut app = f.app_with_status();
     app.state.select(app.find_unified_index(Path::new("data.txt"), false));
     app.update_preview_auto();
     assert!(app.preview.diff.hunks[0].patch.ends_with(b"+value \xff\n"));
@@ -483,7 +442,7 @@ fn refresh_revalidates_raw_patch_bytes_and_the_on_disk_index() {
 
 #[test]
 fn revisiting_diffs_reuses_rows_and_stages_the_current_raw_bytes() {
-    let f = Fixture::new("revisit_diff");
+    let f = TestDir::git();
     let a = f.0.join("a.txt");
     let b = f.0.join("b.txt");
     for path in [&a, &b] { fs::write(path, b"base\n").unwrap(); }
@@ -491,8 +450,7 @@ fn revisiting_diffs_reuses_rows_and_stages_the_current_raw_bytes() {
     git_cmd(&f.0, &["commit", "-qm", "base"]);
     for path in [&a, &b] { fs::write(path, b"value \xff\n").unwrap(); }
     let mtime = fs::metadata(&a).unwrap().modified().unwrap();
-    let mut app = App::new(f.0.clone());
-    app.load_git_status();
+    let mut app = f.app_with_status();
     app.state.select(app.find_unified_index(Path::new("a.txt"), false));
     app.update_preview_auto();
     let rows = Arc::clone(&app.preview.diff.view);
@@ -535,7 +493,7 @@ fn revisiting_diffs_reuses_rows_and_stages_the_current_raw_bytes() {
 
 #[test]
 fn git_log_reuses_only_current_working_file_diffs() {
-    let f = Fixture::new("working_file_cache");
+    let f = TestDir::git();
     let dir = f.0.join("nested");
     fs::create_dir(&dir).unwrap();
     let path = dir.join("config.txt");
@@ -565,7 +523,7 @@ fn git_log_reuses_only_current_working_file_diffs() {
         app.git_mode_refresh_preview();
         assert!(app.preview.diff.hunks.is_empty());
         let seg = &app.preview.diff.segs[0];
-        assert_eq!((&*seg.content_old, &*seg.content_new), (old, new));
+        assert_eq!((&*seg.old.content, &*seg.new.content), (old, new));
         Arc::clone(&app.preview.diff.view)
     };
 
@@ -632,7 +590,7 @@ fn refresh_clamps_wrapped_line_offset_after_line_shrinks() {
 
 #[test]
 fn wrapped_previews_keep_search_highlights_after_scrolling() {
-    let f = Fixture::new("wrapped_search");
+    let f = TestDir::git();
     let path = Path::new("long.txt");
     fs::write(f.0.join(path), "original\n").unwrap();
     git_cmd(&f.0, &["add", "long.txt"]);
@@ -640,8 +598,7 @@ fn wrapped_previews_keep_search_highlights_after_scrolling() {
     let prefix = "a".repeat(8_001);
     let text = format!("{prefix}éNEEDLE");
     fs::write(f.0.join(path), &text).unwrap();
-    let mut app = App::new(f.0.clone());
-    app.load_git_status();
+    let mut app = f.app_with_status();
     app.state.select(app.find_unified_index(path, false));
     app.update_preview_auto();
     app.search.query = "NEEDLE".into();
@@ -708,12 +665,12 @@ fn file_write_refreshes_preview_and_git_without_relisting() {
     use notify::event::{CreateKind, DataChange, ModifyKind};
     use notify::{Event, EventKind};
 
-    let f = Fixture::new("file_write_refresh");
+    let f = TestDir::git();
     let path = Path::new("selected.txt");
     fs::write(f.0.join(path), "before\n").unwrap();
     git_cmd(&f.0, &["add", "selected.txt"]);
     git_cmd(&f.0, &["commit", "-qm", "base"]);
-    let mut app = App::new(f.0.clone());
+    let mut app = f.app();
     app.state.select(app.find_unified_index(path, false));
     app.update_preview_auto();
     app.git_status_spawn = false;
@@ -753,12 +710,12 @@ fn file_write_refreshes_preview_and_git_without_relisting() {
 
 #[test]
 fn indexed_search_sees_edits_renames_and_changes_of_directory() {
-    let f = Fixture::new("search_index_refresh");
-    let other = Fixture::new("other_search_root");
+    let f = TestDir::git();
+    let other = TestDir::git();
     fs::write(f.0.join("first"), "needle").unwrap();
     fs::write(f.0.join("second"), "absent").unwrap();
     fs::write(other.0.join("third"), "needle").unwrap();
-    let mut app = App::new(f.0.clone());
+    let mut app = f.app();
     app.search.open();
     app.search.query = "needle".into();
     app.search.touch();
@@ -932,7 +889,7 @@ fn refresh_working_file_keeps_scroll_and_boundary_navigation_is_a_noop() {
     assert_eq!(app.preview.diff.view[app.preview.scroll].new_lineno, Some(71));
     // With no loaded commits this file is the final row. Down must not
     // re-trigger the initial jump to the first hunk.
-    app.git_mode_move(1);
+    app.git_mode.move_selection(1);
     assert!(!app.git_mode.preview_dirty);
 }
 
@@ -961,7 +918,7 @@ fn refresh_image_preserves_decoded_pixels_and_protocol() {
 
 #[test]
 fn staging_preserves_non_utf8_bytes() {
-    let f = Fixture::new("encoding");
+    let f = TestDir::git();
     let bytes = b"caf\xe9\n";
     fs::write(f.0.join("latin.txt"), bytes).unwrap();
     let repo = git2::Repository::open(&f.0).unwrap();
@@ -991,11 +948,11 @@ fn staging_preserves_non_utf8_bytes() {
 fn distinct_filenames_keep_distinct_action_paths() {
     use std::ffi::OsString;
     use std::os::unix::ffi::OsStringExt;
-    let f = Fixture::new("filenames");
+    let f = TestDir::git();
     let original = f.0.join(OsString::from_vec(b"a\xff.txt".to_vec()));
     fs::write(&original, b"first file").unwrap();
     fs::write(f.0.join("a\u{fffd}.txt"), b"second file").unwrap();
-    let entries: Vec<_> = read_dir_entries(&f.0, "", 0)
+    let entries: Vec<_> = read_dir_entries(&f.0, "", 0).unwrap()
         .into_iter()
         .filter(|e| !e.is_dir)
         .collect();
@@ -1012,7 +969,7 @@ fn distinct_filenames_keep_distinct_action_paths() {
 
 #[test]
 fn history_respects_file_size_limit() {
-    let f = Fixture::new("history_size");
+    let f = TestDir::git();
     let content = "line of text\n".repeat(250_000);
     fs::write(f.0.join("large.txt"), &content).unwrap();
     git_cmd(&f.0, &["add", "large.txt"]);
@@ -1035,7 +992,7 @@ fn history_respects_file_size_limit() {
 
 #[test]
 fn workdir_large_binary_measurement() {
-    let f = Fixture::new("raw_read");
+    let f = TestDir::git();
     let file = fs::File::create(f.0.join("large.dat")).unwrap();
     file.set_len(256 * 1024 * 1024).unwrap();
     let repo = git2::Repository::open(&f.0).unwrap();
@@ -1056,7 +1013,7 @@ fn staged_tree_scaling() {
             .map(|i| (format!("dir{i:05}/file.txt"), GitFileStatus::Added, None))
             .collect();
         let t = Instant::now();
-        let result = build_staged_tree(&files);
+        let result = staged_tree(&files, "", 0, |_| true);
         eprintln!(
             "staged tree files={n} rows={} elapsed={:?}",
             result.len(),
@@ -1073,9 +1030,9 @@ fn staged_tree_scaling() {
 
 #[test]
 fn narrow_preview_does_not_panic() {
-    let f = Fixture::new("narrow");
+    let f = TestDir::git();
     fs::write(f.0.join("file.txt"), b"content\n").unwrap();
-    let mut app = App::new(f.0.clone());
+    let mut app = f.app();
     app.state
         .select(app.entries.iter().position(|e| e.name == "file.txt"));
     app.update_preview_auto();
@@ -1085,10 +1042,10 @@ fn narrow_preview_does_not_panic() {
 
 #[test]
 fn preview_does_not_emit_osc52_from_file() {
-    let f = Fixture::new("terminal_controls");
+    let f = TestDir::git();
     let payload = b"\x1b]52;c;UkVWSUVX\x07";
     fs::write(f.0.join("file.txt"), payload).unwrap();
-    let mut app = App::new(f.0.clone());
+    let mut app = f.app();
     app.state
         .select(app.entries.iter().position(|e| e.name == "file.txt"));
     app.update_preview_auto();
@@ -1109,7 +1066,7 @@ fn preview_does_not_emit_osc52_from_file() {
 
 #[test]
 fn missing_upstream_does_not_use_unrelated_origin_counts() {
-    let f = Fixture::new("missing_upstream");
+    let f = TestDir::git();
     git_cmd(&f.0, &["commit", "--allow-empty", "-qm", "base"]);
     git_cmd(&f.0, &["branch", "-M", "main"]);
     git_cmd(&f.0, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
@@ -1124,7 +1081,7 @@ fn missing_upstream_does_not_use_unrelated_origin_counts() {
 
 #[test]
 fn sync_rejects_changed_checkout() {
-    let f = Fixture::new("sync_checkout");
+    let f = TestDir::git();
     fs::write(f.0.join("file.txt"), b"base\n").unwrap();
     git_cmd(&f.0, &["add", "."]);
     git_cmd(&f.0, &["commit", "-qm", "base"]);
@@ -1153,8 +1110,8 @@ fn sync_rejects_changed_checkout() {
 #[test]
 fn untracked_decoration_scaling() {
     use std::collections::{HashMap, HashSet};
-    let f = Fixture::new("untracked_scaling");
-    let mut app = App::new(f.0.clone());
+    let f = TestDir::git();
+    let mut app = f.app();
     for n in [5_000, 10_000, 20_000] {
         app.entries = (0..n)
             .map(|i| Entry {
@@ -1216,8 +1173,8 @@ fn highlight_long_line_measurement() {
 #[test]
 fn partial_image_block_does_not_panic() {
     use git::diff::{DiffLineKind, ImgSizing, make_diff_line, make_single_span};
-    let fixture = Fixture::new("partial_image");
-    let mut app = App::new(fixture.0.clone());
+    let fixture = TestDir::git();
+    let mut app = fixture.app();
     let mut view: Vec<_> = (0..18)
         .map(|_| {
             make_diff_line(
@@ -1275,7 +1232,7 @@ fn full_diff_word_budget_measurement() {
         s.push('\n');
         s.repeat(200)
     };
-    let fixture = Fixture::new("word_budget");
+    let fixture = TestDir::git();
     fs::write(fixture.0.join("data.txt"), make(123)).unwrap();
     git_cmd(&fixture.0, &["add", "data.txt"]);
     git_cmd(&fixture.0, &["commit", "-qm", "base"]);
@@ -1298,7 +1255,7 @@ fn full_diff_word_budget_measurement() {
 
 #[test]
 fn switch_option_like_ref_preserves_dirty_worktree() {
-    let fixture = Fixture::new("branch_option");
+    let fixture = TestDir::git();
     fs::write(fixture.0.join("file.txt"), b"committed\n").unwrap();
     git_cmd(&fixture.0, &["add", "file.txt"]);
     git_cmd(&fixture.0, &["commit", "-qm", "base"]);
@@ -1319,12 +1276,12 @@ fn switch_option_like_ref_preserves_dirty_worktree() {
 #[test]
 fn raw_filename_identity_survives_selection_and_status_application() {
     use std::os::unix::ffi::OsStringExt;
-    let f = Fixture::new("path_identity");
+    let f = TestDir::git();
     let raw = PathBuf::from(std::ffi::OsString::from_vec(b"a\xff.txt".to_vec()));
     let mut invalid = entry("a�.txt");
     invalid.path = raw.clone();
     let valid = entry("a�.txt");
-    let mut app = App::new(f.0.clone());
+    let mut app = f.app();
     app.entries = vec![invalid, valid];
     app.state.select(Some(0));
     assert_eq!(app.selected_path().unwrap().0, f.0.join(&raw));
@@ -1349,7 +1306,7 @@ fn raw_filename_identity_survives_selection_and_status_application() {
 #[test]
 fn scoped_status_never_borrows_a_lossy_directory_alias() {
     use std::os::unix::ffi::OsStrExt;
-    let f = Fixture::new("directory_identity");
+    let f = TestDir::git();
     let alias = f.0.join("dir�");
     fs::create_dir(&alias).unwrap();
     fs::write(alias.join("staged"), "test").unwrap();
@@ -1363,7 +1320,7 @@ fn scoped_status_never_borrows_a_lossy_directory_alias() {
 
 #[test]
 fn diff_detects_changes_between_distinct_invalid_utf8_bytes() {
-    let f = Fixture::new("byte_equality");
+    let f = TestDir::git();
     fs::write(f.0.join("data.txt"), b"same\nold \xe9\n").unwrap();
     git_cmd(&f.0, &["add", "data.txt"]);
     git_cmd(&f.0, &["commit", "-qm", "base"]);
@@ -1398,8 +1355,8 @@ fn diff_detects_changes_between_distinct_invalid_utf8_bytes() {
 
 #[test]
 fn sync_and_checkout_requests_are_mutually_exclusive() {
-    let f = Fixture::new("mutation_gate");
-    let mut app = App::new(f.0.clone());
+    let f = TestDir::git();
+    let mut app = f.app();
     app.git.branch = Some("main".into());
     app.git.ahead_behind = Some((1, 0));
     app.apply(Action::GitSync);
@@ -1426,9 +1383,9 @@ fn sync_and_checkout_requests_are_mutually_exclusive() {
 
 #[test]
 fn tiny_previews_clip_selection_and_diff_gutters() {
-    let f = Fixture::new("tiny_selection");
+    let f = TestDir::git();
     fs::write(f.0.join("text"), "content\n").unwrap();
-    let mut app = App::new(f.0.clone());
+    let mut app = f.app();
     app.state
         .select(app.entries.iter().position(|e| e.name == "text"));
     app.update_preview_auto();
@@ -1471,11 +1428,11 @@ fn short_diff_preview_keeps_its_footer_inside_the_pane() {
 
 #[test]
 fn wrapped_file_names_render_and_click_as_one_entry() {
-    let fixture = Fixture::new("wrapped_names");
+    let fixture = TestDir::git();
     let name = "a_very_long_filename_without_spaces.txt";
     fs::write(fixture.0.join(name), "").unwrap();
     fs::write(fixture.0.join("z.txt"), "").unwrap();
-    let mut app = App::new(fixture.0.clone());
+    let mut app = fixture.app();
     // Isolate the file pane so its width and height are deterministic.
     app.entries.retain(|e| !e.name.starts_with('.'));
     app.list_rect = Rect::new(0, 0, 16, 8);
@@ -1564,7 +1521,7 @@ fn default_file_edit_uses_a_text_editor_for_any_extension() {
 #[cfg(unix)]
 #[test]
 fn editor_accepts_quoted_arguments_and_a_literal_filename() {
-    let f = Fixture::new("editor");
+    let f = TestDir::git();
     let path = f.0.join("name with spaces.txt");
     fs::write(&path, "file").unwrap();
     let editor = std::ffi::OsStr::new(r#"sh -c 'test "$1" = "two words" && test -f "$2"' editor 'two words'"#);
@@ -1574,7 +1531,7 @@ fn editor_accepts_quoted_arguments_and_a_literal_filename() {
 #[test]
 fn editor_resolves_the_program_separately_from_path_arguments() {
     use std::ffi::OsStr;
-    let f = Fixture::new("editor_path");
+    let f = TestDir::git();
     let file = f.0.join("selected file");
     let editor = f.0.join("My Editor");
     fs::write(&editor, "").unwrap();
@@ -1596,7 +1553,7 @@ fn editor_resolves_the_program_separately_from_path_arguments() {
 #[test]
 fn desktop_opener_is_reaped_after_returning() {
     use std::os::unix::fs::PermissionsExt;
-    let f = Fixture::new("opener");
+    let f = TestDir::git();
     let script = f.0.join("open");
     let pid_file = f.0.join("pid");
     fs::write(&script, r#"#!/bin/sh

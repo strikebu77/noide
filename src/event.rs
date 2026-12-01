@@ -1,15 +1,8 @@
-use crossterm::{
-    cursor,
-    event::{
-        self, DisableFocusChange, DisableMouseCapture, EnableFocusChange, Event,
-    },
-    execute,
-    terminal::{self, EnterAlternateScreen, LeaveAlternateScreen},
-};
+use crossterm::{event::{self, Event}, terminal};
 use ratatui::{backend::CrosstermBackend, Terminal};
 use std::{
     env,
-    io::{self, stdout, BufWriter, Write},
+    io::{self, BufWriter, Write},
     sync::mpsc,
     time::{Duration, Instant},
 };
@@ -18,7 +11,7 @@ use crate::git::{load_commits, run_git_switch, SyncMode, SyncResult};
 use crate::git_mode::GIT_MODE_COMMIT_LIMIT;
 use crate::img::terminal::PickerProbe;
 use crate::watcher::{FsRefresh, Watchers};
-use crate::{advance_hl, draw, input, platform_opener, spawn_detached, App, EnableMouse};
+use crate::{advance_hl, draw, input, platform_opener, spawn_detached, App};
 
 /// DEC 2026 synchronized-update markers (Begin/End). Raw CSI, in the style
 /// of `EnableMouse`: terminals without the mode ignore both words, so the
@@ -589,26 +582,12 @@ pub(crate) fn run(
                 .filter_map(env::var_os)
                 .find(|value| !value.is_empty());
             if !is_dir {
-                terminal::disable_raw_mode()?;
-                execute!(
-                    stdout(),
-                    cursor::Show,
-                    DisableMouseCapture,
-                    DisableFocusChange,
-                    LeaveAlternateScreen
-                )?;
+                crate::leave_terminal()?;
                 let outcome = match editor {
                     Some(editor) => crate::util::editor_command(&editor, &path).and_then(|mut cmd| cmd.status()),
                     None => crate::util::default_editor_command(&path).status(),
                 };
-                terminal::enable_raw_mode()?;
-                execute!(
-                    stdout(),
-                    EnterAlternateScreen,
-                    EnableMouse,
-                    EnableFocusChange,
-                    cursor::Hide
-                )?;
+                crate::enter_terminal()?;
                 match outcome {
                     Ok(status) if status.success() => {}
                     Ok(status) => app.dialog.error = Some(format!("Editor exited with {status}")),
@@ -628,26 +607,12 @@ pub(crate) fn run(
         // git/ssh (same handoff as `$EDITOR` above) so they can prompt for the
         // key passphrase / password natively, then restore and report.
         if let Some(request) = app.exit.auth_retry.take() {
-            terminal::disable_raw_mode()?;
-            execute!(
-                stdout(),
-                cursor::Show,
-                DisableMouseCapture,
-                DisableFocusChange,
-                LeaveAlternateScreen
-            )?;
+            crate::leave_terminal()?;
             println!(
                 "Syncing {} — enter your SSH key passphrase or password if prompted…\n", request.branch
             );
             let res = request.run(SyncMode::Interactive);
-            terminal::enable_raw_mode()?;
-            execute!(
-                stdout(),
-                EnterAlternateScreen,
-                EnableMouse,
-                EnableFocusChange,
-                cursor::Hide
-            )?;
+            crate::enter_terminal()?;
             // Re-entered a blank alt-screen; force a full repaint (see the
             // editor handoff above).
             app.force_full_redraw = true;

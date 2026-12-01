@@ -404,6 +404,22 @@ fn format_breadcrumbs_uncached(cwd: &std::path::Path, max_width: usize) -> (Stri
     }
     (String::new(), last)
 }
+
+pub(crate) fn render_footer<'a>(
+    frame: &mut ratatui::Frame,
+    area: Rect,
+    hints: impl IntoIterator<Item = (&'a str, &'a str)>,
+) {
+    render_hline(frame, Rect { height: 1, ..area });
+    let y = area.y + 1;
+    let mut x = area.x + 1;
+    for (key, description) in hints {
+        x = put_str(frame, x, y, area.right(), key, Style::default().fg(C_FG));
+        x = put_str(frame, x.saturating_add(1), y, area.right(), description, Style::default().fg(C_FG_DIM));
+        x = x.saturating_add(2);
+    }
+}
+
 pub(crate) fn footer_hints(app: &App) -> Vec<(&'static str, &'static str)> {
     let selected = app.selected_entry();
     let in_staged = app.in_staged_section();
@@ -601,140 +617,93 @@ pub(crate) fn render_centered(f: &mut ratatui::Frame, area: Rect, text: &str) {
     }
 }
 
-pub(crate) fn render_entry_item<'a>(
-    e: &'a Entry,
-    is_selected: bool,
-    list_w: usize,
-    name_hl: Option<(usize, usize)>,
-) -> ListItem<'a> {
-    let bold = if is_selected { Modifier::BOLD } else { Modifier::empty() };
+pub(crate) enum EntryView {
+    Browser(Option<(usize, usize)>),
+    GitLog,
+}
 
-    let name_color = match e.git_status {
-        GitFileStatus::Ignored | GitFileStatus::Deleted => e.git_status.color().unwrap(),
-        _ if e.is_dir => C_DIR,
+pub(crate) fn render_entry_item(
+    entry: &Entry,
+    selected: bool,
+    width: usize,
+    view: EntryView,
+) -> ListItem<'_> {
+    let bold = if selected { Modifier::BOLD } else { Modifier::empty() };
+    let style = |color| Style::default().fg(color);
+    let status = entry.git_status;
+    let browser = matches!(view, EntryView::Browser(_));
+    let name_color = match status {
+        GitFileStatus::Deleted => C_GIT_DEL,
+        GitFileStatus::Ignored if browser => C_FG_DIM,
+        _ if entry.is_dir => C_DIR,
         _ => C_FG,
     };
-    let strikethrough = if e.git_status == GitFileStatus::Deleted {
-        Modifier::CROSSED_OUT
-    } else {
-        Modifier::empty()
-    };
-    let name_style = Style::default().fg(name_color).add_modifier(bold | strikethrough);
-    let hl_style = Style::default()
-        .fg(name_color)
-        .bg(C_SEARCH_HL_BG)
-        .add_modifier(bold | strikethrough | Modifier::BOLD);
-
-    let gs = e.git_status;
-    let status_char = gs.char();
-    let mut spans: Vec<Span<'a>> = Vec::new();
-
-    // Accent bar or space
-    if is_selected {
-        spans.push(Span::styled("\u{258c}", Style::default().fg(C_ACCENT)));
-    } else {
-        spans.push(Span::styled(" ", Style::default().fg(C_FG)));
+    let mut name_style = style(name_color).add_modifier(bold);
+    if status == GitFileStatus::Deleted {
+        name_style = name_style.add_modifier(Modifier::CROSSED_OUT);
     }
 
-    // Git status char
-    if let Some(color) = gs.color() {
-        spans.push(Span::styled(
-            format!("{status_char} "),
-            Style::default().fg(color).add_modifier(gs.modifier()),
-        ));
-    } else {
-        spans.push(Span::styled("  ", Style::default().fg(C_FG)));
-    }
-
-    // Tree indentation: cached prefix table + static indicator, two spans
-    // (same style) instead of a per-row `format!` over a fresh `"  ".repeat`.
-    let tree_indicator: &str = if e.is_dir {
-        if e.expanded { "\u{25be} " } else { "\u{25b8} " }
-    } else {
-        "- "
+    let indent = match INDENT_PREFIXES.get(entry.depth) {
+        Some(prefix) => std::borrow::Cow::Borrowed(prefix.as_str()),
+        None if browser => std::borrow::Cow::Borrowed(INDENT_PREFIXES[MAX_TREE_DEPTH].as_str()),
+        None => std::borrow::Cow::Owned("  ".repeat(entry.depth)),
     };
-    spans.push(Span::styled(
-        INDENT_PREFIXES[e.depth.min(MAX_TREE_DEPTH)].as_str(),
-        Style::default().fg(C_FG_DIM),
-    ));
-    spans.push(Span::styled(tree_indicator, Style::default().fg(C_FG_DIM)));
-
-    // Name + "/" suffix as borrowed spans (the suffix folds into the tail in
-    // the highlight branch) — no per-row `format!`.
-    match name_hl {
-        Some((ms, me)) if ms < me && me <= e.name.len() => {
-            spans.push(Span::styled(safe_text(&e.name[..ms]), name_style));
-            spans.push(Span::styled(safe_text(&e.name[ms..me]), hl_style));
-            spans.push(Span::styled(safe_text(&e.name[me..]), name_style));
-            if e.is_dir {
-                spans.push(Span::styled("/", name_style));
+    let indicator = match (entry.is_dir, entry.expanded) {
+        (false, _) => "- ",
+        (true, false) => "▸ ",
+        (true, true) => "▾ ",
+    };
+    let mut spans = vec![
+        if selected { Span::styled("▌", style(C_ACCENT)) } else { Span::styled(" ", style(C_FG)) },
+        match status.color() {
+            Some(color) => {
+                Span::styled(format!("{} ", status.char()), style(color).add_modifier(status.modifier()))
             }
+            None => Span::styled("  ", style(C_FG)),
+        },
+        Span::styled(indent, style(C_FG_DIM)),
+        Span::styled(indicator, style(C_FG_DIM)),
+    ];
+    let prefix = spans.len();
+    match view {
+        EntryView::Browser(Some((start, end))) if start < end && end <= entry.name.len() => {
+            let highlight = name_style.bg(C_SEARCH_HL_BG).add_modifier(Modifier::BOLD);
+            spans.push(Span::styled(safe_text(&entry.name[..start]), name_style));
+            spans.push(Span::styled(safe_text(&entry.name[start..end]), highlight));
+            spans.push(Span::styled(safe_text(&entry.name[end..]), name_style));
         }
-        _ => {
-            spans.push(Span::styled(safe_text(e.name.as_str()), name_style));
-            if e.is_dir {
-                spans.push(Span::styled("/", name_style));
-            }
-        }
+        _ => spans.push(Span::styled(safe_text(&entry.name), name_style)),
+    }
+    if entry.is_dir {
+        spans.push(Span::styled("/", name_style));
+    }
+    if browser && let Some(summary) = &entry.git_dir_summary {
+        let dim = style(C_FG_DIM).add_modifier(bold);
+        spans.push(Span::styled(" ", dim));
+        spans.push(Span::styled(safe_text(summary), dim));
     }
 
-    // Git dir summary: the leading space is its own span, so the summary
-    // itself is borrowed instead of `format!`-ed into a fresh String.
-    if let Some(summary) = &e.git_dir_summary {
-        spans.push(Span::styled(" ", Style::default().fg(C_FG_DIM).add_modifier(bold)));
-        spans.push(Span::styled(safe_text(summary.as_str()), Style::default().fg(C_FG_DIM).add_modifier(bold)));
+    let (added, removed) = entry.diff_stat.unwrap_or_default();
+    let empty = browser && entry.diff_stat.is_none() && entry.is_dir && entry.item_count == Some(0);
+    if added == 0 && removed == 0 && !empty {
+        return ListItem::new(wrap_file_spans(spans, prefix, width));
     }
-
-    // Right-aligned info: byte length computed without materializing the
-    // joined string; the "+N"/"-M" pieces are formatted once and pushed as
-    // owned spans (they outlive the &Entry borrow like the rest).
-    let (plus, minus) = match e.diff_stat {
-        Some((added, removed)) => (
-            (added > 0).then(|| format!("+{added}")),
-            (removed > 0).then(|| format!("-{removed}")),
-        ),
-        None => (None, None),
-    };
-    let empty_tag = e.diff_stat.is_none() && e.is_dir && e.item_count == Some(0);
-    let right_len = match (&plus, &minus) {
-        (Some(p), Some(m)) => p.len() + 1 + m.len(),
-        (Some(p), None) => p.len(),
-        (None, Some(m)) => m.len(),
-        (None, None) => usize::from(empty_tag) * "empty".len(),
-    };
+    let right = [
+        (added > 0).then(|| Span::styled(format!("+{added}"), style(C_GIT_ADD).add_modifier(bold))),
+        (added > 0 && removed > 0).then(|| Span::styled(" ", style(C_FG))),
+        (removed > 0).then(|| Span::styled(format!("-{removed}"), style(C_GIT_DEL).add_modifier(bold))),
+        empty.then(|| Span::styled("empty", style(C_FG_DIM).add_modifier(bold))),
+    ];
     let name_end = spans.len();
-    let mut atomic_start = usize::MAX;
-    if right_len > 0 {
-        let used = spans.iter().map(Span::width).sum::<usize>() + 1 + right_len;
-        let pad = if list_w > used { list_w - used } else { 1 };
-        push_padding(&mut spans, pad, Style::default().fg(C_FG));
-        atomic_start = spans.len();
-        // Move the formatted pieces in as owned spans (len already taken).
-        match (plus, minus) {
-            (Some(p), Some(m)) => {
-                spans.push(Span::styled(p, Style::default().fg(C_GIT_ADD).add_modifier(bold)));
-                spans.push(Span::styled(" ", Style::default().fg(C_FG)));
-                spans.push(Span::styled(m, Style::default().fg(C_GIT_DEL).add_modifier(bold)));
-            }
-            (Some(p), None) => {
-                spans.push(Span::styled(p, Style::default().fg(C_GIT_ADD).add_modifier(bold)));
-            }
-            (None, Some(m)) => {
-                spans.push(Span::styled(m, Style::default().fg(C_GIT_DEL).add_modifier(bold)));
-            }
-            (None, None) => {
-                spans.push(Span::styled(
-                    "empty",
-                    Style::default().fg(C_FG_DIM).add_modifier(bold),
-                ));
-            }
-        }
-    }
-    if right_len > 0 && !empty_tag {
-        ListItem::new(wrap_file_spans_with_right_info(spans, 4, list_w, name_end, atomic_start))
+    let used = spans.iter().chain(right.iter().flatten()).map(Span::width).sum::<usize>();
+    push_padding(&mut spans, width.saturating_sub(used + 1).max(1), style(C_FG));
+    let right_start = spans.len();
+    spans.extend(right.into_iter().flatten());
+    ListItem::new(if empty {
+        wrap_file_spans_with_atomic_tail(spans, prefix, width, right_start)
     } else {
-        ListItem::new(wrap_file_spans_with_atomic_tail(spans, 4, list_w, atomic_start))
-    }
+        wrap_file_spans_with_right_info(spans, prefix, width, name_end, right_start)
+    })
 }
 
 /// Standardized modal frame — the one primitive every modal overlay
@@ -916,8 +885,8 @@ mod tests {
                     let mut e = entry("long_filename.txt", false, depth);
                     e.diff_stat = Some(stats);
                     for item in [
-                        render_entry_item(&e, true, width, None),
-                        crate::ui::git_mode::render_file_row(&e, true, width),
+                        render_entry_item(&e, true, width, EntryView::Browser(None)),
+                        render_entry_item(&e, true, width, EntryView::GitLog),
                     ] {
                         let area = Rect::new(0, 0, width as u16, item.height() as u16);
                         let mut buffer = Buffer::empty(area);
@@ -960,7 +929,7 @@ mod tests {
         e.git_status = GitFileStatus::Modified;
         e.git_dir_summary = Some("[2M]".to_string());
         e.diff_stat = Some((3, 1));
-        let item = render_entry_item(&e, false, 40, None);
+        let item = render_entry_item(&e, false, 40, EntryView::Browser(None));
         let text = rendered_row(&item, 40);
         // The List widget fills the remainder of the 40-cell row with
         // default cells, so compare the spans' extent via trim_end.
@@ -977,11 +946,11 @@ mod tests {
     fn entry_item_selected_and_highlight_branch() {
         let e = entry("abc.rs", false, 0);
         // Selected → accent bar; name highlight [0,2) → hit styled span.
-        let item = render_entry_item(&e, true, 30, Some((0, 2)));
+        let item = render_entry_item(&e, true, 30, EntryView::Browser(Some((0, 2))));
         let text = rendered_row(&item, 30);
         assert!(text.starts_with("\u{258c}  - abc.rs"), "bar + plain status + indent + name");
         // Empty before-range produces no leading span artifacts.
-        let item2 = render_entry_item(&e, false, 30, Some((1, 3)));
+        let item2 = render_entry_item(&e, false, 30, EntryView::Browser(Some((1, 3))));
         let text2 = rendered_row(&item2, 30);
         assert!(text2.starts_with("   - abc.rs"), "hit falls inside the intact name");
     }
@@ -990,13 +959,13 @@ mod tests {
     fn entry_item_empty_dir_tag_and_unprobed() {
         let mut e = entry("void", true, 0);
         e.item_count = Some(0);
-        let item = render_entry_item(&e, false, 20, None);
+        let item = render_entry_item(&e, false, 20, EntryView::Browser(None));
         let text = rendered_row(&item, 20);
         assert!(text.trim_end().ends_with("empty"), "empty tag rendered right-aligned");
         assert_eq!(text.chars().count(), 20);
 
         e.item_count = None;
-        let text = rendered_row(&render_entry_item(&e, false, 20, None), 20);
+        let text = rendered_row(&render_entry_item(&e, false, 20, EntryView::Browser(None)), 20);
         assert_eq!(text.trim_end(), "   \u{25b8} void/", "unprobed dir has no tag");
     }
 
@@ -1004,7 +973,7 @@ mod tests {
     fn entry_item_borrowed_summary_span() {
         let mut e = entry("f.rs", false, 0);
         e.git_dir_summary = Some("[1A]".to_string());
-        let text = rendered_row(&render_entry_item(&e, false, 40, None), 40);
+        let text = rendered_row(&render_entry_item(&e, false, 40, EntryView::Browser(None)), 40);
         assert!(text.contains(" [1A]"), "summary prefixed by one space");
     }
 

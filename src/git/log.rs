@@ -1,27 +1,14 @@
-use std::cell::RefCell;
 use std::path::Path;
 
 use git2::{DiffOptions, Oid, Repository};
 
 use crate::git::diff::{
-    binary_line, binary_placeholder, image_diff_result, make_diff_line, make_file_header,
-    make_single_span, push_image_block, word_diff_spans_until, DiffImage, DiffLineKind, DiffLoadResult,
-    DiffSegment, DiffViewLine, ImgSide, ImgSizing, DIFF_CONTEXT_LINES, DIFF_MAX_BYTES,
-    DIFF_TIMEOUT, DIFF_TOO_LARGE, diff_skip_reason, placeholder_diff_result, placeholder_line,
+    image_diff_result, make_file_header,
+    push_image_block, DiffMode, DiffRows, DiffImage, DiffLineKind, DiffLoadResult,
+    DiffSegment, DiffViewLine, ImgSizing, DIFF_MAX_BYTES,
+    DIFF_TIMEOUT, DIFF_TOO_LARGE, diff_skip_reason, placeholder_diff_result,
 };
-use crate::git::GitFileStatus;
-
-/// How `build_readonly_diff` renders a blob pair.
-/// - `HunksOnly` keeps only the changed regions with ±3 lines of context and
-///   inserts a `HunkSpacer` + `HunkHeader` between them — used for the
-///   combined commit diff so touching many files doesn't flood the pane.
-/// - `FullFile` emits every line of the file, with a `HunkHeader` banner at
-///   each Unchanged→changed transition — used for single-file focus.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum DiffMode {
-    HunksOnly,
-    FullFile,
-}
+use crate::git::{DiffBytes, GitFileStatus};
 
 #[derive(Clone)]
 pub struct Commit {
@@ -130,63 +117,54 @@ fn delta_to_status(status: git2::Delta) -> GitFileStatus {
     }
 }
 
-/// Flatten a libgit2 diff into one `CommitFile` per path (status + `+N/-M`
-/// stats), sorted by path. Shared by the commit and working-tree file lists.
-fn collect_diff_files(diff: &git2::Diff) -> Vec<CommitFile> {
-    let files = RefCell::new(Vec::<CommitFile>::new());
-    let pos = RefCell::new(std::collections::HashMap::<String, usize>::new());
+/// libgit2 visits a file before any of its lines. Count them in place so a
+/// large diff needs neither a materialized patch nor a path lookup per line.
+pub(super) fn for_each_diff_file(
+    diff: &git2::Diff,
+    mut visit: impl FnMut(String, git2::Delta, Option<(usize, usize)>),
+) {
+    let mut previous = None;
+    let counts = std::cell::Cell::new(None);
+    let mut finish = |file: Option<(String, git2::Delta)>| {
+        if let Some((path, status)) = file {
+            visit(path, status, counts.take());
+        }
+    };
     let _ = diff.foreach(
-        &mut |delta, _progress| {
+        &mut |delta, _| {
             let path = delta
                 .new_file()
                 .path()
                 .or_else(|| delta.old_file().path())
-                .and_then(|p| p.to_str())
-                .unwrap_or("")
-                .to_owned();
-            if path.is_empty() {
-                return true;
-            }
-            let status = delta_to_status(delta.status());
-            let mut fs = files.borrow_mut();
-            pos.borrow_mut().insert(path.clone(), fs.len());
-            fs.push(CommitFile {
-                rel_path: path,
-                status,
-                added: 0,
-                removed: 0,
-            });
+                .and_then(Path::to_str)
+                .unwrap_or_default();
+            finish(previous.replace((path.to_owned(), delta.status())));
             true
         },
         None,
         None,
-        Some(&mut |delta, _hunk, line| {
-            // Borrowed lookup — this closure runs once per diff line, so a
-            // per-call String allocation would dominate large commits.
-            let path = delta
-                .new_file()
-                .path()
-                .or_else(|| delta.old_file().path())
-                .and_then(|p| p.to_str());
-            let Some(path) = path else { return true };
-            let idx = pos.borrow().get(path).copied();
-            if let Some(i) = idx {
-                let mut fs = files.borrow_mut();
-                if let Some(entry) = fs.get_mut(i) {
-                    match line.origin() {
-                        '+' => entry.added += 1,
-                        '-' => entry.removed += 1,
-                        _ => {}
-                    }
-                }
-            }
+        Some(&mut |_, _, line| {
+            let (added, removed) = counts.get().unwrap_or_default();
+            counts.set(Some((
+                added + usize::from(line.origin() == '+'),
+                removed + usize::from(line.origin() == '-'),
+            )));
             true
         }),
     );
+    finish(previous);
+}
 
-    let mut out = files.into_inner();
-    out.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
-    out
+fn collect_diff_files(diff: &git2::Diff) -> Vec<CommitFile> {
+    let mut files = Vec::new();
+    for_each_diff_file(diff, |rel_path, status, counts| {
+        if !rel_path.is_empty() {
+            let (added, removed) = counts.unwrap_or_default();
+            files.push(CommitFile { rel_path, status: delta_to_status(status), added, removed });
+        }
+    });
+    files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+    files
 }
 
 /// Build a DiffLoadResult for a single file inside a commit (commit vs parent).
@@ -204,19 +182,13 @@ pub fn load_commit_file_diff(
     let new_content = blob_content(repo, Some(&tree), path);
     let old_content = blob_content(repo, parent_tree.as_ref(), path);
     if crate::img::is_image_name(rel_path) {
-        return Some(image_diff_result(
-            old_content.into_img_side(),
-            new_content.into_img_side(),
-            img_layout,
-        ));
+        return Some(image_diff_result(old_content.into_image(), new_content.into_image(), img_layout));
     }
-    if new_content.is_binary() || old_content.is_binary() {
-        return Some(binary_placeholder(old_content.is_absent(), new_content.is_absent()));
+    if let Some(line) = old_content.placeholder(&new_content, DIFF_TOO_LARGE) {
+        return Some(super::diff::single_line_result(line));
     }
-    if old_content.is_too_large() || new_content.is_too_large() {
-        return Some(placeholder_diff_result(DIFF_TOO_LARGE));
-    }
-    build_readonly_diff(old_content.text(), new_content.text(), rel_path, DiffMode::FullFile)
+    build_readonly_diff(&String::from_utf8_lossy(old_content.bytes()),
+        &String::from_utf8_lossy(new_content.bytes()), rel_path, DiffMode::FullFile)
 }
 
 /// Concatenate every file's diff in `commit_oid` into one view (read-only).
@@ -272,7 +244,7 @@ const COMBINED_DIFF_DEADLINE: std::time::Duration = std::time::Duration::from_mi
 /// in its own language, lazily, when it scrolls on screen.
 fn build_combined_diff(
     files: &[(String, GitFileStatus)],
-    mut sides: impl FnMut(&str) -> (BlobContent, BlobContent),
+    mut sides: impl FnMut(&str) -> (DiffBytes, DiffBytes),
 ) -> Option<DiffLoadResult> {
     build_combined_diff_deadline(
         files,
@@ -285,7 +257,7 @@ fn build_combined_diff(
 /// one to exercise the truncation path without slow content.
 fn build_combined_diff_deadline(
     files: &[(String, GitFileStatus)],
-    sides: &mut impl FnMut(&str) -> (BlobContent, BlobContent),
+    sides: &mut impl FnMut(&str) -> (DiffBytes, DiffBytes),
     deadline: std::time::Instant,
 ) -> Option<DiffLoadResult> {
     if files.is_empty() {
@@ -328,51 +300,55 @@ fn build_combined_diff_deadline(
             push_image_block(
                 &mut view,
                 &mut images,
-                old_content.into_img_side(),
-                new_content.into_img_side(),
+                old_content.into_image(),
+                new_content.into_image(),
                 None,
             );
             continue;
         }
-        if new_content.is_binary() || old_content.is_binary() {
-            // Binary has no line stats; the status label + notice carry the meaning.
+        if let Some(line) = old_content.placeholder(&new_content, DIFF_TOO_LARGE) {
             view.push(make_file_header(rel_path, *status, 0, 0));
-            view.push(binary_line(old_content.is_absent(), new_content.is_absent()));
+            view.push(line);
             continue;
         }
-
-        if old_content.is_too_large() || new_content.is_too_large() {
-            view.push(make_file_header(rel_path, *status, 0, 0));
-            view.push(placeholder_line(DIFF_TOO_LARGE));
-            continue;
-        }
-        match build_diff_view(old_content.text(), new_content.text(), DiffMode::HunksOnly, deadline) {
-            Some((file_view, file_hunk_starts, file_max_old, file_max_new)) => {
-                let bytes = crate::git::diff::view_retained_bytes(&file_view)
-                    + file_hunk_starts.capacity() * std::mem::size_of::<usize>();
-                if retained + bytes > COMBINED_MAX_BYTES || view.len() + file_view.len() + 1 > COMBINED_MAX_ROWS {
+        let old = String::from_utf8_lossy(old_content.bytes());
+        let new = String::from_utf8_lossy(new_content.bytes());
+        // Lossy conversion may expand invalid UTF-8 beyond the raw input size.
+        retained += old.len().saturating_sub(old_content.bytes().len())
+            + new.len().saturating_sub(new_content.bytes().len());
+        let rows = if diff_skip_reason(old.as_bytes(), new.as_bytes()).is_some() {
+            Some(DiffRows::placeholder(DIFF_TOO_LARGE))
+        } else {
+            DiffRows::build(old.as_bytes(), new.as_bytes(), DiffMode::HunksOnly,
+                deadline.min(std::time::Instant::now() + DIFF_TIMEOUT))
+        };
+        match rows {
+            Some(rows) => {
+                let bytes = crate::git::diff::view_retained_bytes(&rows.view)
+                    + rows.hunk_starts.capacity() * std::mem::size_of::<usize>();
+                if retained + bytes > COMBINED_MAX_BYTES || view.len() + rows.view.len() + 1 > COMBINED_MAX_ROWS {
                     truncated = true;
                     break;
                 }
                 retained += bytes;
-                let (added, removed) = count_changes(&file_view);
+                let (added, removed) = count_changes(&rows.view);
                 view.push(make_file_header(rel_path, *status, added, removed));
                 // This file's content rows occupy [seg_start, seg_end). Its own
                 // full text becomes a highlight segment over that range, so each
                 // file in the combined view is highlighted in its own language —
                 // lazily, only when it scrolls into the viewport.
                 let seg_start = view.len();
-                for start in file_hunk_starts {
+                for start in rows.hunk_starts {
                     hunk_starts.push(seg_start + start);
                 }
-                max_old = max_old.max(file_max_old);
-                max_new = max_new.max(file_max_new);
-                view.extend(file_view);
+                max_old = max_old.max(rows.max_old);
+                max_new = max_new.max(rows.max_new);
+                view.extend(rows.view);
                 let seg_end = view.len();
                 segments.push(DiffSegment::new(
                     rel_path.clone(),
-                    old_content.text(),
-                    new_content.text(),
+                    &old,
+                    &new,
                     seg_start,
                     seg_end,
                 ));
@@ -477,7 +453,7 @@ fn working_sides(
     side: WorkingSide,
     head: Option<&git2::Tree>,
     rel_path: &str,
-) -> (BlobContent, BlobContent) {
+) -> (DiffBytes, DiffBytes) {
     match side {
         WorkingSide::Staged => (
             blob_content(repo, head, Path::new(rel_path)),
@@ -490,124 +466,20 @@ fn working_sides(
     }
 }
 
-/// Index (staging area) side of a diff: the blob recorded for `rel_path` at
-/// stage 0. Absent when the path isn't in the index; Binary like any blob.
-fn index_content(repo: &Repository, rel_path: &str) -> BlobContent {
-    let Ok(index) = repo.index() else {
-        return BlobContent::Absent;
-    };
-    let Some(entry) = index.get_path(Path::new(rel_path), 0) else {
-        return BlobContent::Absent;
-    };
-    classify_loaded(super::read_blob_bytes(repo, entry.id, crate::img::is_image_name(rel_path)), rel_path)
+fn index_content(repo: &Repository, path: &str) -> DiffBytes {
+    let oid = repo.index().ok().and_then(|index| index.get_path(Path::new(path), 0)).map(|e| e.id);
+    super::diff::read_optional_blob(repo, oid, crate::img::is_image_name(path))
 }
 
-/// Working-directory side of an uncommitted diff: the file's current bytes on
-/// disk. Absent when the file was deleted; Binary on a NUL in the first 8 KB
-/// (the same heuristic libgit2 uses for blobs).
-fn workdir_content(repo: &Repository, rel_path: &str) -> BlobContent {
-    let Some(root) = repo.workdir() else {
-        return BlobContent::Absent;
-    };
-    let path = root.join(rel_path);
-    let bytes = match crate::git::read_workdir_bytes(&path, crate::img::is_image_name(rel_path)) {
-        Ok(b) => b,
-        Err(_) => return BlobContent::Absent,
-    };
-    classify_loaded(bytes, rel_path)
+fn workdir_content(repo: &Repository, path: &str) -> DiffBytes {
+    repo.workdir().and_then(|root| {
+        super::read_workdir_bytes(&root.join(path), crate::img::is_image_name(path)).ok()
+    }).unwrap_or(DiffBytes::Absent)
 }
 
-/// Blob text for one side of a diff. Binary blobs (NUL in the first 8 KB,
-/// libgit2's heuristic) are flagged instead of decoded so multi-megabyte
-/// assets never reach the line differ. For image-named paths the loaders
-/// return `Binary(Some(raw bytes))` — never `Text` — so the inline image
-/// preview gets the exact encoded bytes (a lossy UTF-8 round-trip would
-/// corrupt them); `Binary(None)` on an image path means "past
-/// [`crate::img::IMG_MAX_BYTES`], present but not carried".
-enum BlobContent {
-    Absent,
-    Binary(Option<Vec<u8>>),
-    Text(String),
-    TooLarge,
-}
-
-impl BlobContent {
-    fn is_too_large(&self) -> bool { matches!(self, Self::TooLarge) }
-
-    fn retained_bytes(&self) -> usize {
-        match self {
-            Self::Text(s) => s.capacity(),
-            Self::Binary(Some(b)) => b.capacity(),
-            _ => 0,
-        }
-    }
-
-    fn is_binary(&self) -> bool {
-        matches!(self, Self::Binary(_))
-    }
-
-    /// No content on this side of the diff — the file doesn't exist here. Used
-    /// to tell an added (old absent) from a deleted (new absent) binary apart.
-    fn is_absent(&self) -> bool {
-        matches!(self, Self::Absent)
-    }
-
-    fn text(&self) -> &str {
-        match self {
-            Self::Text(s) => s,
-            _ => "",
-        }
-    }
-
-    /// Consume the blob into one side of an inline image block. `Text` can
-    /// only be reached for an image-named path when the loader predates the
-    /// image rule (it can't today) — mapped to bytes anyway for honesty.
-    fn into_img_side(self) -> ImgSide {
-        match self {
-            Self::Absent => ImgSide::Absent,
-            Self::Binary(Some(bytes)) => ImgSide::Bytes(bytes),
-            Self::Binary(None) | Self::TooLarge => ImgSide::TooLarge,
-            Self::Text(s) => ImgSide::Bytes(s.into_bytes()),
-        }
-    }
-}
-
-fn classify_loaded(data: super::DiffBytes, name: &str) -> BlobContent {
-    match data {
-        super::DiffBytes::Absent => BlobContent::Absent,
-        super::DiffBytes::Binary => BlobContent::Binary(None),
-        super::DiffBytes::TooLarge => BlobContent::TooLarge,
-        super::DiffBytes::Bytes(bytes) => classify_side(name, bytes),
-    }
-}
-
-/// Shared byte→BlobContent classification for all three side loaders: image
-/// paths always carry raw bytes (bounded), everything else keeps the NUL
-/// heuristic and lossy text conversion. Owned-bytes flavor (workdir reads) —
-/// valid UTF-8 text moves the buffer without a copy.
-fn classify_side(rel_name: &str, bytes: Vec<u8>) -> BlobContent {
-    if crate::img::is_image_name(rel_name) {
-        return if bytes.len() as u64 <= crate::img::IMG_MAX_BYTES {
-            BlobContent::Binary(Some(bytes))
-        } else {
-            BlobContent::Binary(None)
-        };
-    }
-    if bytes.iter().take(8192).any(|&b| b == 0) {
-        return BlobContent::Binary(None);
-    }
-    if bytes.len() > DIFF_MAX_BYTES { return BlobContent::TooLarge; }
-    BlobContent::Text(
-        String::from_utf8(bytes)
-            .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()),
-    )
-}
-
-fn blob_content(repo: &Repository, tree: Option<&git2::Tree>, path: &Path) -> BlobContent {
-    let Some(tree) = tree else { return BlobContent::Absent };
-    let Ok(te) = tree.get_path(path) else { return BlobContent::Absent };
-    let name = path.to_str().unwrap_or("");
-    classify_loaded(super::read_blob_bytes(repo, te.id(), crate::img::is_image_name(name)), name)
+fn blob_content(repo: &Repository, tree: Option<&git2::Tree>, path: &Path) -> DiffBytes {
+    let oid = tree.and_then(|tree| tree.get_path(path).ok()).map(|e| e.id());
+    super::diff::read_optional_blob(repo, oid, crate::img::is_image_name(path.to_str().unwrap_or("")))
 }
 
 /// Count the added/removed lines in a built diff view — the green/red lines
@@ -639,232 +511,9 @@ pub(super) fn build_readonly_diff(
     if diff_skip_reason(old_content.as_bytes(), new_content.as_bytes()).is_some() {
         return Some(placeholder_diff_result(DIFF_TOO_LARGE));
     }
-    let (view, hunk_starts, max_old, max_new) = build_diff_view(old_content, new_content, mode,
+    let rows = DiffRows::build(old_content.as_bytes(), new_content.as_bytes(), mode,
         std::time::Instant::now() + DIFF_TIMEOUT)?;
-    let view_rows = view.len();
-    Some(DiffLoadResult {
-        view: view.into(),
-        hunk_starts: hunk_starts.into(),
-        hunks: Default::default(),
-        segments: vec![DiffSegment::new(
-            rel_path.to_owned(),
-            old_content,
-            new_content,
-            0,
-            view_rows,
-        )],
-        images: Vec::new(),
-        img_sizing: ImgSizing::Fixed,
-        max_old_lineno: max_old,
-        max_new_lineno: max_new,
-    })
-}
-
-/// Build the diff rows for a pair of blobs — the shared core of the single-file
-/// and combined builders. No `DiffLoadResult` wrapping and no content retained;
-/// returns `(view, hunk_starts, max_old_lineno, max_new_lineno)`, or None when
-/// there is no textual change. See [`DiffMode`] for what each mode emits.
-fn build_diff_view(
-    old_content: &str,
-    new_content: &str,
-    mode: DiffMode,
-    deadline: std::time::Instant,
-) -> Option<(Vec<DiffViewLine>, Vec<usize>, usize, usize)> {
-    if diff_skip_reason(old_content.as_bytes(), new_content.as_bytes()).is_some() {
-        return Some((vec![placeholder_line(DIFF_TOO_LARGE)], Vec::new(), 0, 0));
-    }
-    let deadline = deadline.min(std::time::Instant::now() + DIFF_TIMEOUT);
-    let old_lines: Vec<&[u8]> = old_content.as_bytes().split_inclusive(|&b| b == b'\n').collect();
-    let new_lines: Vec<&[u8]> = new_content.as_bytes().split_inclusive(|&b| b == b'\n').collect();
-    let ops = super::diff::whitespace_diff_ops(&old_lines, &new_lines, deadline);
-    let mut view: Vec<DiffViewLine> = Vec::new();
-    let mut hunk_starts: Vec<usize> = Vec::new();
-    let mut old_ln: usize = 0;
-    let mut new_ln: usize = 0;
-
-    match mode {
-        DiffMode::HunksOnly => {
-            let groups = similar::group_diff_ops(ops.clone(), DIFF_CONTEXT_LINES);
-            let total_hunks = groups.len();
-            for (hi, group) in groups.iter().enumerate() {
-                if hi > 0 {
-                    view.push(DiffViewLine {
-                        kind: DiffLineKind::HunkSpacer,
-                        old_lineno: None,
-                        new_lineno: None,
-                        spans: Vec::new(),
-                        file_status: None,
-                    });
-                }
-                push_hunk_header(&mut view, &mut hunk_starts, hi, total_hunks);
-                if let Some(first) = group.first() {
-                    old_ln = first.old_range().start;
-                    new_ln = first.new_range().start;
-                }
-                for op in group {
-                    process_op(&old_lines, &new_lines, op, &mut view, &mut old_ln, &mut new_ln, deadline);
-                }
-            }
-        }
-        DiffMode::FullFile => {
-            let ops = &ops;
-            let total_hunks = count_hunks(ops);
-            let mut hi = 0usize;
-            let mut prev_unchanged = true;
-            for op in ops {
-                if op.tag() != similar::DiffTag::Equal && prev_unchanged {
-                    push_hunk_header(&mut view, &mut hunk_starts, hi, total_hunks);
-                    hi += 1;
-                }
-                process_op(&old_lines, &new_lines, op, &mut view, &mut old_ln, &mut new_ln, deadline);
-                prev_unchanged = op.tag() == similar::DiffTag::Equal;
-            }
-        }
-    }
-
-    if view.is_empty() {
-        return None;
-    }
-
-    Some((view, hunk_starts, old_ln, new_ln))
-}
-
-fn push_hunk_header(
-    view: &mut Vec<DiffViewLine>,
-    hunk_starts: &mut Vec<usize>,
-    hi: usize,
-    total: usize,
-) {
-    hunk_starts.push(view.len());
-    view.push(DiffViewLine {
-        kind: DiffLineKind::HunkHeader,
-        old_lineno: Some(hi),
-        new_lineno: Some(total),
-        spans: Vec::new(),
-        file_status: None,
-    });
-}
-
-/// Count Unchanged→changed transitions (plus 1 if the first op is already a
-/// change) — i.e. how many hunks the full-file renderer will emit.
-fn count_hunks(ops: &[similar::DiffOp]) -> usize {
-    let mut total = 0usize;
-    let mut prev_unchanged = true;
-    for op in ops {
-        if op.tag() != similar::DiffTag::Equal && prev_unchanged {
-            total += 1;
-        }
-        prev_unchanged = op.tag() == similar::DiffTag::Equal;
-    }
-    total
-}
-
-fn process_op(
-    old_source: &[&[u8]],
-    new_source: &[&[u8]],
-    op: &similar::DiffOp,
-    view: &mut Vec<DiffViewLine>,
-    old_ln: &mut usize,
-    new_ln: &mut usize,
-    deadline: std::time::Instant,
-) {
-    use similar::ChangeTag;
-    match op.tag() {
-        similar::DiffTag::Equal => {
-            for line in &new_source[op.new_range()] {
-                *old_ln += 1;
-                *new_ln += 1;
-                let text = String::from_utf8_lossy(line);
-                view.push(make_diff_line(
-                    DiffLineKind::Unchanged,
-                    Some(*old_ln),
-                    Some(*new_ln),
-                    make_single_span(&text, false),
-                ));
-            }
-        }
-        similar::DiffTag::Replace => {
-            let mut old_lines = Vec::new();
-            let mut new_lines = Vec::new();
-            for change in op.iter_changes(old_source, new_source) {
-                match change.tag() {
-                    ChangeTag::Delete => old_lines.push(String::from_utf8_lossy(change.value()).into_owned()),
-                    ChangeTag::Insert => new_lines.push(String::from_utf8_lossy(change.value()).into_owned()),
-                    _ => {}
-                }
-            }
-            let pairs = old_lines.len().min(new_lines.len());
-            let skip_word_diff = old_lines.len() > 200 || new_lines.len() > 200;
-            for i in 0..pairs {
-                let old_text = old_lines[i].trim_end_matches('\n');
-                let new_text = new_lines[i].trim_end_matches('\n');
-                let (old_spans, new_spans) = if skip_word_diff {
-                    (
-                        make_single_span(old_text, true),
-                        make_single_span(new_text, true),
-                    )
-                } else {
-                    word_diff_spans_until(old_text, new_text, deadline)
-                };
-                *old_ln += 1;
-                view.push(make_diff_line(
-                    DiffLineKind::Removed,
-                    Some(*old_ln),
-                    None,
-                    old_spans,
-                ));
-                *new_ln += 1;
-                view.push(make_diff_line(
-                    DiffLineKind::Added,
-                    None,
-                    Some(*new_ln),
-                    new_spans,
-                ));
-            }
-            for line in &old_lines[pairs..] {
-                *old_ln += 1;
-                view.push(make_diff_line(
-                    DiffLineKind::Removed,
-                    Some(*old_ln),
-                    None,
-                    make_single_span(line, true),
-                ));
-            }
-            for line in &new_lines[pairs..] {
-                *new_ln += 1;
-                view.push(make_diff_line(
-                    DiffLineKind::Added,
-                    None,
-                    Some(*new_ln),
-                    make_single_span(line, true),
-                ));
-            }
-        }
-        similar::DiffTag::Delete => {
-            for value in op.iter_changes(old_source, new_source) {
-                *old_ln += 1;
-                let text = String::from_utf8_lossy(value.value());
-                view.push(make_diff_line(
-                    DiffLineKind::Removed,
-                    Some(*old_ln),
-                    None,
-                    make_single_span(&text, true),
-                ));
-            }
-        }
-        similar::DiffTag::Insert => {
-            for value in op.iter_changes(old_source, new_source) {
-                *new_ln += 1;
-                let text = String::from_utf8_lossy(value.value());
-                view.push(make_diff_line(
-                    DiffLineKind::Added,
-                    None,
-                    Some(*new_ln),
-                    make_single_span(&text, true),
-                ));
-            }
-        }
-    }
+    Some(rows.into_file(rel_path, old_content, new_content))
 }
 
 pub(crate) fn chrono_now() -> i64 {
@@ -936,7 +585,7 @@ mod tests {
     fn combined_diff_memory_budget_stops_between_files() {
         let files: Vec<_> = (0..20).map(|i| (format!("{i}.png"), GitFileStatus::Added)).collect();
         let result = build_combined_diff_deadline(&files, &mut |_| (
-            BlobContent::Absent, BlobContent::Binary(Some(vec![1; 4 * 1024 * 1024]))
+            DiffBytes::Absent, DiffBytes::Bytes(vec![1; 4 * 1024 * 1024])
         ), std::time::Instant::now() + std::time::Duration::from_secs(10)).unwrap();
         assert!(result.retained_bytes() <= 32 * 1024 * 1024);
         assert!(result.view.last().unwrap().spans[0].text().contains("diff truncated"));
@@ -952,8 +601,8 @@ mod tests {
             &files,
             &mut |_| {
                 (
-                    BlobContent::Text("a\nb\nc\n".into()),
-                    BlobContent::Text("a\nX\nc\n".into()),
+                    DiffBytes::Bytes("a\nb\nc\n".into()),
+                    DiffBytes::Bytes("a\nX\nc\n".into()),
                 )
             },
             std::time::Instant::now(), // already expired
@@ -984,8 +633,8 @@ mod tests {
                     std::thread::sleep(std::time::Duration::from_millis(50));
                 }
                 (
-                    BlobContent::Text("old\n".into()),
-                    BlobContent::Text("new\n".into()),
+                    DiffBytes::Bytes("old\n".into()),
+                    DiffBytes::Bytes("new\n".into()),
                 )
             },
             std::time::Instant::now() + std::time::Duration::from_millis(20),

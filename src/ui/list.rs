@@ -6,7 +6,7 @@ use ratatui::{
     Frame,
 };
 
-use crate::ui::helpers::{fill_bg, wrapped_scroll_offset, render_centered, render_entry_item, render_clipped_list};
+use crate::ui::helpers::{EntryView, fill_bg, wrapped_scroll_offset, render_centered, render_entry_item, render_clipped_list};
 use crate::{App, C_ACCENT, C_FG};
 
 /// Render the two-section file list: staged entries (with header/footer border)
@@ -32,7 +32,6 @@ pub(crate) fn draw_list(f: &mut Frame, area: Rect, app: &mut App) {
     let height = area.height as usize;
     let selected_idx = app.state.selected();
     let sv = app.staged_visual_len();
-    let staged_len = app.staged_entries.len();
     let staged_file_count = app.staged_files.len();
     let persistent = app.search.has_persistent_results(&app.cwd);
 
@@ -75,10 +74,6 @@ pub(crate) fn draw_list(f: &mut Frame, area: Rect, app: &mut App) {
                 header_line,
                 Style::default().fg(C_ACCENT),
             )))
-        } else if sv > 0 && idx >= 1 && idx <= staged_len {
-            let e = &app.staged_entries[idx - 1];
-            let hl = if persistent && e.path.to_str().is_some() { app.search.name_hit(&e.rel_path, e.is_dir) } else { None };
-            render_entry_item(e, is_sel, list_w, hl)
         } else if sv > 0 && idx == sv - 1 {
             // ── Staged section bottom border ───────────────────
             ListItem::new(Line::from(Span::styled(
@@ -87,9 +82,9 @@ pub(crate) fn draw_list(f: &mut Frame, area: Rect, app: &mut App) {
             )))
         } else {
             // ── File entry ─────────────────────────────────────
-            let e = &app.entries[idx - sv];
+            let Some(e) = app.entry_at(idx) else { continue };
             let hl = if persistent && e.path.to_str().is_some() { app.search.name_hit(&e.rel_path, e.is_dir) } else { None };
-            render_entry_item(e, is_sel, list_w, hl)
+            render_entry_item(e, is_sel, list_w, EntryView::Browser(hl))
         };
         items.push(item);
     }
@@ -100,13 +95,7 @@ pub(crate) fn draw_list(f: &mut Frame, area: Rect, app: &mut App) {
 
 /// Heights and hit-testing share exactly the same layout as rendering.
 pub(crate) fn row_height(app: &App, idx: usize) -> usize {
-    let sv = app.staged_visual_len();
-    let entry = if sv > 0 && idx > 0 && idx <= app.staged_entries.len() {
-        app.staged_entries.get(idx - 1)
-    } else {
-        idx.checked_sub(sv).and_then(|i| app.entries.get(i))
-    };
-    entry.map_or(1, |e| render_entry_item(e, false, app.list_rect.width as usize, None).height())
+    app.entry_at(idx).map_or(1, |e| render_entry_item(e, false, app.list_rect.width as usize, EntryView::Browser(None)).height())
 }
 
 pub(crate) fn row_at_line(app: &App, line: usize) -> Option<usize> {

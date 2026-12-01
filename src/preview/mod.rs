@@ -15,6 +15,7 @@ pub(crate) use stream::TextStream;
 /// All preview-pane state: file content (or diff), scroll, syntax
 /// highlighting, screen-mirror buffer for selection extraction. Owned
 /// by App as `app.preview`.
+#[derive(Default)]
 pub(crate) struct PreviewState {
     pub(crate) content: String,
     pub(crate) stream: Option<TextStream>,
@@ -63,30 +64,7 @@ pub(crate) struct PreviewState {
 
 impl PreviewState {
     pub(crate) fn new() -> Self {
-        Self {
-            content: String::new(),
-            stream: None,
-            placeholder: None,
-            scroll: 0,
-            voffset: 0,
-            content_w: 0,
-            content_x: 0,
-            height: 20,
-            rect: Rect::default(),
-            line_spans: Vec::new(),
-            highlights: Vec::new(),
-            hl_state: None,
-            diff: DiffState::default(),
-            diff_mode: true,
-            manual_mode: false,
-            main_source: None,
-            text_diff_input: None,
-            image_key: None,
-            image: None,
-            image_areas: Vec::new(),
-            nav_dirty: false,
-            screen_chars: Vec::new(),
-        }
+        Self { height: 20, diff_mode: true, ..Default::default() }
     }
 
     /// Whether a highlight pass still owes an on-screen row for the window
@@ -375,51 +353,32 @@ impl PreviewState {
                 .collect();
             let target = self.scroll + self.page_height();
             for i in 0..self.diff.segs.len() {
-                let Some(mut prev) = old_segs.remove(&self.diff.segs[i].name) else {
+                let Some(prev) = old_segs.remove(&self.diff.segs[i].name) else {
                     continue;
                 };
                 if !prev.hl_inited {
                     continue;
                 }
-                self.diff.init_segment(i);
+                self.diff.segs[i].init_highlighters();
                 let (max_old, max_new) = self.diff.visible_max_lines(
                     &self.diff.segs[i],
                     self.scroll,
                     target.min(self.diff.view.len()),
                 );
                 let seg = &mut self.diff.segs[i];
-                if seg.source_keys.0 == prev.source_keys.0 {
-                    seg.hl_old = prev.hl_old;
-                    seg.hl_state_old = prev.hl_state_old;
-                } else {
-                    reuse_highlights(
-                        &seg.content_old,
-                        &prev.content_old,
-                        &mut seg.hl_state_old,
-                        &mut seg.hl_old,
-                        prev.hl_state_old.take(),
-                        std::mem::take(&mut prev.hl_old),
-                        max_old,
-                    );
+                for (side, previous, unchanged, target) in [
+                    (&mut seg.old, prev.old, seg.source_keys.0 == prev.source_keys.0, max_old),
+                    (&mut seg.new, prev.new, seg.source_keys.1 == prev.source_keys.1, max_new),
+                ] {
+                    if unchanged {
+                        side.spans = previous.spans;
+                        side.state = previous.state;
+                    } else {
+                        reuse_highlights(&side.content, &previous.content, &mut side.state,
+                            &mut side.spans, previous.state, previous.spans, target);
+                    }
                 }
-                if seg.source_keys.1 == prev.source_keys.1 {
-                    seg.hl_new = prev.hl_new;
-                    seg.hl_state_new = prev.hl_state_new;
-                } else {
-                    reuse_highlights(
-                        &seg.content_new,
-                        &prev.content_new,
-                        &mut seg.hl_state_new,
-                        &mut seg.hl_new,
-                        prev.hl_state_new.take(),
-                        std::mem::take(&mut prev.hl_new),
-                        max_new,
-                    );
-                }
-                if seg.hl_state_old.is_none() && seg.hl_state_new.is_none() {
-                    seg.content_old = Arc::default();
-                    seg.content_new = Arc::default();
-                }
+                seg.release_finished_text();
             }
             // A different file/side changing must not make unchanged images
             // decode or transmit again. Labels include decoded dimensions.

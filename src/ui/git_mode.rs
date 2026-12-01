@@ -11,8 +11,8 @@ use crate::ui::helpers::{
     button_style, fill_bg, format_breadcrumbs, put_str, render_centered, render_hline,
 };
 use crate::{
-    App, PressedButton, C_ACCENT, C_ACCENT_DARK, C_DIR, C_FG, C_FG_DIM, C_FG_MUTED, C_GIT_ADD,
-    C_GIT_DEL, C_GIT_MOD, C_HEADER_DIM, C_HEADER_FG, GitFileStatus, SPINNER,
+    App, PressedButton, C_ACCENT, C_ACCENT_DARK, C_FG, C_FG_DIM, C_FG_MUTED, C_GIT_ADD,
+    C_GIT_DEL, C_GIT_MOD, C_HEADER_DIM, C_HEADER_FG, SPINNER,
 };
 
 /// Wrapped message rows shown in the collapsed state. Anything longer gets
@@ -283,7 +283,7 @@ fn draw_header(f: &mut Frame, header: Rect, app: &mut App) {
     x = put_str(f, x, y, right, "  ", Style::default().fg(C_FG));
 
     let git_left = crate::ui::header::draw_git_right(f, header, app);
-    let status = if app.git_mode.loading {
+    let status = if app.git_mode.loading() {
         let ch = SPINNER[app.sync.spinner_frame % SPINNER.len()];
         format!(" {ch} loading log ")
     } else if app.git_mode.commits.is_empty() {
@@ -310,36 +310,29 @@ fn draw_header(f: &mut Frame, header: Rect, app: &mut App) {
 }
 
 fn draw_footer(f: &mut Frame, footer: Rect, app: &App) {
-    render_hline(f, Rect { height: 1, ..footer });
-    let y = footer.y + 1;
-    let right = footer.right();
-
-    let key_s = Style::default().fg(C_FG);
-    let desc_s = Style::default().fg(C_FG_DIM);
-
     let mut hints: Vec<(&str, &str)> = Vec::new();
     if !app.git_mode.rows.is_empty() {
-        hints.push(("\u{2191}\u{2193}", " navigate"));
+        hints.push(("\u{2191}\u{2193}", "navigate"));
     }
     match app.git_mode.current_row() {
         Some(GitRow::Working { staged }) => {
             let expanded = app.git_mode.working_node(*staged).map_or(false, |w| w.expanded);
-            hints.push(("\u{2192}", if expanded { " collapse" } else { " expand" }));
+            hints.push(("\u{2192}", if expanded { "collapse" } else { "expand" }));
         }
         Some(GitRow::Commit { ci }) => {
-            let expanded = app.git_mode.expanded.get(*ci).copied().unwrap_or(false);
-            hints.push(("\u{2192}", if expanded { " collapse" } else { " expand" }));
+            let expanded = app.git_mode.commit_view(*ci).is_some_and(|v| v.expanded);
+            hints.push(("\u{2192}", if expanded { "collapse" } else { "expand" }));
         }
         Some(GitRow::WorkingFile { entry, .. }) | Some(GitRow::File { entry, .. }) => {
             if entry.is_dir {
-                hints.push(("\u{2192}", if entry.expanded { " collapse" } else { " expand" }));
+                hints.push(("\u{2192}", if entry.expanded { "collapse" } else { "expand" }));
             } else {
-                hints.push(("Shift+\u{2191}\u{2193}", " scroll"));
+                hints.push(("Shift+\u{2191}\u{2193}", "scroll"));
                 if !app.preview.diff.hunk_starts.is_empty() {
-                    hints.push(("n/N", " next/prev hunk"));
+                    hints.push(("n/N", "next/prev hunk"));
                 }
             }
-            hints.push(("\u{2190}", " parent"));
+            hints.push(("\u{2190}", "parent"));
         }
         None => {}
     }
@@ -353,24 +346,17 @@ fn draw_footer(f: &mut Frame, footer: Rect, app: &App) {
                 let rows = wrap_text(&commit_header_message(c), wrap_w).len();
                 if rows > COLLAPSED_MSG_ROWS {
                     let expanded = app.git_mode.is_header_expanded(ci);
-                    hints.push(("m", if expanded { " collapse msg" } else { " show full msg" }));
+                    hints.push(("m", if expanded { "collapse msg" } else { "show full msg" }));
                 }
             }
         }
     }
-    hints.push(("b", " branch"));
-    hints.push(("f", " auto-fetch"));
-    hints.push(("Shift+G", " exit"));
-    hints.push(("q", " quit"));
+    hints.push(("b", "branch"));
+    hints.push(("f", "auto-fetch"));
+    hints.push(("Shift+G", "exit"));
+    hints.push(("q", "quit"));
 
-    let mut x = footer.x + 1;
-    for (i, (k, d)) in hints.iter().enumerate() {
-        if i > 0 {
-            x += 2;
-        }
-        x = put_str(f, x, y, right, k, key_s);
-        x = put_str(f, x, y, right, d, desc_s);
-    }
+    super::helpers::render_footer(f, footer, hints);
 }
 
 fn draw_commit_list(f: &mut Frame, area: Rect, app: &mut App) {
@@ -379,7 +365,7 @@ fn draw_commit_list(f: &mut Frame, area: Rect, app: &mut App) {
     // Render rows as long as there are any — the working node can populate the
     // list before the commit log finishes streaming in.
     if app.git_mode.rows.is_empty() {
-        let msg = if app.git_mode.loading {
+        let msg = if app.git_mode.loading() {
             "Loading commit log\u{2026}"
         } else {
             "(no commits)"
@@ -417,11 +403,11 @@ fn draw_commit_list(f: &mut Frame, area: Rect, app: &mut App) {
             }
             GitRow::Commit { ci } => {
                 let c = &app.git_mode.commits[*ci];
-                let expanded = app.git_mode.expanded.get(*ci).copied().unwrap_or(false);
+                let expanded = app.git_mode.commit_view(*ci).is_some_and(|v| v.expanded);
                 render_commit_row(c, expanded, is_sel)
             }
             GitRow::WorkingFile { entry, .. } | GitRow::File { entry, .. } => {
-                render_file_row(entry, is_sel, list_w)
+                super::helpers::render_entry_item(entry, is_sel, list_w, super::helpers::EntryView::GitLog)
             }
         };
         used += item.height();
@@ -534,94 +520,4 @@ fn render_commit_row(
     }
 
     ListItem::new(vec![line1, Line::from(spans2)])
-}
-
-pub(crate) fn render_file_row(
-    e: &crate::tree::Entry,
-    is_sel: bool,
-    list_w: usize,
-) -> ListItem<'static> {
-    let bold = if is_sel { Modifier::BOLD } else { Modifier::empty() };
-    let suffix = if e.is_dir { "/" } else { "" };
-
-    let name_color = match e.git_status {
-        GitFileStatus::Deleted => C_GIT_DEL,
-        _ if e.is_dir => C_DIR,
-        _ => C_FG,
-    };
-    let strike = if e.git_status == GitFileStatus::Deleted {
-        Modifier::CROSSED_OUT
-    } else {
-        Modifier::empty()
-    };
-    let name_style = Style::default().fg(name_color).add_modifier(bold | strike);
-
-    let mut spans: Vec<Span<'static>> = Vec::new();
-
-    if is_sel {
-        spans.push(Span::styled("\u{258c}", Style::default().fg(C_ACCENT)));
-    } else {
-        spans.push(Span::styled(" ", Style::default().fg(C_FG)));
-    }
-
-    // Git status char
-    let sc = e.git_status.char();
-    if let Some(color) = e.git_status.color() {
-        spans.push(Span::styled(
-            format!("{sc} "),
-            Style::default().fg(color).add_modifier(e.git_status.modifier()),
-        ));
-    } else {
-        spans.push(Span::styled("  ", Style::default().fg(C_FG)));
-    }
-
-    // Indent + tree glyph. depth starts at 1 under a commit — render as if
-    // it were an ordinary subtree entry at that depth.
-    let indent = "  ".repeat(e.depth);
-    let tri = if e.is_dir {
-        if e.expanded { "\u{25be} " } else { "\u{25b8} " }
-    } else {
-        "- "
-    };
-    spans.push(Span::styled(
-        format!("{indent}{tri}"),
-        Style::default().fg(C_FG_DIM),
-    ));
-
-    let name_str = format!("{}{suffix}", e.name);
-    spans.push(Span::styled(super::helpers::safe_text(&name_str).into_owned(), name_style));
-
-    // Right-aligned diff stats
-    let right_info = if let Some((added, removed)) = e.diff_stat {
-        let mut parts = Vec::new();
-        if added > 0 {
-            parts.push(format!("+{added}"));
-        }
-        if removed > 0 {
-            parts.push(format!("-{removed}"));
-        }
-        parts.join(" ")
-    } else {
-        String::new()
-    };
-    let name_end = spans.len();
-    let mut atomic_start = usize::MAX;
-    if !right_info.is_empty() {
-        let used = spans.iter().map(Span::width).sum::<usize>() + 1 + right_info.len();
-        let pad = if list_w > used { list_w - used } else { 1 };
-        spans.push(Span::styled(" ".repeat(pad), Style::default().fg(C_FG)));
-        atomic_start = spans.len();
-        let parts: Vec<&str> = right_info.split(' ').collect();
-        for (i, p) in parts.iter().enumerate() {
-            if i > 0 {
-                spans.push(Span::styled(" ", Style::default().fg(C_FG)));
-            }
-            let color = if p.starts_with('+') { C_GIT_ADD } else { C_GIT_DEL };
-            spans.push(Span::styled(
-                p.to_string(),
-                Style::default().fg(color).add_modifier(bold),
-            ));
-        }
-    }
-    ListItem::new(super::helpers::wrap_file_spans_with_right_info(spans, 3, list_w, name_end, atomic_start))
 }

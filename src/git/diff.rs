@@ -158,7 +158,7 @@ pub struct DiffImage {
     pub bytes: Arc<[u8]>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct DiffLoadResult {
     // The preview and the navigation cache read the same rows and patches.
     pub view: Arc<[DiffViewLine]>,
@@ -268,17 +268,10 @@ pub(crate) fn binary_line(old_empty: bool, new_empty: bool) -> DiffViewLine {
 /// Wrap a single stand-in line into a hunkless, content-free [`DiffLoadResult`]
 /// — no hunks means no stage/discard buttons. Shared by the binary and
 /// too-large placeholders so a new `DiffLoadResult` field lands in one place.
-fn single_line_result(line: DiffViewLine) -> DiffLoadResult {
+pub(super) fn single_line_result(line: DiffViewLine) -> DiffLoadResult {
     DiffLoadResult {
         view: Arc::new([line]),
-        hunk_starts: Arc::default(),
-        hunks: Arc::default(),
-        // A placeholder row carries no source text — nothing to highlight.
-        segments: Vec::new(),
-        images: Vec::new(),
-        img_sizing: ImgSizing::Fixed,
-        max_old_lineno: 0,
-        max_new_lineno: 0,
+        ..Default::default()
     }
 }
 
@@ -375,13 +368,9 @@ pub(crate) fn image_diff_result(
     push_image_block(&mut view, &mut images, old, new, layout);
     DiffLoadResult {
         view: view.into(),
-        hunk_starts: Arc::default(),
-        hunks: Arc::default(),
-        segments: Vec::new(),
         images,
         img_sizing: ImgSizing::SizedFor(layout),
-        max_old_lineno: 0,
-        max_new_lineno: 0,
+        ..Default::default()
     }
 }
 
@@ -630,7 +619,7 @@ pub(crate) enum FullDiffInput {
     Ready(DiffLoadResult),
 }
 
-fn read_optional_blob(repo: &git2::Repository, oid: Option<git2::Oid>, image: bool) -> DiffBytes {
+pub(super) fn read_optional_blob(repo: &git2::Repository, oid: Option<git2::Oid>, image: bool) -> DiffBytes {
     oid.map_or(DiffBytes::Absent, |id| super::read_blob_bytes(repo, id, image))
 }
 
@@ -727,8 +716,6 @@ impl FullDiffInput {
 fn build_text_diff(
     input: &TextDiffInput, old_data: &DiffBytes, new_data: &DiffBytes,
 ) -> Option<DiffLoadResult> {
-    use similar::ChangeTag;
-
     let old_absent = old_data.is_absent();
     let new_absent = new_data.is_absent();
     let too_large = match input.view {
@@ -736,11 +723,8 @@ fn build_text_diff(
         FileDiffView::GitLog => DIFF_TOO_LARGE,
     };
 
-    if matches!(old_data, DiffBytes::Binary) || matches!(new_data, DiffBytes::Binary) {
-        return Some(binary_placeholder(old_absent, new_absent));
-    }
-    if matches!(old_data, DiffBytes::TooLarge) || matches!(new_data, DiffBytes::TooLarge) {
-        return Some(placeholder_diff_result(too_large));
+    if let Some(line) = old_data.placeholder(new_data, too_large) {
+        return Some(single_line_result(line));
     }
     let old_bytes = old_data.bytes();
     let new_bytes = new_data.bytes();
@@ -750,7 +734,7 @@ fn build_text_diff(
             &String::from_utf8_lossy(old_bytes),
             &String::from_utf8_lossy(new_bytes),
             &rel.to_string_lossy(),
-            super::log::DiffMode::FullFile,
+            DiffMode::FullFile,
         );
     }
 
@@ -766,111 +750,6 @@ fn build_text_diff(
         });
     }
 
-    // Comparison ignores whitespace; display and patches retain original byte lines.
-    let old_lines: Vec<&[u8]> = old_bytes.split_inclusive(|&b| b == b'\n').collect();
-    let new_lines: Vec<&[u8]> = new_bytes.split_inclusive(|&b| b == b'\n').collect();
-    let deadline = Instant::now() + DIFF_TIMEOUT;
-    let ops = whitespace_diff_ops(&old_lines, &new_lines, deadline);
-    let mut view: Vec<DiffViewLine> = Vec::new();
-    let mut old_ln: usize = 0;
-    let mut new_ln: usize = 0;
-
-    for op in &ops {
-        match op.tag() {
-            similar::DiffTag::Equal => {
-                for line in &new_lines[op.new_range()] {
-                    old_ln += 1;
-                    new_ln += 1;
-                    let text = String::from_utf8_lossy(line);
-                    view.push(make_diff_line(
-                        DiffLineKind::Unchanged, Some(old_ln), Some(new_ln),
-                        make_single_span(&text, false),
-                    ));
-                }
-            }
-            similar::DiffTag::Replace => {
-                let mut old_replacements = Vec::new();
-                let mut new_replacements = Vec::new();
-                for change in op.iter_changes(&old_lines, &new_lines) {
-                    match change.tag() {
-                        ChangeTag::Delete => old_replacements.push(String::from_utf8_lossy(change.value()).into_owned()),
-                        ChangeTag::Insert => new_replacements.push(String::from_utf8_lossy(change.value()).into_owned()),
-                        _ => {}
-                    }
-                }
-
-                let pairs = old_replacements.len().min(new_replacements.len());
-                let skip_word_diff = old_replacements.len() > 200 || new_replacements.len() > 200;
-
-                for i in 0..pairs {
-                    let old_text = old_replacements[i].trim_end_matches('\n');
-                    let new_text = new_replacements[i].trim_end_matches('\n');
-
-                    let (old_spans, new_spans) = if skip_word_diff {
-                        (make_single_span(old_text, true), make_single_span(new_text, true))
-                    } else {
-                        word_diff_spans_until(old_text, new_text, deadline)
-                    };
-
-                    old_ln += 1;
-                    view.push(make_diff_line(DiffLineKind::Removed, Some(old_ln), None, old_spans));
-                    new_ln += 1;
-                    view.push(make_diff_line(DiffLineKind::Added, None, Some(new_ln), new_spans));
-                }
-
-                for line in &old_replacements[pairs..] {
-                    old_ln += 1;
-                    view.push(make_diff_line(DiffLineKind::Removed, Some(old_ln), None, make_single_span(line, true)));
-                }
-                for line in &new_replacements[pairs..] {
-                    new_ln += 1;
-                    view.push(make_diff_line(DiffLineKind::Added, None, Some(new_ln), make_single_span(line, true)));
-                }
-            }
-            similar::DiffTag::Delete => {
-                for value in op.iter_changes(&old_lines, &new_lines) {
-                    old_ln += 1;
-                    let text = String::from_utf8_lossy(value.value());
-                    view.push(make_diff_line(DiffLineKind::Removed, Some(old_ln), None, make_single_span(&text, true)));
-                }
-            }
-            similar::DiffTag::Insert => {
-                for value in op.iter_changes(&old_lines, &new_lines) {
-                    new_ln += 1;
-                    let text = String::from_utf8_lossy(value.value());
-                    view.push(make_diff_line(DiffLineKind::Added, None, Some(new_ln), make_single_span(&text, true)));
-                }
-            }
-        }
-    }
-
-    // Compute hunk start indices (first changed line after unchanged)
-    let mut hunk_starts: Vec<usize> = Vec::new();
-    for (i, line) in view.iter().enumerate() {
-        if line.kind != DiffLineKind::Unchanged {
-            let prev_unchanged = i == 0
-                || view[i - 1].kind == DiffLineKind::Unchanged;
-            if prev_unchanged {
-                hunk_starts.push(i);
-            }
-        }
-    }
-
-    if view.is_empty() {
-        return None;
-    }
-
-    // Compute change_end for each hunk (first unchanged line after changed lines)
-    let change_ends: Vec<usize> = hunk_starts.iter().map(|&hs| {
-        let mut end = hs;
-        while end < view.len() && view[end].kind != DiffLineKind::Unchanged {
-            end += 1;
-        }
-        end
-    }).collect();
-
-    // Build unified diff patches for each hunk using original file content
-    // (not span text which may be trimmed/processed for display)
     let a_path = quote_patch_path("a", rel);
     let b_path = quote_patch_path("b", rel);
     let patch_header = |old_absent, new_absent, old_mode: Option<u32>, new_mode: Option<u32>| {
@@ -890,158 +769,217 @@ fn build_text_diff(
     // an explicit new-file mode on the inverse patch.
     let reverse_header = patch_header(new_absent, old_absent, input.new_mode, input.old_mode);
 
-    let hunks: Vec<HunkPatch> = hunk_starts.iter().zip(change_ends.iter()).map(|(&hs, &he)| {
-        // `.take(N)` before counting — `take_while(..).count().min(N)` would
-        // walk the entire unchanged run around every hunk, turning this into
-        // O(hunks × file lines) on a large file.
-        let ctx_before = (0..hs).rev()
-            .take_while(|&j| view[j].kind == DiffLineKind::Unchanged)
-            .take(DIFF_CONTEXT_LINES)
-            .count();
-        let range_start = hs - ctx_before;
-        let ctx_after = (he..view.len())
-            .take_while(|&j| view[j].kind == DiffLineKind::Unchanged)
-            .take(DIFF_CONTEXT_LINES)
-            .count();
-        let range_end = he + ctx_after;
+    let mode = DiffMode::Editable { forward_header, reverse_header };
+    let rows = DiffRows::build(old_bytes, new_bytes, mode, Instant::now() + DIFF_TIMEOUT)?;
+    Some(rows.into_file(&rel.to_string_lossy(), &String::from_utf8_lossy(old_bytes),
+        &String::from_utf8_lossy(new_bytes)))
+}
 
-        let mut old_start: Option<usize> = None;
-        let mut new_start: Option<usize> = None;
-        let mut old_count = 0usize;
-        let mut new_count = 0usize;
-        let mut patch_body = Vec::new();
-        let mut reverse_body = Vec::new();
 
-        // Process view lines, reordering: within each consecutive block
-        // of changed lines, emit all Removed before all Added (valid unified diff).
-        let slice = &view[range_start..range_end];
-        let mut i = 0;
-        while i < slice.len() {
-            let dl = &slice[i];
-            if dl.kind == DiffLineKind::Unchanged {
-                let text = dl.new_lineno
-                    .and_then(|n| new_lines.get(n - 1).copied())
-                    .unwrap_or(b"");
-                append_patch_line(&mut reverse_body, b' ', text);
-                let old_text = dl.old_lineno.and_then(|n| old_lines.get(n - 1).copied()).unwrap_or(b"");
-                append_patch_line(&mut patch_body, b' ', old_text);
-                old_count += 1;
-                new_count += 1;
-                if old_start.is_none() { old_start = dl.old_lineno; }
-                if new_start.is_none() { new_start = dl.new_lineno; }
-                i += 1;
-            } else {
-                // Collect consecutive changed lines
-                let group_start = i;
-                while i < slice.len() && slice[i].kind != DiffLineKind::Unchanged {
-                    i += 1;
-                }
-                // Emit all Removed first
-                for dl in &slice[group_start..i] {
-                    if dl.kind == DiffLineKind::Removed {
-                        let text = dl.old_lineno
-                            .and_then(|n| old_lines.get(n - 1).copied())
-                            .unwrap_or(b"");
-                        append_patch_line(&mut patch_body, b'-', text);
-                        old_count += 1;
-                        if old_start.is_none() { old_start = dl.old_lineno; }
-                    }
-                }
-                // Then all Added
-                for dl in &slice[group_start..i] {
-                    if dl.kind == DiffLineKind::Added {
-                        let text = dl.new_lineno
-                            .and_then(|n| new_lines.get(n - 1).copied())
-                            .unwrap_or(b"");
-                        append_patch_line(&mut patch_body, b'+', text);
-                        append_patch_line(&mut reverse_body, b'-', text);
-                        new_count += 1;
-                        if new_start.is_none() { new_start = dl.new_lineno; }
-                    }
-                }
-                for dl in &slice[group_start..i] {
-                    if let Some(n) = dl.old_lineno.filter(|_| dl.kind == DiffLineKind::Removed) {
-                        append_patch_line(&mut reverse_body, b'+', old_lines[n - 1]);
-                    }
-                }
-            }
-        }
+pub(super) enum DiffMode {
+    HunksOnly,
+    FullFile,
+    Editable { forward_header: String, reverse_header: String },
+}
 
-        let os = old_start.unwrap_or(0);
-        let ns = new_start.unwrap_or(0);
-        let mut patch = format!("{forward_header}@@ -{os},{old_count} +{ns},{new_count} @@\n").into_bytes();
-        let mut reverse_patch = format!("{reverse_header}@@ -{ns},{new_count} +{os},{old_count} @@\n").into_bytes();
-        patch.extend_from_slice(&patch_body);
-        reverse_patch.extend_from_slice(&reverse_body);
-        HunkPatch { patch, reverse_patch }
-    }).collect();
+#[derive(Default)]
+pub(super) struct DiffRows {
+    pub view: Vec<DiffViewLine>,
+    pub hunk_starts: Vec<usize>,
+    hunks: Vec<HunkPatch>,
+    pub max_old: usize,
+    pub max_new: usize,
+}
 
-    // Interleave HunkHeader and HunkButtons lines into the view
-    let total_hunks = hunk_starts.len();
-    let mut new_view = Vec::with_capacity(view.len() + total_hunks * 2);
-    let mut new_hunk_starts = Vec::with_capacity(total_hunks);
-    let mut next_hunk = 0usize;
+impl DiffRows {
+    pub(super) fn placeholder(message: &str) -> Self {
+        Self { view: vec![placeholder_line(message)], ..Default::default() }
+    }
 
-    for (i, line) in view.into_iter().enumerate() {
-        if next_hunk < total_hunks && i == hunk_starts[next_hunk] {
-            new_view.push(DiffViewLine {
-                kind: DiffLineKind::HunkSpacer,
-                old_lineno: None, new_lineno: None, spans: Vec::new(), file_status: None,
-            });
-            new_view.push(DiffViewLine {
-                kind: DiffLineKind::HunkHeader,
-                old_lineno: Some(next_hunk),
-                new_lineno: Some(total_hunks),
-                spans: Vec::new(),
-                file_status: None,
-            });
-            new_hunk_starts.push(new_view.len());
-        }
-        new_view.push(line);
-        if next_hunk < total_hunks && i + 1 == change_ends[next_hunk] {
-            new_view.push(DiffViewLine {
-                kind: DiffLineKind::HunkButtons,
-                old_lineno: Some(next_hunk),
-                new_lineno: None,
-                spans: Vec::new(),
-                file_status: None,
-            });
-            new_view.push(DiffViewLine {
-                kind: DiffLineKind::HunkFooter,
-                old_lineno: None, new_lineno: None, spans: Vec::new(), file_status: None,
-            });
-            new_view.push(DiffViewLine {
-                kind: DiffLineKind::HunkSpacer,
-                old_lineno: None, new_lineno: None, spans: Vec::new(), file_status: None,
-            });
-            next_hunk += 1;
+    pub(super) fn into_file(self, path: &str, old: &str, new: &str) -> DiffLoadResult {
+        DiffLoadResult {
+            segments: vec![DiffSegment::new(path.to_owned(), old, new, 0, self.view.len())],
+            view: self.view.into(),
+            hunk_starts: self.hunk_starts.into(),
+            hunks: self.hunks.into(),
+            max_old_lineno: self.max_old,
+            max_new_lineno: self.max_new,
+            ..Default::default()
         }
     }
 
-    // One segment spanning the whole view: the file's full old/new text drives
-    // lazy, in-order syntax highlighting (mapped back per row by line number).
-    let view_rows = new_view.len();
-    Some(DiffLoadResult {
-        view: new_view.into(),
-        hunk_starts: new_hunk_starts.into(),
-        hunks: hunks.into(),
-        segments: vec![DiffSegment::new(
-            rel.to_string_lossy().into_owned(),
-            &String::from_utf8_lossy(old_bytes),
-            &String::from_utf8_lossy(new_bytes),
-            0,
-            view_rows,
-        )],
-        images: Vec::new(),
-        img_sizing: ImgSizing::Fixed,
-        max_old_lineno: old_ln,
-        max_new_lineno: new_ln,
-    })
+    /// Callers check size and line limits before splitting either source.
+    pub(super) fn build(old: &[u8], new: &[u8], mode: DiffMode, deadline: Instant) -> Option<Self> {
+        let old: Vec<_> = old.split_inclusive(|&b| b == b'\n').collect();
+        let new: Vec<_> = new.split_inclusive(|&b| b == b'\n').collect();
+        let ops = whitespace_diff_ops(&old, &new, deadline);
+        let mut rows = Self::default();
+
+        if matches!(mode, DiffMode::HunksOnly) {
+            let groups = similar::group_diff_ops(ops, DIFF_CONTEXT_LINES);
+            for group in &groups {
+                if !rows.view.is_empty() {
+                    rows.chrome(DiffLineKind::HunkSpacer, None, None);
+                }
+                rows.header(groups.len(), false);
+                if let Some(first) = group.first() {
+                    rows.max_old = first.old_range().start;
+                    rows.max_new = first.new_range().start;
+                }
+                rows.append_ops(&old, &new, group, deadline);
+            }
+        } else {
+            let equal = |op: &similar::DiffOp| op.tag() == similar::DiffTag::Equal;
+            let runs = ops.chunk_by(|a, b| equal(a) == equal(b));
+            let total = runs.clone().filter(|run| !equal(&run[0])).count();
+            let mut runs = runs.peekable();
+            let mut context_before = 0;
+            while let Some(run) = runs.next() {
+                if equal(&run[0]) {
+                    rows.append_ops(&old, &new, run, deadline);
+                    context_before = context_lines(run);
+                    continue;
+                }
+                let editable = matches!(mode, DiffMode::Editable { .. });
+                if editable {
+                    rows.chrome(DiffLineKind::HunkSpacer, None, None);
+                }
+                rows.header(total, editable);
+                let (old_start, new_start) = (rows.max_old, rows.max_new);
+                rows.append_ops(&old, &new, run, deadline);
+                if let DiffMode::Editable { forward_header, reverse_header } = &mode {
+                    let left = old_start..rows.max_old;
+                    let right = new_start..rows.max_new;
+                    let after = runs.peek().map_or(0, |next| context_lines(next));
+                    let patch = unified_patch(
+                        forward_header,
+                        &old,
+                        left.clone(),
+                        &new,
+                        right.clone(),
+                        context_before,
+                        after,
+                    );
+                    let reverse_patch =
+                        unified_patch(reverse_header, &new, right, &old, left, context_before, after);
+                    rows.chrome(DiffLineKind::HunkButtons, Some(rows.hunks.len()), None);
+                    rows.chrome(DiffLineKind::HunkFooter, None, None);
+                    rows.chrome(DiffLineKind::HunkSpacer, None, None);
+                    rows.hunks.push(HunkPatch { patch, reverse_patch });
+                }
+            }
+        }
+        (!rows.view.is_empty()).then_some(rows)
+    }
+
+    fn chrome(&mut self, kind: DiffLineKind, old: Option<usize>, new: Option<usize>) {
+        self.view.push(make_diff_line(kind, old, new, Vec::new()));
+    }
+
+    fn header(&mut self, total: usize, editable: bool) {
+        let index = self.hunk_starts.len();
+        // Browser jumps land on the first change. Log jumps land on its header.
+        self.hunk_starts.push(self.view.len() + usize::from(editable));
+        self.chrome(DiffLineKind::HunkHeader, Some(index), Some(total));
+    }
+
+    fn append_ops(&mut self, old: &[&[u8]], new: &[&[u8]], ops: &[similar::DiffOp], deadline: Instant) {
+        use DiffLineKind::{Added, Removed, Unchanged};
+        for op in ops {
+            let left = op.old_range();
+            let right = op.new_range();
+            // The empty side of an insertion or deletion has no source line.
+            // Count consumed lines to locate both sides of the patch.
+            if op.tag() == similar::DiffTag::Equal {
+                for j in right {
+                    self.max_old += 1;
+                    self.max_new += 1;
+                    let spans = make_single_span(&String::from_utf8_lossy(new[j]), false);
+                    self.view.push(make_diff_line(
+                        Unchanged,
+                        Some(self.max_old),
+                        Some(self.max_new),
+                        spans,
+                    ));
+                }
+                continue;
+            }
+            let pairs = left.len().min(right.len());
+            let compare_words = left.len().max(right.len()) <= 200;
+            for (i, j) in left.clone().zip(right.clone()) {
+                let a = String::from_utf8_lossy(old[i]);
+                let b = String::from_utf8_lossy(new[j]);
+                let (removed, added) = if compare_words {
+                    word_diff_spans_until(a.trim_end_matches('\n'), b.trim_end_matches('\n'), deadline)
+                } else {
+                    (make_single_span(&a, true), make_single_span(&b, true))
+                };
+                self.max_old += 1;
+                self.max_new += 1;
+                self.view.push(make_diff_line(Removed, Some(self.max_old), None, removed));
+                self.view.push(make_diff_line(Added, None, Some(self.max_new), added));
+            }
+            for i in left.skip(pairs) {
+                self.max_old += 1;
+                let spans = make_single_span(&String::from_utf8_lossy(old[i]), true);
+                self.view.push(make_diff_line(Removed, Some(self.max_old), None, spans));
+            }
+            for j in right.skip(pairs) {
+                self.max_new += 1;
+                let spans = make_single_span(&String::from_utf8_lossy(new[j]), true);
+                self.view.push(make_diff_line(Added, None, Some(self.max_new), spans));
+            }
+        }
+    }
+}
+
+fn context_lines(equal_ops: &[similar::DiffOp]) -> usize {
+    equal_ops.iter().map(|op| op.old_range().len()).sum::<usize>().min(DIFF_CONTEXT_LINES)
+}
+
+/// Unified patches use the original bytes of the side they will apply to.
+/// This preserves whitespace in context, file modes, CRLF and missing final newlines.
+fn unified_patch(
+    header: &str,
+    old: &[&[u8]],
+    removed: std::ops::Range<usize>,
+    new: &[&[u8]],
+    added: std::ops::Range<usize>,
+    before: usize,
+    after: usize,
+) -> Vec<u8> {
+    let coordinates = |range: &std::ops::Range<usize>| {
+        let count = before + range.len() + after;
+        let start = if count == 0 { 0 } else { range.start - before + 1 };
+        format!("{start},{count}")
+    };
+    let mut patch =
+        format!("{header}@@ -{} +{} @@\n", coordinates(&removed), coordinates(&added)).into_bytes();
+    for (prefix, lines) in [
+        (b' ', &old[removed.start - before..removed.start]),
+        (b'-', &old[removed.clone()]),
+        (b'+', &new[added]),
+        (b' ', &old[removed.end..removed.end + after]),
+    ] {
+        for line in lines {
+            append_patch_line(&mut patch, prefix, line);
+        }
+    }
+    patch
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deletion_after_repeated_context_uses_the_consumed_line_numbers() {
+        let mode = DiffMode::Editable { forward_header: String::new(), reverse_header: String::new() };
+        let rows = DiffRows::build(b"a\nb\n", b"b\na\na\n", mode, Instant::now() + DIFF_TIMEOUT).unwrap();
+        assert_eq!(rows.hunks.len(), 2);
+        assert_eq!(rows.hunks[1].patch, b"@@ -1,2 +3,1 @@\n a\n-b\n");
+        assert_eq!(rows.hunks[1].reverse_patch, b"@@ -3,1 +1,2 @@\n a\n+b\n");
+    }
 
     #[test]
     fn ordered_edits_agree_with_myers_across_insertions_deletions_and_duplicates() {

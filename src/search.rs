@@ -988,6 +988,7 @@ fn find_all_from(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::TestDir;
 
     #[test]
     fn dense_results_bound_ranges_snippets_and_total_memory() {
@@ -1030,19 +1031,17 @@ mod tests {
 
     #[test]
     fn late_unicode_match_keeps_original_offsets_in_bounded_snippet() {
-        let dir = std::env::temp_dir().join(format!("noide-snippet-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
+        let dir = TestDir::new();
         let text = format!("{}needle{}", "é".repeat(8000), "界".repeat(8000));
         fs::write(dir.join("file"), &text).unwrap();
         let (tx, rx) = mpsc::channel();
-        run_search(dir.clone(), "needle".into(), false, Arc::new(AtomicBool::new(false)), tx, None);
+        run_search(dir.to_path_buf(), "needle".into(), false, Arc::new(AtomicBool::new(false)), tx, None);
         let hit = rx.try_iter().find_map(|m| match m { SearchMsg::Hit(h @ SearchHit::Line { .. }) => Some(h), _ => None }).unwrap();
         if let SearchHit::Line { text: snippet, text_offset, match_ranges, .. } = hit {
             assert_eq!(match_ranges, vec![(16000, 16006)]);
             assert_eq!(&text[text_offset..text_offset + snippet.len()], snippet);
             assert!(snippet.contains("needle") && snippet.len() <= MAX_SNIPPET_BYTES);
         }
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1267,42 +1266,23 @@ mod tests {
         }).collect()
     }
 
-    /// A disposable on-disk scratch directory, rm -rf'd on drop.
-    struct TmpDir(PathBuf);
-    impl TmpDir {
-        fn new(label: &str) -> Self {
-            let p = std::env::temp_dir().join(format!(
-                "noide_search_test_{}_{}",
-                label,
-                std::process::id(),
-            ));
-            let _ = fs::remove_dir_all(&p);
-            fs::create_dir_all(&p).unwrap();
-            TmpDir(p)
-        }
-        fn path(&self) -> &Path { &self.0 }
-    }
-    impl Drop for TmpDir {
-        fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
-    }
-
     #[test]
     fn indexed_queries_match_fresh_scans_across_edits_and_case_changes() {
-        let tmp = TmpDir::new("indexed");
-        let dir = tmp.path().join("Café");
+        let tmp = TestDir::new();
+        let dir = tmp.join("Café");
         fs::create_dir(&dir).unwrap();
         fs::write(dir.join("CAFÉ.rs"), "abc bcd cde\nCafé CAFé café\r\n界foo界\n").unwrap();
         fs::write(dir.join("binary"), b"\0Caf\n").unwrap();
         fs::write(dir.join("invalid"), b"Caf\xff\n").unwrap();
         fs::write(dir.join("oversize"), vec![b'a'; MAX_FILE_BYTES as usize + 1]).unwrap();
         let index = OnceLock::new();
-        indexed_hits(tmp.path(), "initial miss", false, Some(&index));
+        indexed_hits(&tmp, "initial miss", false, Some(&index));
         assert!(index.get().unwrap().entries.iter()
             .filter(|entry| matches!(entry.kind, Kind::File)).all(|entry| entry.filter.get().is_some()));
         for (query, case) in [("Café", false), ("Café", true), ("CAFÉ", false), ("界foo", true),
                               ("a", false), ("af", true), ("abcde", false), ("oversize", true)] {
-            let mut warm = indexed_hits(tmp.path(), query, case, Some(&index));
-            let mut live = collect_hits(tmp.path().to_owned(), query, case);
+            let mut warm = indexed_hits(&tmp, query, case, Some(&index));
+            let mut live = collect_hits(tmp.to_owned(), query, case);
             let key = |hit: &SearchHit| {
                 let line = match hit { SearchHit::Line { line_no, .. } => *line_no, _ => 0 };
                 (line, Arc::clone(hit.rel_path()))
@@ -1317,38 +1297,38 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn unobserved_symlink_targets_are_searched_live() {
-        let tmp = TmpDir::new("link_root");
-        let outside = TmpDir::new("link_target");
-        let target = outside.path().join("target");
-        std::os::unix::fs::symlink(&target, tmp.path().join("alias")).unwrap();
+        let tmp = TestDir::new();
+        let outside = TestDir::new();
+        let target = outside.join("target");
+        std::os::unix::fs::symlink(&target, tmp.join("alias")).unwrap();
         let index = OnceLock::new();
-        assert!(indexed_hits(tmp.path(), "needle", false, Some(&index)).is_empty());
+        assert!(indexed_hits(&tmp, "needle", false, Some(&index)).is_empty());
         assert!(index.get().is_none());
         fs::write(&target, "new needle").unwrap();
-        assert_eq!(indexed_hits(tmp.path(), "needle", false, Some(&index)).len(), 1);
+        assert_eq!(indexed_hits(&tmp, "needle", false, Some(&index)).len(), 1);
         assert!(index.get().is_none());
     }
 
     #[cfg(unix)]
     #[test]
     fn hard_link_writes_outside_the_watched_tree_remain_searchable() {
-        let tmp = TmpDir::new("hard_link_root");
-        let outside = TmpDir::new("hard_link_target");
-        let target = outside.path().join("target");
+        let tmp = TestDir::new();
+        let outside = TestDir::new();
+        let target = outside.join("target");
         fs::write(&target, "before").unwrap();
-        fs::hard_link(&target, tmp.path().join("alias")).unwrap();
+        fs::hard_link(&target, tmp.join("alias")).unwrap();
         let index = OnceLock::new();
-        assert!(indexed_hits(tmp.path(), "after", false, Some(&index)).is_empty());
+        assert!(indexed_hits(&tmp, "after", false, Some(&index)).is_empty());
         assert!(index.get().is_some());
         fs::write(&target, "after").unwrap();
-        assert_eq!(indexed_hits(tmp.path(), "after", false, Some(&index)).len(), 1);
+        assert_eq!(indexed_hits(&tmp, "after", false, Some(&index)).len(), 1);
     }
 
     #[test]
     fn worker_emits_line_hit_with_all_ranges() {
-        let tmp = TmpDir::new("allranges");
-        fs::write(tmp.path().join("a.txt"), "foo bar foo baz foo\n").unwrap();
-        let hits = collect_hits(tmp.path().to_path_buf(), "foo", true);
+        let tmp = TestDir::new();
+        fs::write(tmp.join("a.txt"), "foo bar foo baz foo\n").unwrap();
+        let hits = collect_hits(tmp.to_path_buf(), "foo", true);
         let line_ranges: Vec<_> = hits
             .iter()
             .filter_map(|h| match h {
@@ -1361,11 +1341,11 @@ mod tests {
 
     #[test]
     fn worker_finds_nested_folder_hit_with_basename_range() {
-        let tmp = TmpDir::new("nested_folder");
-        let nested = tmp.path().join("src").join("ui").join("search");
+        let tmp = TestDir::new();
+        let nested = tmp.join("src").join("ui").join("search");
         fs::create_dir_all(&nested).unwrap();
         fs::write(nested.join("placeholder.txt"), "ignored").unwrap();
-        let hits = collect_hits(tmp.path().to_path_buf(), "search", true);
+        let hits = collect_hits(tmp.to_path_buf(), "search", true);
         let folder_hit = hits.iter().find_map(|h| match h {
             SearchHit::Folder { rel_path, match_range } => Some((rel_path.clone(), *match_range)),
             _ => None,
@@ -1378,14 +1358,14 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn worker_skips_symlink_cycle() {
-        let tmp = TmpDir::new("symcycle");
-        let sub = tmp.path().join("a");
+        let tmp = TestDir::new();
+        let sub = tmp.join("a");
         fs::create_dir(&sub).unwrap();
         // a/loop → ../  (points back to tmp root). Ripe for a cycle.
-        std::os::unix::fs::symlink(tmp.path(), sub.join("loop")).unwrap();
+        std::os::unix::fs::symlink(&tmp, sub.join("loop")).unwrap();
         // Put a marker inside the real tree.
         fs::write(sub.join("marker.txt"), "hit-me").unwrap();
-        let hits = collect_hits(tmp.path().to_path_buf(), "loop", true);
+        let hits = collect_hits(tmp.to_path_buf(), "loop", true);
         // We should see exactly ONE folder hit for `a/loop`, not hundreds.
         let loop_hits: Vec<_> = hits
             .iter()
@@ -1400,9 +1380,9 @@ mod tests {
 
     #[test]
     fn worker_line_numbers_and_multiple_lines() {
-        let tmp = TmpDir::new("linenos");
-        fs::write(tmp.path().join("a.txt"), "needle one\nx\ny\nneedle two\n").unwrap();
-        let hits = collect_hits(tmp.path().to_path_buf(), "needle", true);
+        let tmp = TestDir::new();
+        fs::write(tmp.join("a.txt"), "needle one\nx\ny\nneedle two\n").unwrap();
+        let hits = collect_hits(tmp.to_path_buf(), "needle", true);
         let lines: Vec<(usize, String)> = hits
             .iter()
             .filter_map(|h| match h {
@@ -1415,9 +1395,9 @@ mod tests {
 
     #[test]
     fn worker_crlf_line_parity() {
-        let tmp = TmpDir::new("crlf");
-        fs::write(tmp.path().join("a.txt"), "alpha\r\nfound here\r\n").unwrap();
-        let hits = collect_hits(tmp.path().to_path_buf(), "found", true);
+        let tmp = TestDir::new();
+        fs::write(tmp.join("a.txt"), "alpha\r\nfound here\r\n").unwrap();
+        let hits = collect_hits(tmp.to_path_buf(), "found", true);
         let line = hits
             .iter()
             .find_map(|h| match h {
@@ -1433,9 +1413,9 @@ mod tests {
 
     #[test]
     fn worker_case_insensitive_content_preserves_original_text() {
-        let tmp = TmpDir::new("cifold");
-        fs::write(tmp.path().join("a.txt"), "Hello FOO World\n").unwrap();
-        let hits = collect_hits(tmp.path().to_path_buf(), "foo", false);
+        let tmp = TestDir::new();
+        fs::write(tmp.join("a.txt"), "Hello FOO World\n").unwrap();
+        let hits = collect_hits(tmp.to_path_buf(), "foo", false);
         let line = hits
             .iter()
             .find_map(|h| match h {
@@ -1451,11 +1431,11 @@ mod tests {
 
     #[test]
     fn worker_skips_oversized_files() {
-        let tmp = TmpDir::new("oversize");
+        let tmp = TestDir::new();
         let mut big = vec![b'a'; MAX_FILE_BYTES as usize + 1];
         big.extend_from_slice(b"needle");
-        fs::write(tmp.path().join("big.txt"), &big).unwrap();
-        let hits = collect_hits(tmp.path().to_path_buf(), "needle", true);
+        fs::write(tmp.join("big.txt"), &big).unwrap();
+        let hits = collect_hits(tmp.to_path_buf(), "needle", true);
         assert!(
             !hits.iter().any(|h| matches!(h, SearchHit::Line { .. })),
             "oversized file should not be content-scanned"
@@ -1465,16 +1445,16 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn worker_dedups_symlink_into_visited_subtree() {
-        let tmp = TmpDir::new("symdedup");
-        let sub = tmp.path().join("a");
+        let tmp = TestDir::new();
+        let sub = tmp.join("a");
         fs::create_dir(&sub).unwrap();
         fs::write(sub.join("marker.txt"), "x").unwrap();
         // Both `a` and `z` (the symlink → a) are discovered in the same
         // directory batch; whichever canonical path is pushed first claims
         // the visited set and the other is dropped, independent of worker
         // arrival order.
-        std::os::unix::fs::symlink(&sub, tmp.path().join("z")).unwrap();
-        let hits = collect_hits(tmp.path().to_path_buf(), "marker", true);
+        std::os::unix::fs::symlink(&sub, tmp.join("z")).unwrap();
+        let hits = collect_hits(tmp.to_path_buf(), "marker", true);
         let marker_hits = hits
             .iter()
             .filter(|h| matches!(h, SearchHit::File { rel_path, .. } if rel_path.ends_with("marker.txt")))
@@ -1484,17 +1464,17 @@ mod tests {
 
     #[test]
     fn worker_emits_all_name_hits_before_content_hits() {
-        let tmp = TmpDir::new("nameorder");
+        let tmp = TestDir::new();
         // "aaa.txt" matches only by content; "zzz_needle.txt" matches by
         // name. A folder name match with content matches inside covers the
         // Folder case too.
-        fs::write(tmp.path().join("aaa.txt"), "has needle inside\n").unwrap();
-        fs::write(tmp.path().join("zzz_needle.txt"), "nothing here\n").unwrap();
-        let sub = tmp.path().join("needle_dir");
+        fs::write(tmp.join("aaa.txt"), "has needle inside\n").unwrap();
+        fs::write(tmp.join("zzz_needle.txt"), "nothing here\n").unwrap();
+        let sub = tmp.join("needle_dir");
         fs::create_dir(&sub).unwrap();
         fs::write(sub.join("bbb.txt"), "needle again\n").unwrap();
 
-        let hits = collect_hits(tmp.path().to_path_buf(), "needle", true);
+        let hits = collect_hits(tmp.to_path_buf(), "needle", true);
         let kinds: Vec<bool> = hits.iter().map(|h| matches!(h, SearchHit::Line { .. })).collect();
         let first_line = kinds.iter().position(|&is_line| is_line).expect("expected line hits");
         let last_name =
@@ -1509,17 +1489,17 @@ mod tests {
 
     #[test]
     fn worker_respects_depth_cap() {
-        let tmp = TmpDir::new("depth");
+        let tmp = TestDir::new();
         // Build a chain of nested dirs well past MAX_DEPTH. Worker should not
         // stack-overflow nor exceed the cap.
-        let mut p = tmp.path().to_path_buf();
+        let mut p = tmp.to_path_buf();
         for i in 0..(MAX_DEPTH + 10) {
             p.push(format!("d{i}"));
         }
         fs::create_dir_all(&p).unwrap();
         fs::write(p.join("marker.txt"), "x").unwrap();
         // Should complete without panic and without finding the deep marker.
-        let hits = collect_hits(tmp.path().to_path_buf(), "marker", true);
+        let hits = collect_hits(tmp.to_path_buf(), "marker", true);
         let has_marker = hits.iter().any(|h| matches!(h, SearchHit::File { rel_path, .. } if rel_path.ends_with("marker.txt")));
         assert!(!has_marker, "depth cap should have prevented descent to deeper marker");
     }
@@ -1529,14 +1509,14 @@ mod tests {
         // Enough matching files that the walk is still running when the
         // cancel flag flips. The pool must stop pulling directories and the
         // worker thread must exit on its own (Done arrives, channel closes).
-        let tmp = TmpDir::new("parcancel");
+        let tmp = TestDir::new();
         for i in 0..2000 {
-            fs::write(tmp.path().join(format!("f{i:04}.txt")), "needle\n").unwrap();
+            fs::write(tmp.join(format!("f{i:04}.txt")), "needle\n").unwrap();
         }
         let (tx, rx) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let c2 = cancel.clone();
-        let cwd = tmp.path().to_path_buf();
+        let cwd = tmp.to_path_buf();
         let t = std::thread::spawn(move || run_search(cwd, "needle".into(), true, c2, tx, None));
         let mut got_hit = false;
         for msg in rx.iter() {
@@ -1555,20 +1535,20 @@ mod tests {
 
     #[test]
     fn worker_parallel_budget_caps_hits_and_truncates_once() {
-        let tmp = TmpDir::new("parbudget");
+        let tmp = TestDir::new();
         // More matching files than the result budget: every file holds one
         // line hit, so the cap must bind mid-walk across several workers.
         let threads = std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get);
         for i in 0..(MAX_RESULTS + threads + 100) {
-            fs::write(tmp.path().join(format!("f{i:04}.txt")), format!("needle token{i:04}\n")).unwrap();
+            fs::write(tmp.join(format!("f{i:04}.txt")), format!("needle token{i:04}\n")).unwrap();
         }
         let index = Arc::new(OnceLock::new());
-        assert_eq!(indexed_hits(tmp.path(), ".txt", true, Some(&index)).len(), MAX_RESULTS);
+        assert_eq!(indexed_hits(&tmp, ".txt", true, Some(&index)).len(), MAX_RESULTS);
         assert!(index.get().is_none(), "a capped name walk cannot publish a partial listing");
         let slot = Arc::clone(&index);
         let (tx, rx) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
-        let cwd = tmp.path().to_path_buf();
+        let cwd = tmp.to_path_buf();
         let t = std::thread::spawn(move || run_search(cwd, "needle".into(), true, cancel, tx, Some(&slot)));
         let mut hits = 0usize;
         let mut truncations = 0usize;
@@ -1584,7 +1564,7 @@ mod tests {
         assert_eq!(truncations, 1, "Truncated must be sent exactly once");
         let unseen = index.get().unwrap().entries.iter().find(|e| e.filter.get().is_none()).unwrap();
         let id = unseen.path.trim_start_matches('f').trim_end_matches(".txt");
-        let warm = indexed_hits(tmp.path(), &format!("token{id}"), true, Some(&index));
+        let warm = indexed_hits(&tmp, &format!("token{id}"), true, Some(&index));
         assert!(matches!(warm.as_slice(), [SearchHit::Line { rel_path, .. }] if **rel_path == *unseen.path));
     }
 
@@ -1593,14 +1573,14 @@ mod tests {
         // Wider tree than the single-threaded ordering test: every name hit
         // must still precede every content hit on the stream, whatever order
         // the workers finished in.
-        let tmp = TmpDir::new("parorder");
+        let tmp = TestDir::new();
         for i in 0..50 {
-            let dir = tmp.path().join(format!("needle_dir_{i:02}"));
+            let dir = tmp.join(format!("needle_dir_{i:02}"));
             fs::create_dir_all(&dir).unwrap();
             fs::write(dir.join("needle_file.txt"), "nothing\n").unwrap();
             fs::write(dir.join("plain.txt"), "needle here\n").unwrap();
         }
-        let hits = collect_hits(tmp.path().to_path_buf(), "needle", true);
+        let hits = collect_hits(tmp.to_path_buf(), "needle", true);
         assert_eq!(hits.iter().filter(|h| matches!(h, SearchHit::Folder { .. })).count(), 50);
         assert_eq!(hits.iter().filter(|h| matches!(h, SearchHit::File { .. })).count(), 50);
         assert_eq!(hits.iter().filter(|h| matches!(h, SearchHit::Line { .. })).count(), 50);

@@ -13,7 +13,7 @@
 ## What it does
 
 - **Browse and preview.** Expand a directory in place or enter it as the new root. The live preview shows syntax-highlighted text or inline images. Large text files stream on demand. Below 90 columns, the list sits above the preview. Filesystem refreshes preserve selection and reading position.
-- **Review and edit changes.** The browser shows Git status, line counts, tracked deletions, and a separate staged tree. Changed files open in a full-file diff with word highlights and hunk navigation. Comparisons ignore whitespace-only changes. Stage, unstage, or discard a file or hunk. File deletion moves the selected item to the system Trash.
+- **Review and edit changes.** The browser shows Git status, line counts, tracked deletions, and a separate staged tree. Deleted files appear in their parent’s sorted file list. Changed files open in a full-file diff with word highlights and hunk navigation. Comparisons ignore whitespace-only changes. Stage, unstage, or discard a file or hunk. File deletion moves the selected item to the system Trash.
 - **Explore history.** The Git log shows the latest 500 commits and any staged or unstaged changes. Expand a row to browse its files. Select a commit for a combined hunk view or a file for its full read-only diff.
 - **Switch and sync.** The header shows the branch, repository operation, stashes, and upstream counts when applicable. Click the branch to switch or the sync button to pull then push. Auto-fetch requires opt-in per worktree.
 - **Search.** Recursive search streams matching file and directory names before matching lines. Opening a line reveals its location in the preview. Keeping the query preserves highlights within the search root.
@@ -26,7 +26,7 @@ Uppercase letters mean Shift plus the letter. Shortcuts depend on the active vie
 | View | Keys | Action |
 | --- | --- | --- |
 | Browser | `↑` / `↓`, `Right`, `Enter` | Move selection, toggle a directory, or enter it as the root. In the staged tree, either key toggles a directory |
-| Browser | `Left` / `Backspace` | Collapse the parent in the tree or go up a directory from a top-level filesystem entry |
+| Browser | `Left` / `Backspace` | Collapse the parent of a nested entry, including a tracked deletion, or go up a directory from a top-level filesystem entry |
 | Browser | `e`, `o`, `t` | Edit the selected file, open the current directory in the system file manager, or quit and cd here with shell integration |
 | Browser | `q` / `Esc` | Quit. `Esc` clears an active text selection first |
 | Browser | `Ctrl+C`, `Ctrl+L` | Copy selected text via OSC 52, or force a redraw (`Ctrl+L` also works in search and the log) |

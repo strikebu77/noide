@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc;
 
 use crate::git::log::{load_working_files, working_diff, CommitFile, WorkingSide};
 use crate::git::GitFileStatus;
@@ -12,45 +13,30 @@ pub struct StatusRequest {
 
 /// Long-lived status scanner. The spawned thread owns its repository handle
 /// exclusively and reuses it until the discovery cwd changes.
-pub struct StatusWorker;
+pub struct StatusWorker {
+    pub requests: mpsc::Sender<StatusRequest>,
+    pub replies: mpsc::Receiver<GitStatusResult>,
+}
 
 impl StatusWorker {
-    pub fn start(
-        reply_tx: std::sync::mpsc::Sender<GitStatusResult>,
-    ) -> std::sync::mpsc::Sender<StatusRequest> {
-        let (request_tx, request_rx) = std::sync::mpsc::channel::<StatusRequest>();
+    pub fn start() -> Self {
+        let (requests, rx) = mpsc::channel::<StatusRequest>();
+        let (tx, replies) = mpsc::channel();
         std::thread::spawn(move || {
-            let mut repo_cache: Option<(PathBuf, git2::Repository)> = None;
-            for request in request_rx {
-                let rediscover = repo_cache
-                    .as_ref()
-                    .is_none_or(|(discovery_cwd, _)| *discovery_cwd != request.cwd);
-                if rediscover {
-                    match git2::Repository::discover(&request.cwd) {
-                        Ok(repo) => repo_cache = Some((request.cwd.clone(), repo)),
-                        Err(_) => {
-                            if reply_tx
-                                .send(GitStatusResult::empty(request.cwd))
-                                .is_err()
-                            {
-                                break;
-                            }
-                            continue;
-                        }
-                    }
+            let mut cached: Option<(PathBuf, git2::Repository)> = None;
+            for request in rx {
+                if cached.as_ref().is_none_or(|(cwd, _)| *cwd != request.cwd) {
+                    cached = git2::Repository::discover(&request.cwd).ok()
+                        .map(|repo| (request.cwd.clone(), repo));
                 }
-
-                let Some((_, repo)) = repo_cache.as_ref() else {
-                    continue;
+                let result = match &cached {
+                    Some((_, repo)) => scan_status_with_repo(repo, request.cwd, request.include_working),
+                    None => GitStatusResult::empty(request.cwd),
                 };
-                let result =
-                    scan_status_with_repo(repo, request.cwd, request.include_working);
-                if reply_tx.send(result).is_err() {
-                    break;
-                }
+                if tx.send(result).is_err() { break; }
             }
         });
-        request_tx
+        Self { requests, replies }
     }
 }
 
@@ -169,6 +155,7 @@ fn rebase_progress(git_dir: &Path) -> Option<(usize, usize)> {
 /// run on a background thread and be applied on the main thread. Maps are keyed
 /// as the apply step (`App::apply_git_status`) expects: `status_map` by
 /// repo-relative path (raw libgit2 paths), everything else by cwd-relative path.
+#[derive(Default)]
 pub struct GitStatusResult {
     /// The cwd this scan was computed for. `App::try_finish_git_status` drops
     /// the result if the user changed directory while it was in flight — a
@@ -188,7 +175,7 @@ pub struct GitStatusResult {
     /// directories. Paths are normalized without the trailing slash.
     pub untracked_dirs: HashSet<String>,
     pub unstaged_stats: HashMap<String, (usize, usize)>,
-    pub staged_files: Vec<(String, GitFileStatus, Option<(usize, usize)>)>,
+    pub staged_files: Vec<crate::tree::StagedFile>,
     /// Git mode's staged/unstaged pseudo-commit file lists, computed only when
     /// requested (git mode active at scan time). The same two walks produce the
     /// per-file `+N -M` stat maps (see `scan_status_with_repo`), and riding
@@ -198,19 +185,7 @@ pub struct GitStatusResult {
 
 impl GitStatusResult {
     fn empty(cwd: PathBuf) -> Self {
-        GitStatusResult {
-            cwd,
-            git: GitState::default(),
-            rel_prefix: String::new(),
-            cwd_ignored: false,
-            status_map: HashMap::new(),
-            dir_counts: HashMap::new(),
-            ignored_dirs: HashSet::new(),
-            untracked_dirs: HashSet::new(),
-            unstaged_stats: HashMap::new(),
-            staged_files: Vec::new(),
-            working: None,
-        }
+        Self { cwd, ..Default::default() }
     }
 }
 
@@ -224,42 +199,31 @@ fn file_stats(
     working: Option<&[CommitFile]>,
 ) -> HashMap<String, (usize, usize)> {
     let mut stats = HashMap::new();
+    let mut add = |path: &str, added, removed| {
+        if let Some(rel) = path.strip_prefix(prefix) {
+            let counts = stats.entry(rel.to_owned()).or_insert((0, 0));
+            counts.0 += added;
+            counts.1 += removed;
+        }
+    };
     if let Some(files) = working {
         for file in files {
-            if side == WorkingSide::Unstaged && file.status == GitFileStatus::Untracked {
-                continue;
-            }
-            if let Some(path) = file.rel_path.strip_prefix(prefix) {
-                let counts = stats.entry(path.to_owned()).or_insert((0, 0));
-                counts.0 += file.added;
-                counts.1 += file.removed;
+            if side != WorkingSide::Unstaged || file.status != GitFileStatus::Untracked {
+                add(&file.rel_path, file.added, file.removed);
             }
         }
-        return stats;
-    }
-
-    let mut opts = git2::DiffOptions::new();
-    if let Some(dir) = prefix.strip_suffix('/') {
-        opts.disable_pathspec_match(true).pathspec(dir);
-    }
-    if let Ok(diff) = working_diff(repo, side, opts) {
-        let _ = diff.foreach(
-            &mut |_, _| true,
-            None,
-            None,
-            Some(&mut |delta, _, line| {
-                let path = delta.new_file().path().and_then(Path::to_str).unwrap_or("");
-                if let Some(path) = path.strip_prefix(prefix) {
-                    let counts = stats.entry(path.to_owned()).or_insert((0, 0));
-                    match line.origin() {
-                        '+' => counts.0 += 1,
-                        '-' => counts.1 += 1,
-                        _ => {}
-                    }
+    } else {
+        let mut opts = git2::DiffOptions::new();
+        if let Some(dir) = prefix.strip_suffix('/') {
+            opts.disable_pathspec_match(true).pathspec(dir);
+        }
+        if let Ok(diff) = working_diff(repo, side, opts) {
+            super::log::for_each_diff_file(&diff, |path, _, counts| {
+                if let Some((added, removed)) = counts {
+                    add(&path, added, removed);
                 }
-                true
-            }),
-        );
+            });
+        }
     }
     stats
 }
@@ -464,21 +428,21 @@ pub fn scan_status_with_repo(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{TestDir, git};
 
     #[test]
     fn unborn_branch_shows_its_name_before_the_first_commit() {
-        let root = tmp_repo("unborn");
+        let root = TestDir::with_initial_commit();
         git(&root, &["symbolic-ref", "HEAD", "refs/heads/new-project"]);
         let repo = git2::Repository::open(&root).unwrap();
         let state = GitState::from_repo(&repo);
         assert_eq!(state.branch.as_deref(), Some("new-project"));
         assert!(state.ahead_behind.is_none());
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn status_scope_handles_literal_wildcards_in_directory_names() {
-        let root = tmp_repo("literal_scope");
+        let root = TestDir::with_initial_commit();
         for path in ["[id]/a.rs", "[id]/nested/b.rs", "i/other.rs"] {
             write(&root, path, "old\n");
         }
@@ -495,39 +459,11 @@ mod tests {
         assert_eq!(result.staged_files.len(), 1);
         assert_eq!(result.staged_files[0].0, "nested/b.rs");
         assert_eq!(result.staged_files[0].2, Some((1, 1)));
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    fn git(dir: &Path, args: &[&str]) {
-        let out = std::process::Command::new("git")
-            .arg("-C")
-            .arg(dir)
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "git {args:?} failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
     }
 
     fn commit_all(dir: &Path, msg: &str) {
         git(dir, &["add", "-A"]);
-        git(
-            dir,
-            &[
-                "-c",
-                "user.email=t@t",
-                "-c",
-                "user.name=t",
-                "commit",
-                "--allow-empty",
-                "-q",
-                "-m",
-                msg,
-            ],
-        );
+        git(dir, &["commit", "--allow-empty", "-qm", msg]);
     }
 
     fn write(dir: &Path, rel: &str, content: &str) {
@@ -536,48 +472,28 @@ mod tests {
         std::fs::write(p, content).unwrap();
     }
 
-    fn tmp_repo(label: &str) -> PathBuf {
-        let root =
-            std::env::temp_dir().join(format!("noide_status_{}_{}", label, std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
-        git(&root, &["init", "-q"]);
-        commit_all(&root, "init");
-        // libgit2 reports the workdir through resolved symlinks (macOS serves
-        // temp dirs under /private/var while env::temp_dir() says /var), so
-        // the scanned cwd must be canonical or `rel_prefix` silently computes
-        // empty and prefix scoping never engages.
-        std::fs::canonicalize(&root).unwrap()
-    }
-
     fn worker_scan(
-        tx: &std::sync::mpsc::Sender<StatusRequest>,
-        rx: &std::sync::mpsc::Receiver<GitStatusResult>,
+        worker: &StatusWorker,
         cwd: PathBuf,
         include_working: bool,
     ) -> GitStatusResult {
-        tx.send(StatusRequest {
-            cwd,
-            include_working,
-        })
-        .unwrap();
-        rx.recv_timeout(std::time::Duration::from_secs(5))
+        worker.requests.send(StatusRequest { cwd, include_working }).unwrap();
+        worker.replies.recv_timeout(std::time::Duration::from_secs(5))
             .expect("status worker did not reply")
     }
 
     #[test]
     fn status_worker_round_trip_includes_working_payload() {
-        let root = tmp_repo("worker_roundtrip");
+        let root = TestDir::with_initial_commit();
         write(&root, "tracked.txt", "old\n");
         commit_all(&root, "base");
         write(&root, "tracked.txt", "new\n");
         write(&root, "fresh.txt", "fresh\n");
 
-        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
-        let request_tx = StatusWorker::start(reply_tx);
-        let result = worker_scan(&request_tx, &reply_rx, root.clone(), true);
+        let worker = StatusWorker::start();
+        let result = worker_scan(&worker, root.to_path_buf(), true);
 
-        assert_eq!(result.cwd, root);
+        assert_eq!(result.cwd, *root);
         let (_, unstaged) = result
             .working
             .expect("include_working must carry the working lists");
@@ -587,14 +503,12 @@ mod tests {
         assert!(unstaged.iter().any(|f| {
             f.rel_path == "fresh.txt" && f.status == GitFileStatus::Untracked
         }));
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn status_worker_rediscovers_when_cwd_changes() {
-        let first = tmp_repo("worker_first");
-        let second = tmp_repo("worker_second");
+        let first = TestDir::with_initial_commit();
+        let second = TestDir::with_initial_commit();
         write(&first, "first.txt", "old\n");
         commit_all(&first, "base");
         write(&first, "first.txt", "new\n");
@@ -602,63 +516,51 @@ mod tests {
         commit_all(&second, "base");
         write(&second, "second.txt", "new\n");
 
-        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
-        let request_tx = StatusWorker::start(reply_tx);
-        let first_result = worker_scan(&request_tx, &reply_rx, first.clone(), false);
-        let second_result = worker_scan(&request_tx, &reply_rx, second.clone(), false);
+        let worker = StatusWorker::start();
+        let first_result = worker_scan(&worker, first.to_path_buf(), false);
+        let second_result = worker_scan(&worker, second.to_path_buf(), false);
 
-        assert_eq!(first_result.git.repo_root.as_deref(), Some(first.as_path()));
+        assert_eq!(first_result.git.repo_root.as_deref(), Some(&*first));
         assert!(first_result.status_map.contains_key("first.txt"));
         assert!(!first_result.status_map.contains_key("second.txt"));
-        assert_eq!(second_result.git.repo_root.as_deref(), Some(second.as_path()));
+        assert_eq!(second_result.git.repo_root.as_deref(), Some(&*second));
         assert!(second_result.status_map.contains_key("second.txt"));
         assert!(!second_result.status_map.contains_key("first.txt"));
 
-        let _ = std::fs::remove_dir_all(&first);
-        let _ = std::fs::remove_dir_all(&second);
     }
 
     #[test]
     fn status_worker_survives_non_repo_request() {
-        let non_repo = std::env::temp_dir().join(format!(
-            "noide_status_worker_non_repo_{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&non_repo);
-        std::fs::create_dir_all(&non_repo).unwrap();
-
-        let valid = tmp_repo("worker_after_non_repo");
+        let non_repo = TestDir::new();
+        let valid = TestDir::with_initial_commit();
         write(&valid, "changed.txt", "old\n");
         commit_all(&valid, "base");
         write(&valid, "changed.txt", "new\n");
 
-        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
-        let request_tx = StatusWorker::start(reply_tx);
-        let empty = worker_scan(&request_tx, &reply_rx, non_repo.clone(), false);
-        assert_eq!(empty.cwd, non_repo);
+        let worker = StatusWorker::start();
+        let empty = worker_scan(&worker, non_repo.to_path_buf(), false);
+        assert_eq!(empty.cwd, *non_repo);
         assert!(empty.git.repo_root.is_none());
         assert!(empty.status_map.is_empty());
 
-        let valid_result = worker_scan(&request_tx, &reply_rx, valid.clone(), false);
-        assert_eq!(valid_result.git.repo_root.as_deref(), Some(valid.as_path()));
+        let valid_result = worker_scan(&worker, valid.to_path_buf(), false);
+        assert_eq!(valid_result.git.repo_root.as_deref(), Some(&*valid));
         assert_eq!(
             valid_result.status_map.get("changed.txt"),
             Some(&GitFileStatus::Modified)
         );
 
-        let _ = std::fs::remove_dir_all(&non_repo);
-        let _ = std::fs::remove_dir_all(&valid);
     }
 
     #[test]
     fn collapsed_untracked_directory_is_one_status_entry() {
-        let root = tmp_repo("collapsed_untracked");
+        let root = TestDir::with_initial_commit();
         for i in 0..100 {
             write(&root, &format!("newdir/file{i:03}.txt"), "untracked\n");
         }
 
         let repo = git2::Repository::discover(&root).unwrap();
-        let result = scan_status_with_repo(&repo, root.clone(), false);
+        let result = scan_status_with_repo(&repo, root.to_path_buf(), false);
         let untracked: Vec<&str> = result
             .status_map
             .iter()
@@ -673,20 +575,18 @@ mod tests {
             result.dir_counts.get("newdir").and_then(|c| c.get(&GitFileStatus::Untracked)),
             Some(&1)
         );
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn collapsed_untracked_child_keeps_mixed_directory_summary_counts() {
-        let root = tmp_repo("mixed_untracked");
+        let root = TestDir::with_initial_commit();
         write(&root, "mixed/tracked.txt", "old\n");
         commit_all(&root, "base");
         write(&root, "mixed/tracked.txt", "new\n");
         write(&root, "mixed/newdir/fresh.txt", "fresh\n");
 
         let repo = git2::Repository::discover(&root).unwrap();
-        let result = scan_status_with_repo(&repo, root.clone(), false);
+        let result = scan_status_with_repo(&repo, root.to_path_buf(), false);
         let mixed = result.dir_counts.get("mixed").expect("mixed dir counts");
 
         assert_eq!(mixed.get(&GitFileStatus::Modified), Some(&1));
@@ -698,8 +598,6 @@ mod tests {
                 .and_then(|c| c.get(&GitFileStatus::Untracked)),
             Some(&1)
         );
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// The include_working stat maps must equal the standalone (two-walk)
@@ -708,7 +606,7 @@ mod tests {
     /// deltas); untracked files carry stats on neither.
     #[test]
     fn working_scan_stats_equal_standalone_stats() {
-        let root = tmp_repo("g4");
+        let root = TestDir::with_initial_commit();
 
         write(&root, "a.txt", "l1\nl2\nl3\n");
         write(&root, "d.txt", "d1\nd2\n");
@@ -726,8 +624,8 @@ mod tests {
         git(&root, &["add", "c.txt"]);
 
         let repo = git2::Repository::discover(&root).unwrap();
-        let with_working = scan_status_with_repo(&repo, root.clone(), true);
-        let plain = scan_status_with_repo(&repo, root.clone(), false);
+        let with_working = scan_status_with_repo(&repo, root.to_path_buf(), true);
+        let plain = scan_status_with_repo(&repo, root.to_path_buf(), false);
 
         let derived = with_working.unstaged_stats.clone();
         let standalone: HashMap<String, (usize, usize)> = plain
@@ -773,14 +671,12 @@ mod tests {
                 .iter()
                 .any(|f| f.rel_path == "z.txt" && f.status == GitFileStatus::Deleted)
         );
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// Below the repo root the stat maps must stay scoped to the cwd subtree.
     #[test]
     fn working_scan_stats_respect_prefix_scoping() {
-        let root = tmp_repo("g4scope");
+        let root = TestDir::with_initial_commit();
         write(&root, "sub/e.txt", "e1\ne2\n");
         write(&root, "sub2/f.txt", "f1\nf2\n");
         commit_all(&root, "base");
@@ -812,7 +708,5 @@ mod tests {
             staged_w,
             vec![("g.txt".to_string(), GitFileStatus::Added, Some((3, 0)))]
         );
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -553,21 +553,21 @@ fn draw_diff(f: &mut Frame, inner: Rect, preview_area: Rect, app: &mut App) {
                 Some(added_bg),
                 added_emph_bg,
                 Style::default().fg(C_GIT_ADD).bg(added_bg),
-                seg.and_then(|s| dl.new_lineno.and_then(|n| s.hl_new.get(n - 1))),
+                seg.and_then(|s| dl.new_lineno.and_then(|n| s.new.spans.get(n - 1))),
             ),
             DiffLineKind::Removed => (
                 line_num_style.bg(removed_bg),
                 Some(removed_bg),
                 removed_emph_bg,
                 Style::default().fg(C_GIT_DEL).bg(removed_bg),
-                seg.and_then(|s| dl.old_lineno.and_then(|n| s.hl_old.get(n - 1))),
+                seg.and_then(|s| dl.old_lineno.and_then(|n| s.old.spans.get(n - 1))),
             ),
             _ => (
                 line_num_style,
                 None,
                 Color::Reset,
                 preview_style,
-                seg.and_then(|s| dl.new_lineno.and_then(|n| s.hl_new.get(n - 1))),
+                seg.and_then(|s| dl.new_lineno.and_then(|n| s.new.spans.get(n - 1))),
             ),
         };
         if skip == 0 {

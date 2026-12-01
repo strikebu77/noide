@@ -5,7 +5,6 @@ use ratatui::{layout::Rect, widgets::ListState};
 
 use crate::git::diff::DiffLoadResult;
 use crate::git::log::{Commit, CommitFile};
-use crate::git::GitFileStatus;
 use crate::tree::Entry;
 use crate::ui::helpers::{list_row_at_line, max_list_offset, wrapped_scroll_offset};
 
@@ -54,9 +53,8 @@ impl GitRow {
 pub(crate) struct WorkingNode {
     pub(crate) files: Vec<CommitFile>,
     pub(crate) expanded: bool,
-    /// Sub-directory expansion state, keyed by dir rel_path. Missing = the
-    /// default (expanded, like commit subtrees).
-    pub(crate) dirs_expanded: HashMap<String, bool>,
+    /// Directories start expanded inside both working and committed trees.
+    pub(crate) collapsed_dirs: HashSet<String>,
     pub(crate) added: usize,
     pub(crate) removed: usize,
 }
@@ -70,18 +68,16 @@ impl WorkingNode {
         }
         let added = files.iter().map(|f| f.added).sum();
         let removed = files.iter().map(|f| f.removed).sum();
-        let (expanded, dirs_expanded) = match prev {
-            Some(w) => (w.expanded, w.dirs_expanded),
-            None => (false, HashMap::new()),
-        };
-        Some(WorkingNode {
-            files,
-            expanded,
-            dirs_expanded,
-            added,
-            removed,
-        })
+        Some(Self { files, added, removed, ..prev.unwrap_or_default() })
     }
+}
+
+#[derive(Default)]
+pub(crate) struct CommitView {
+    pub(crate) files: Option<Vec<CommitFile>>,
+    pub(crate) expanded: bool,
+    pub(crate) message_expanded: bool,
+    collapsed_dirs: HashSet<String>,
 }
 
 /// A selection target stable across a rows rebuild. A working node appearing
@@ -105,34 +101,23 @@ pub(crate) struct GitModeState {
     pub(crate) staged: Option<WorkingNode>,
     pub(crate) unstaged: Option<WorkingNode>,
     pub(crate) commits: Vec<Commit>,
-    /// Cached per-commit file lists keyed by commit index.
-    pub(crate) files_cache: Vec<Option<Vec<CommitFile>>>,
-    /// Whether each commit's subtree is expanded.
-    pub(crate) expanded: Vec<bool>,
+    /// Immutable file lists and expansion choices follow commits across reloads.
+    pub(crate) views: HashMap<git2::Oid, CommitView>,
     /// OIDs with a requested file-list expansion that has not completed.
     /// OID keys survive unrelated row rebuilds and commit-index remaps.
     files_loading: HashSet<git2::Oid>,
     /// File-list loads waiting for the event loop to spawn them after a draw.
     pending_file_loads: VecDeque<git2::Oid>,
     /// At most one file-list worker is in flight; further requests queue.
-    file_load_inflight: Option<git2::Oid>,
-    file_load_rx: Option<Receiver<CommitFilesLoadResult>>,
+    file_load_rx: Option<(git2::Oid, Receiver<CommitFilesLoadResult>)>,
     /// Working-header combined preview waiting to spawn (Some = staged side).
     /// The request remains set while its worker is in flight so completion can
     /// be checked against the current intent.
     working_preview_requested: Option<bool>,
     /// At most one mutable working-preview worker is in flight. A replacement
     /// request replaces intent while the old receiver holds the worker slot.
-    working_preview_inflight: bool,
-    working_preview_rx: Option<Receiver<WorkingPreviewLoadResult>>,
+    working_preview_rx: Option<(u64, Receiver<WorkingPreviewLoadResult>)>,
     working_preview_generation: u64,
-    working_preview_worker_generation: u64,
-    /// Sub-directory expansion state inside an expanded commit, keyed by
-    /// (commit_idx, dir_rel_path). Directories start expanded.
-    pub(crate) dirs_expanded: std::collections::HashMap<(usize, String), bool>,
-    /// Commits whose full message is expanded in the inner header. Default
-    /// (absent) means collapsed — only the first few wrapped rows are shown.
-    pub(crate) expanded_messages: HashSet<usize>,
     pub(crate) rows: Vec<GitRow>,
     /// Selection moved since the preview was last rebuilt. The event loop
     /// flushes this once before each draw, so a burst of queued key repeats
@@ -149,9 +134,6 @@ pub(crate) struct GitModeState {
     /// the current commit's message fits without collapsing. Used by the
     /// mouse handler for click hit-testing.
     pub(crate) header_button_rect: Option<Rect>,
-    /// True while the commit log or any expanded commit's file list is loading.
-    /// The git-mode header uses this aggregate for its existing spinner.
-    pub(crate) loading: bool,
     /// Receiver for the initial commit-list load.
     pub(crate) load_rx: Option<Receiver<Vec<Commit>>>,
     pub(crate) pending_spawn: bool,
@@ -191,7 +173,6 @@ impl GitModeState {
         self.pending_spawn = false;
         let (tx, rx) = mpsc::channel();
         self.load_rx = Some(rx);
-        self.update_loading();
         tx
     }
 
@@ -206,8 +187,6 @@ impl GitModeState {
                 Ok(commits) => {
                     if self.commits.is_empty() {
                         self.commits = commits;
-                        self.expanded = vec![false; self.commits.len()];
-                        self.files_cache = vec![None; self.commits.len()];
                         self.rebuild_rows();
                         // Initial focus on the first real commit, not the
                         // uncommitted-changes nodes that may sit above it.
@@ -217,14 +196,12 @@ impl GitModeState {
                         self.remap_after_reload(commits);
                     }
                     self.load_rx = None;
-                    self.update_loading();
                     return true;
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.load_rx = None;
                     self.preview_dirty = true;
-                    self.update_loading();
                     return true;
                 }
             }
@@ -238,7 +215,7 @@ impl GitModeState {
     pub(crate) fn begin_file_load(
         &mut self,
     ) -> Option<(git2::Oid, Sender<CommitFilesLoadResult>)> {
-        if self.file_load_inflight.is_some() {
+        if self.file_load_rx.is_some() {
             return None;
         }
         while let Some(oid) = self.pending_file_loads.pop_front() {
@@ -246,8 +223,7 @@ impl GitModeState {
                 continue;
             }
             let (tx, rx) = mpsc::channel();
-            self.file_load_inflight = Some(oid);
-            self.file_load_rx = Some(rx);
+            self.file_load_rx = Some((oid, rx));
             return Some((oid, tx));
         }
         None
@@ -258,7 +234,6 @@ impl GitModeState {
     pub(crate) fn cancel_file_load(&mut self, oid: git2::Oid) {
         self.files_loading.remove(&oid);
         self.pending_file_loads.retain(|pending| *pending != oid);
-        self.update_loading();
     }
 
     /// Replace any queued or in-flight combined working diff with a request for
@@ -267,36 +242,26 @@ impl GitModeState {
     pub(crate) fn request_working_preview(&mut self, staged: bool) {
         self.working_preview_generation = self.working_preview_generation.wrapping_add(1);
         self.working_preview_requested = Some(staged);
-        self.update_loading();
     }
 
     pub(crate) fn begin_working_preview(
         &mut self,
     ) -> Option<(bool, u64, Sender<WorkingPreviewLoadResult>)> {
-        if self.working_preview_inflight {
+        if self.working_preview_rx.is_some() {
             return None;
         }
         let staged = self.working_preview_requested?;
         let generation = self.working_preview_generation;
         let (tx, rx) = mpsc::channel();
-        self.working_preview_inflight = true;
-        self.working_preview_worker_generation = generation;
-        self.working_preview_rx = Some(rx);
-        self.update_loading();
+        self.working_preview_rx = Some((generation, rx));
         Some((staged, generation, tx))
     }
 
     /// Cancel intent; the generation gate rejects the eventual worker result.
     /// Retaining its receiver prevents another job starting before completion.
     pub(crate) fn cancel_working_preview(&mut self) {
-        if self.working_preview_requested.is_some()
-            || self.working_preview_inflight
-            || self.working_preview_rx.is_some()
-        {
-            self.working_preview_generation = self.working_preview_generation.wrapping_add(1);
-        }
+        self.working_preview_generation = self.working_preview_generation.wrapping_add(1);
         self.working_preview_requested = None;
-        self.update_loading();
     }
 
     /// Cancel when selection no longer names the requested side's header.
@@ -316,40 +281,24 @@ impl GitModeState {
     /// still-selected side's header is accepted; every other delivery is
     /// consumed without exposing its result to App.
     pub(crate) fn try_finish_working_preview(&mut self) -> WorkingPreviewPoll {
-        let Some(rx) = &self.working_preview_rx else {
+        let Some((started, rx)) = &self.working_preview_rx else {
             return WorkingPreviewPoll::Pending;
         };
-        match rx.try_recv() {
-            Ok((generation, staged, result)) => {
-                self.working_preview_rx = None;
-                self.working_preview_inflight = false;
-                let accept = generation == self.working_preview_generation
-                    && self.working_preview_requested == Some(staged)
-                    && matches!(
-                        self.current_row(),
-                        Some(GitRow::Working { staged: selected }) if *selected == staged
-                    );
-                if generation == self.working_preview_generation {
-                    self.working_preview_requested = None;
-                }
-                self.update_loading();
-                if accept {
-                    WorkingPreviewPoll::Ready(result)
-                } else {
-                    WorkingPreviewPoll::Discarded
-                }
-            }
-            Err(mpsc::TryRecvError::Empty) => WorkingPreviewPoll::Pending,
-            Err(mpsc::TryRecvError::Disconnected) => {
-                self.working_preview_rx = None;
-                self.working_preview_inflight = false;
-                if self.working_preview_worker_generation == self.working_preview_generation {
-                    self.working_preview_requested = None;
-                }
-                self.update_loading();
-                WorkingPreviewPoll::Discarded
+        let (generation, delivery) = match rx.try_recv() {
+            Ok((generation, side, result)) => (generation, Some((side, result))),
+            Err(mpsc::TryRecvError::Empty) => return WorkingPreviewPoll::Pending,
+            Err(mpsc::TryRecvError::Disconnected) => (*started, None),
+        };
+        self.working_preview_rx = None;
+        if generation == self.working_preview_generation {
+            let requested = self.working_preview_requested.take();
+            if let Some((side, result)) = delivery && requested == Some(side)
+                && matches!(self.current_row(), Some(GitRow::Working { staged }) if *staged == side)
+            {
+                return WorkingPreviewPoll::Ready(result);
             }
         }
+        WorkingPreviewPoll::Discarded
     }
 
     #[cfg(test)]
@@ -358,121 +307,43 @@ impl GitModeState {
     }
 
     fn try_finish_file_load(&mut self) -> bool {
-        let Some(rx) = &self.file_load_rx else {
-            return false;
+        let Some((started, rx)) = &self.file_load_rx else { return false };
+        let oid = *started;
+        let files = match rx.try_recv() {
+            Ok((id, files)) if id == oid => Some(files),
+            Ok(_) | Err(mpsc::TryRecvError::Disconnected) => None,
+            Err(mpsc::TryRecvError::Empty) => return false,
         };
-        match rx.try_recv() {
-            Ok((oid, files)) => {
-                self.file_load_rx = None;
-                self.file_load_inflight = None;
-                let was_loading = self.files_loading.remove(&oid);
-                self.pending_file_loads.retain(|pending| *pending != oid);
-                let ci = self.commits.iter().position(|commit| commit.oid == oid);
-                let accept = was_loading
-                    && ci.is_some_and(|ci| {
-                        self.expanded.get(ci).copied().unwrap_or(false)
-                            && self
-                                .files_cache
-                                .get(ci)
-                                .is_some_and(|slot| slot.is_none())
-                    });
-                if accept {
-                    let selection = self.selection_identity();
-                    let ci = ci.unwrap();
-                    self.files_cache[ci] = Some(files);
-                    self.rebuild_rows();
-                    self.reselect(selection);
-                }
-                self.update_loading();
-                true
-            }
-            Err(mpsc::TryRecvError::Empty) => false,
-            Err(mpsc::TryRecvError::Disconnected) => {
-                if let Some(oid) = self.file_load_inflight.take() {
-                    self.files_loading.remove(&oid);
-                }
-                self.file_load_rx = None;
-                self.update_loading();
-                true
-            }
+        self.file_load_rx = None;
+        let requested = self.files_loading.remove(&oid);
+        if files.is_some() {
+            self.pending_file_loads.retain(|pending| *pending != oid);
         }
+        if requested
+            && let Some(files) = files
+            && self.views.get(&oid).is_some_and(|v| v.expanded && v.files.is_none())
+        {
+            let selection = self.selection_identity();
+            self.views.get_mut(&oid).unwrap().files = Some(files);
+            self.rebuild_rows();
+            self.reselect(selection);
+        }
+        true
     }
 
-    fn update_loading(&mut self) {
-        self.loading = self.load_rx.is_some()
-            || !self.files_loading.is_empty()
-            || self.working_preview_requested.is_some();
+    pub(crate) fn loading(&self) -> bool {
+        self.load_rx.is_some() || !self.files_loading.is_empty() || self.working_preview_requested.is_some()
     }
 
-    /// Replace the commit list with a freshly loaded one, carrying over all
-    /// per-commit state from commits that still exist (matched by OID —
-    /// indexes shift when new commits arrive at the top, or vanish after a
-    /// rebase/amend). Selection is restored by identity (commit OID + file
-    /// rel_path); the preview is left untouched when the selected identity
-    /// survives — its content is keyed by OID and commits are immutable.
-    fn remap_after_reload(&mut self, new_commits: Vec<Commit>) {
-        // Captured against the OLD commit list; resolved against the new one
-        // after the rebuild. Covers the working node too, which is untouched
-        // by a commit reload but whose row indexes shift with the new commits.
-        let sel_identity = self.selection_identity();
-
-        let old_index_by_oid: HashMap<git2::Oid, usize> = self
-            .commits
-            .iter()
-            .enumerate()
-            .map(|(i, c)| (c.oid, i))
-            .collect();
-
-        let mut old_files = std::mem::take(&mut self.files_cache);
-        let old_expanded = std::mem::take(&mut self.expanded);
-        let old_dirs = std::mem::take(&mut self.dirs_expanded);
-        let old_msgs = std::mem::take(&mut self.expanded_messages);
-
-        let mut old_to_new: HashMap<usize, usize> = HashMap::new();
-        self.expanded = Vec::with_capacity(new_commits.len());
-        self.files_cache = Vec::with_capacity(new_commits.len());
-        for (ni, c) in new_commits.iter().enumerate() {
-            match old_index_by_oid.get(&c.oid) {
-                Some(&oi) => {
-                    old_to_new.insert(oi, ni);
-                    self.expanded.push(old_expanded.get(oi).copied().unwrap_or(false));
-                    self.files_cache
-                        .push(old_files.get_mut(oi).and_then(Option::take));
-                }
-                None => {
-                    self.expanded.push(false);
-                    self.files_cache.push(None);
-                }
-            }
-        }
-        // File-list loads are keyed by immutable OID, not the old commit index.
-        // Keep only loads whose commit survived and remains expanded; canceling
-        // stale intent rejects delivery. The receiver still holds the worker
-        // slot until completion, including after an amend/rebase.
-        let expanded_oids: HashSet<git2::Oid> = new_commits
-            .iter()
-            .zip(&self.expanded)
-            .filter_map(|(commit, expanded)| (*expanded).then_some(commit.oid))
-            .collect();
-        self.files_loading
-            .retain(|oid| expanded_oids.contains(oid));
-        self.pending_file_loads
-            .retain(|oid| expanded_oids.contains(oid));
-        self.update_loading();
-        self.dirs_expanded = old_dirs
-            .into_iter()
-            .filter_map(|((oi, path), v)| old_to_new.get(&oi).map(|&ni| ((ni, path), v)))
-            .collect();
-        self.expanded_messages = old_msgs
-            .into_iter()
-            .filter_map(|oi| old_to_new.get(&oi).copied())
-            .collect();
-        self.commits = new_commits;
+    fn remap_after_reload(&mut self, commits: Vec<Commit>) {
+        let selection = self.selection_identity();
+        let live: HashSet<_> = commits.iter().map(|commit| commit.oid).collect();
+        self.views.retain(|oid, _| live.contains(oid));
+        self.files_loading.retain(|oid| self.views.get(oid).is_some_and(|v| v.expanded));
+        self.pending_file_loads.retain(|oid| self.files_loading.contains(oid));
+        self.commits = commits;
         self.rebuild_rows();
-        // Selected commit gone (rebase/amend) → reselect falls back to the top
-        // and flags a preview rebuild; a surviving identity keeps its place,
-        // and its OID-keyed preview needs no invalidation (commits immutable).
-        self.reselect(sel_identity);
+        self.reselect(selection);
     }
 
     /// Rebuild the visible rows list from the working nodes + commits +
@@ -485,7 +356,7 @@ impl GitModeState {
             if let Some(w) = self.working_node(staged) {
                 rows.push(GitRow::Working { staged });
                 if w.expanded {
-                    for e in build_working_entries(&w.files, &w.dirs_expanded) {
+                    for e in build_entry_tree(&w.files, |dir| !w.collapsed_dirs.contains(dir)) {
                         rows.push(GitRow::WorkingFile { staged, entry: e });
                     }
                 }
@@ -493,11 +364,9 @@ impl GitModeState {
         }
         for ci in 0..self.commits.len() {
             rows.push(GitRow::Commit { ci });
-            if self.expanded.get(ci).copied().unwrap_or(false) {
-                if let Some(Some(files)) = self.files_cache.get(ci) {
-                    for e in build_commit_entries(ci, files, &self.dirs_expanded) {
-                        rows.push(GitRow::File { ci, entry: e });
-                    }
+            if let Some(view) = self.commit_view(ci) && view.expanded && let Some(files) = &view.files {
+                for entry in build_entry_tree(files, |dir| !view.collapsed_dirs.contains(dir)) {
+                    rows.push(GitRow::File { ci, entry });
                 }
             }
         }
@@ -543,25 +412,31 @@ impl GitModeState {
             .position(|r| matches!(r, GitRow::Working { staged: s } if *s == staged))
     }
 
+    pub(crate) fn commit_view(&self, ci: usize) -> Option<&CommitView> {
+        self.views.get(&self.commits.get(ci)?.oid)
+    }
+
     pub(crate) fn is_header_expanded(&self, ci: usize) -> bool {
-        self.expanded_messages.contains(&ci)
+        self.commit_view(ci).is_some_and(|v| v.message_expanded)
     }
 
     pub(crate) fn toggle_header_expanded(&mut self, ci: usize) {
-        if !self.expanded_messages.insert(ci) {
-            self.expanded_messages.remove(&ci);
-        }
+        let view = self.views.entry(self.commits[ci].oid).or_default();
+        view.message_expanded = !view.message_expanded;
     }
 
     pub(crate) fn move_selection(&mut self, delta: isize) {
-        if self.rows.is_empty() {
-            return;
+        let next = self.state.selected().unwrap_or(0).saturating_add_signed(delta);
+        self.select_row(next.min(self.rows.len().saturating_sub(1)));
+    }
+
+    pub(crate) fn select_row(&mut self, index: usize) {
+        self.wheel_selection = None;
+        if index < self.rows.len() {
+            self.preview_dirty |= self.state.selected() != Some(index);
+            self.state.select(Some(index));
+            self.cancel_working_preview_if_selection_stale();
         }
-        let cur = self.state.selected().unwrap_or(0) as isize;
-        let total = self.rows.len() as isize;
-        let new = (cur + delta).clamp(0, total - 1) as usize;
-        self.state.select(Some(new));
-        self.cancel_working_preview_if_selection_stale();
     }
 
     /// Rendered height, in terminal rows, of the list item at index `i`.
@@ -573,7 +448,7 @@ impl GitModeState {
         match self.rows.get(i) {
             Some(GitRow::Commit { .. }) | Some(GitRow::Working { .. }) => 2,
             Some(GitRow::File { entry, .. } | GitRow::WorkingFile { entry, .. }) =>
-                crate::ui::git_mode::render_file_row(entry, false, self.list_rect.width as usize)
+                crate::ui::helpers::render_entry_item(entry, false, self.list_rect.width as usize, crate::ui::helpers::EntryView::GitLog)
                     .height().min(u16::MAX as usize) as u16,
             _ => 1,
         }
@@ -639,16 +514,24 @@ impl GitModeState {
                 }
             }
             GitRow::Commit { ci } => self.toggle_commit(*ci),
-            GitRow::WorkingFile { staged, entry } if entry.is_dir => {
+            GitRow::WorkingFile { entry, .. } | GitRow::File { entry, .. } if entry.is_dir => {
                 let path = entry.rel_path.clone();
-                let expanded = !entry.expanded;
-                if let Some(node) = self.working_node_mut(*staged) {
-                    node.dirs_expanded.insert(path, expanded);
+                let collapse = entry.expanded;
+                let collapsed = match row {
+                    GitRow::WorkingFile { staged, .. } => {
+                        let Some(node) = self.working_node_mut(*staged) else { return };
+                        &mut node.collapsed_dirs
+                    }
+                    GitRow::File { ci, .. } => {
+                        &mut self.views.entry(self.commits[*ci].oid).or_default().collapsed_dirs
+                    }
+                    _ => unreachable!(),
+                };
+                if collapse {
+                    collapsed.insert(path);
+                } else {
+                    collapsed.remove(&path);
                 }
-            }
-            GitRow::File { ci, entry } if entry.is_dir => {
-                self.dirs_expanded
-                    .insert((*ci, entry.rel_path.clone()), !entry.expanded);
             }
             _ => return,
         }
@@ -657,15 +540,13 @@ impl GitModeState {
 
     fn toggle_commit(&mut self, ci: usize) {
         let oid = self.commits[ci].oid;
-        self.expanded[ci] = !self.expanded[ci];
-        if !self.expanded[ci] {
+        let view = self.views.entry(oid).or_default();
+        view.expanded = !view.expanded;
+        if !view.expanded {
             self.cancel_file_load(oid);
-        } else if self.files_cache.get(ci).is_none_or(Option::is_none)
-            && self.files_loading.insert(oid)
-        {
+        } else if view.files.is_none() && self.files_loading.insert(oid) {
             // The event loop starts the worker after the loading frame is drawn.
             self.pending_file_loads.push_back(oid);
-            self.update_loading();
         }
     }
 
@@ -762,51 +643,15 @@ impl GitModeState {
 
 }
 
-/// Flatten a changed-file list into the `(rel_path, status, stat)` triples the
-/// staged-tree builder consumes.
-fn flatten_files(files: &[CommitFile]) -> Vec<(String, GitFileStatus, Option<(usize, usize)>)> {
-    files
-        .iter()
-        .map(|f| (f.rel_path.clone(), f.status, Some((f.added, f.removed))))
-        .collect()
-}
-
-/// Build the depth-1+ entry tree from a flat changed-file list, expanding each
-/// directory when `dir_expanded(rel_path)` is true. Shared by the commit and
-/// working-tree trees, which differ only in how they key expansion state.
-fn build_entry_tree(
-    flat: &[(String, GitFileStatus, Option<(usize, usize)>)],
-    dir_expanded: impl Fn(&str) -> bool,
-) -> Vec<Entry> {
-    crate::tree::build_changed_tree(flat, 1, dir_expanded)
-}
-
-/// Build the hierarchical entry list for one commit's file list, honouring
-/// per-commit directory-expansion state.
-fn build_commit_entries(
-    ci: usize,
-    files: &[CommitFile],
-    dirs_expanded: &std::collections::HashMap<(usize, String), bool>,
-) -> Vec<Entry> {
-    let flat = flatten_files(files);
-    build_entry_tree(&flat, |rel| {
-        dirs_expanded.get(&(ci, rel.to_owned())).copied().unwrap_or(true)
-    })
-}
-
-/// Build the hierarchical entry list for the working node's file list,
-/// honouring its (path-keyed) directory-expansion state.
-fn build_working_entries(
-    files: &[CommitFile],
-    dirs_expanded: &std::collections::HashMap<String, bool>,
-) -> Vec<Entry> {
-    let flat = flatten_files(files);
-    build_entry_tree(&flat, |rel| dirs_expanded.get(rel).copied().unwrap_or(true))
+fn build_entry_tree(files: &[CommitFile], expanded: impl Fn(&str) -> bool) -> Vec<Entry> {
+    let files = files.iter().map(|f| (f.rel_path.as_str(), f.status, Some((f.added, f.removed))));
+    crate::tree::build_changed_tree(files, "", 1, expanded)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::git::GitFileStatus;
     use crate::git::diff::placeholder_diff_result;
 
     fn oid(byte: u8) -> git2::Oid {
@@ -828,8 +673,6 @@ mod tests {
     fn state_with_commits(oids: &[git2::Oid]) -> GitModeState {
         let mut state = GitModeState {
             commits: oids.iter().copied().map(commit).collect(),
-            expanded: vec![false; oids.len()],
-            files_cache: vec![None; oids.len()],
             ..GitModeState::default()
         };
         state.rebuild_rows();
@@ -852,20 +695,20 @@ mod tests {
         let mut state = state_with_commits(&[target]);
         state.toggle_selected(); // expand
         state.rebuild_rows(); // unrelated rebuild must not lose loading state
-        assert!(state.loading);
+        assert!(state.loading());
         assert!(state.files_loading.contains(&target));
 
         let (started_oid, tx) = state.begin_file_load().unwrap();
         assert_eq!(started_oid, target);
         state.toggle_selected(); // collapse while worker is in flight
 
-        assert!(!state.loading, "collapse must clear the visible loading marker");
+        assert!(!state.loading(), "collapse must clear the visible loading marker");
         assert!(!state.files_loading.contains(&target));
         assert!(state.begin_file_load().is_none());
         tx.send((target, vec![file("stale.rs")])).unwrap();
         assert!(state.try_finish_file_load());
         assert!(state.file_load_rx.is_none());
-        assert!(state.files_cache[0].is_none());
+        assert!(state.commit_view(0).is_none_or(|v| v.files.is_none()));
     }
 
     #[test]
@@ -878,14 +721,14 @@ mod tests {
 
         state.remap_after_reload(vec![commit(survivor)]);
 
-        assert!(!state.loading);
+        assert!(!state.loading());
         assert!(!state.files_loading.contains(&vanished));
         assert!(state.begin_file_load().is_none());
         tx.send((vanished, vec![file("stale.rs")])).unwrap();
         assert!(state.try_finish_file_load());
         assert!(state.file_load_rx.is_none());
         assert_eq!(state.commits[0].oid, survivor);
-        assert!(state.files_cache[0].is_none());
+        assert!(state.commit_view(0).is_none_or(|v| v.files.is_none()));
     }
 
     #[test]
@@ -899,7 +742,7 @@ mod tests {
         assert!(state.begin_file_load().is_none());
         first.send((oid(1), vec![file("stale")])).unwrap();
         state.try_finish_file_load();
-        assert!(state.files_cache[0].is_none());
+        assert!(state.commit_view(0).is_none_or(|v| v.files.is_none()));
         assert_eq!(state.begin_file_load().unwrap().0, oid(2));
 
         state.rows = vec![GitRow::Working { staged: true }];

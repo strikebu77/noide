@@ -23,7 +23,7 @@ pub(crate) fn draw_search(f: &mut Frame, area: Rect, app: &mut App) {
 
     draw_header(f, header, app);
     draw_results(f, content, app);
-    draw_footer(f, footer, app);
+    draw_footer(f, footer);
 }
 
 fn draw_header(f: &mut Frame, header: Rect, app: &mut App) {
@@ -105,31 +105,11 @@ fn put_right(f: &mut Frame, text: &str, y: u16, right: u16, x_min: u16, style: S
     }
 }
 
-fn draw_footer(f: &mut Frame, footer: Rect, _app: &App) {
-    render_hline(f, Rect { height: 1, ..footer });
-    let y = footer.y + 1;
-    let right = footer.right();
-
-    let key_s = Style::default().fg(C_FG);
-    let desc_s = Style::default().fg(C_FG_DIM);
-
-    let hints: &[(&str, &str)] = &[
-        ("\u{2191}\u{2193}", " navigate"),
-        ("\u{23ce}", " open"),
-        ("\u{2192}", " open+keep"),
-        ("PgUp/PgDn", " page"),
-        ("Tab", " match case"),
-        ("Esc", " close"),
-    ];
-
-    let mut x = footer.x + 1;
-    for (i, (k, d)) in hints.iter().enumerate() {
-        if i > 0 {
-            x += 2;
-        }
-        x = put_str(f, x, y, right, k, key_s);
-        x = put_str(f, x, y, right, d, desc_s);
-    }
+fn draw_footer(f: &mut Frame, footer: Rect) {
+    super::helpers::render_footer(f, footer, [
+        ("↑↓", "navigate"), ("⏎", "open"), ("→", "open+keep"),
+        ("PgUp/PgDn", "page"), ("Tab", "match case"), ("Esc", "close"),
+    ]);
 }
 
 fn draw_results(f: &mut Frame, area: Rect, app: &mut App) {

@@ -137,6 +137,7 @@ pub(crate) enum PaneImg {
 
 /// Image-preview state owned by App (`app.img`), including the terminal picker
 /// and the decoded-image MRU cache.
+#[derive(Default)]
 pub(crate) struct ImgState {
     pub(crate) picker: Option<Picker>,
     /// MRU cache of decoded (and bound-downscaled) images keyed by
@@ -149,7 +150,7 @@ pub(crate) struct ImgState {
     /// event loop responsive.
     decode_job: Option<DecodeJob>,
     render_job: Option<RenderJob>,
-    next_job_id: u64,
+    last_job_id: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -205,14 +206,9 @@ pub(crate) struct DecodeResult {
 }
 
 impl ImgState {
-    pub(crate) fn new() -> Self {
-        Self {
-            picker: None,
-            cache: Vec::new(),
-            decode_job: None,
-            render_job: None,
-            next_job_id: 1,
-        }
+    fn next_job_id(&mut self) -> u64 {
+        self.last_job_id = self.last_job_id.wrapping_add(1).max(1);
+        self.last_job_id
     }
 
     pub(crate) fn caption(&self, dims: (u32, u32)) -> String {
@@ -244,8 +240,7 @@ impl ImgState {
             return DecodeStart::Busy;
         }
 
-        let id = self.next_job_id;
-        self.next_job_id = self.next_job_id.wrapping_add(1).max(1);
+        let id = self.next_job_id();
         let (tx, rx) = mpsc::channel();
         if std::thread::Builder::new()
             .name("noide-image-decode".to_string())
@@ -313,8 +308,7 @@ impl ImgState {
         if self.work_running() || size.width == 0 || size.height == 0 {
             return Ok(None);
         }
-        let id = self.next_job_id;
-        self.next_job_id = self.next_job_id.wrapping_add(1).max(1);
+        let id = self.next_job_id();
         let picker = self.picker.get_or_insert_with(Picker::halfblocks).clone();
         let (tx, rx) = mpsc::channel();
         std::thread::Builder::new()
@@ -662,7 +656,7 @@ mod tests {
     fn decode_worker_roundtrip_cache_and_limits() {
         use DecodeStart::{Busy, Failed, Ready, Started};
 
-        let mut st = ImgState::new();
+        let mut st = ImgState::default();
 
         // A real 2×1 PNG via the image crate's encoder.
         let mut png: Vec<u8> = Vec::new();
