@@ -9,6 +9,7 @@ use std::{
 
 use crate::git::{run_git_switch, SyncMode, SyncResult};
 use crate::img::terminal::PickerProbe;
+use crate::ui::file_list_columns;
 use crate::watcher::{FsRefresh, Watchers};
 use crate::{advance_hl, draw, input, platform_opener, spawn_detached, App};
 
@@ -153,6 +154,11 @@ pub(crate) fn run(
             resize_debounce.clear();
         }
         if std::mem::take(&mut app.force_full_redraw) {
+            let list_columns = terminal::window_size().ok().and_then(file_list_columns);
+            if list_columns != app.file_list_columns {
+                app.file_list_columns = list_columns;
+                app.sel.invalidate_text();
+            }
             term.swap_buffers();
             term.swap_buffers();
         }
@@ -534,7 +540,6 @@ pub(crate) fn run(
                 let now = Instant::now();
                 if resize_debounce.pending() {
                     if resize_debounce.settled(now) {
-                        resize_debounce.clear();
                         break;
                     }
                     continue;
@@ -555,9 +560,13 @@ pub(crate) fn run(
                 // change enters the same trailing-edge debounce as the
                 // Resize event — no repaint per probed step.
                 if poll_timeout >= Duration::from_millis(50) {
-                    let size = terminal::size()?;
-                    if size != last_size {
+                    let (size, list_columns) = match terminal::window_size() {
+                        Ok(window) => ((window.columns, window.rows), file_list_columns(window)),
+                        Err(_) => (terminal::size()?, None),
+                    };
+                    if size != last_size || list_columns != app.file_list_columns {
                         last_size = size;
+                        app.file_list_columns = list_columns;
                         app.sel.invalidate_text();
                         resize_debounce.observed();
                     }
@@ -566,7 +575,6 @@ pub(crate) fn run(
                 // frame whose deadline has come, flushes to a redraw here.
                 let now = Instant::now();
                 if resize_debounce.settled(now) {
-                    resize_debounce.clear();
                     break;
                 }
                 if mouse_redraw_due.is_some_and(|d| now >= d) {

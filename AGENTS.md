@@ -16,7 +16,7 @@
 
 ## What it does
 
-- **Browse and preview.** Expand a directory in place or enter it as the new root. The live preview shows syntax-highlighted text or inline images. Large text files stream on demand. Below 90 columns, the list sits above the preview. Filesystem refreshes preserve selection and reading position.
+- **Browse and preview.** Expand a directory in place or enter it as the new root. The live preview shows syntax-highlighted text or inline images. Large text files stream on demand. The side-by-side file list is 320 pixels wide, rounded to the nearest terminal column, or 36 columns when pixel dimensions are unavailable. Below 90 columns or when both panes cannot fit side by side, the list sits above the preview. Filesystem refreshes preserve selection and reading position.
 - **Review and edit changes.** Saving a tracked file updates its Git badge, line counts and ancestor summaries. Expanding a folder shows its known badges immediately, including ignored files inside untracked folders. Visible ignore badges follow edits to `.gitignore` while the rest of the tree refreshes. The browser lists staged changes separately and shows tracked deletions in their parent’s sorted file list. Changed files open in a full-file diff with word highlights and hunk navigation. Comparisons ignore whitespace-only changes. Stage, unstage, or discard a file or hunk. The browser diff treats the addition or deletion of an empty file as one hunk. File deletion moves the selected item to the system Trash.
 - **Explore history.** The Git log opens at the latest commit. You can browse the first rows while the rest of the 500-commit page loads in topological order. Each commit fits on one line with its hash and title on the left and its relative time and author on the right. Staged and unstaged rows refresh across the whole worktree, including when you open the log from a subdirectory. Combined diffs use the latest complete file list. An open unstaged file or small combined diff follows saves during a status scan. Expand a row to browse its files. Select a commit for a combined hunk view or a file for its full read-only diff.
 - **Switch and sync.** The header shows the branch, repository operation, stashes, and upstream counts when applicable. It updates when you initialize Git in the open directory or when shared refs change in a linked worktree. Click the branch to switch or the sync button to pull then push. Auto-fetch requires opt-in per worktree.
@@ -34,7 +34,7 @@ Uppercase letters mean Shift plus the letter. Shortcuts depend on the active vie
 | Browser | `e`, `o`, `t` | Edit the selected file, open the current directory in the system file manager, or quit and cd here with shell integration |
 | Browser | `q` / `Esc` | Quit. `Esc` clears an active text selection first |
 | Browser or log preview | Left drag, `Ctrl+C`, `Esc` | Select file or diff text, copy via OSC 52, or clear the selection |
-| Browser, log, search or branch picker | `Ctrl+L` | Force a redraw |
+| Browser, log, search or branch picker | `Ctrl+L` | Force a redraw and reread the terminal dimensions |
 | Any screen | `F` | Dismiss any open dialog and open search. In search, type an uppercase F in the query |
 | Browser | `G` | Browse the worktree’s Git log as it loads, starting at the latest commit |
 | Browser or log | `b`, `f` | Open the branch picker or confirm toggling auto-fetch for this worktree |
