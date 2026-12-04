@@ -348,15 +348,16 @@ fn build_combined_diff<'a>(
         files,
         &mut sides,
         std::time::Instant::now() + COMBINED_DIFF_DEADLINE,
+        std::time::Instant::now,
     )
 }
 
-/// [`build_combined_diff`] with an injectable deadline — tests pass an early
-/// one to exercise the truncation path without slow content.
+/// The clock is injectable so tests can expire the budget between files.
 fn build_combined_diff_deadline<'a>(
     files: impl ExactSizeIterator<Item = (&'a str, GitFileStatus)>,
     sides: &mut impl FnMut(&str) -> (DiffBytes, DiffBytes),
     deadline: std::time::Instant,
+    mut now: impl FnMut() -> std::time::Instant,
 ) -> Option<DiffLoadResult> {
     if files.len() == 0 {
         return None;
@@ -377,7 +378,7 @@ fn build_combined_diff_deadline<'a>(
     let mut retained = 0usize;
     let mut truncated = false;
     for (rel_path, status) in files {
-        if std::time::Instant::now() >= deadline {
+        if now() >= deadline {
             truncated = true;
             break;
         }
@@ -641,6 +642,7 @@ pub(crate) fn relative_time(now: i64, then: i64) -> String {
 mod tests {
     use super::*;
     use crate::test_support::TestDir;
+    use std::time::{Duration, Instant};
 
     fn load_commits(root: &Path, max: usize) -> Vec<Commit> {
         let mut commits = Vec::new();
@@ -762,7 +764,7 @@ mod tests {
         let files: Vec<_> = (0..20).map(|i| (format!("{i}.png"), GitFileStatus::Added)).collect();
         let result = build_combined_diff_deadline(files.iter().map(|(p, s)| (p.as_str(), *s)), &mut |_| (
             DiffBytes::Absent, DiffBytes::Bytes(vec![1; 4 * 1024 * 1024])
-        ), std::time::Instant::now() + std::time::Duration::from_secs(10)).unwrap();
+        ), Instant::now() + Duration::from_secs(10), Instant::now).unwrap();
         assert!(result.retained_bytes() <= 32 * 1024 * 1024);
         assert!(result.view.last().unwrap().spans[0].text().contains("diff truncated"));
         assert!(!result.images.is_empty() && result.images.len() < files.len());
@@ -772,23 +774,13 @@ mod tests {
     #[test]
     fn combined_diff_truncates_when_deadline_already_expired() {
         let files = many_files(200);
-        let start = std::time::Instant::now();
+        let deadline = Instant::now();
         let result = build_combined_diff_deadline(
             files.iter().map(|(p, s)| (p.as_str(), *s)),
-            &mut |_| {
-                (
-                    DiffBytes::Bytes("a\nb\nc\n".into()),
-                    DiffBytes::Bytes("a\nX\nc\n".into()),
-                )
-            },
-            std::time::Instant::now(), // already expired
-        );
-        assert!(
-            start.elapsed() < std::time::Duration::from_secs(2),
-            "expired deadline must skip the per-file diffs, took {:?}",
-            start.elapsed()
-        );
-        let result = result.unwrap();
+            &mut |_| panic!("expired deadline must skip the per-file diffs"),
+            deadline,
+            || deadline,
+        ).unwrap();
         assert_eq!(result.view.len(), 1, "only the notice row should exist");
         assert_eq!(result.view[0].kind, DiffLineKind::FileHeader);
         assert!(result.view[0].spans[0].text().contains("diff truncated"));
@@ -798,22 +790,21 @@ mod tests {
 
     #[test]
     fn combined_diff_truncation_row_is_last_and_completed_files_stay_consistent() {
-        let files = many_files(200);
+        let files = many_files(3);
+        let start = Instant::now();
+        let deadline = start + Duration::from_secs(10);
+        let mut clock = [start, start, deadline].into_iter();
         let result = build_combined_diff_deadline(
             files.iter().map(|(p, s)| (p.as_str(), *s)),
-            &mut |p: &str| {
-                // File 1 completes essentially instantly. File 2 deliberately
-                // crosses the deadline, so the next loop-head check truncates
-                // between complete files regardless of machine load.
-                if p == "f001.txt" {
-                    std::thread::sleep(std::time::Duration::from_millis(50));
-                }
+            &mut |p| {
+                assert_ne!(p, "f002.txt", "the expired budget must skip the next file");
                 (
                     DiffBytes::Bytes("old\n".into()),
                     DiffBytes::Bytes("new\n".into()),
                 )
             },
-            std::time::Instant::now() + std::time::Duration::from_millis(20),
+            deadline,
+            || clock.next().unwrap(),
         )
         .unwrap();
 

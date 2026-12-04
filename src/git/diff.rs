@@ -760,6 +760,10 @@ fn build_text_diff(
         });
     }
 
+    let empty_file_change = old_bytes.is_empty() && new_bytes.is_empty()
+        && old_absent != new_absent
+        && (!old_absent || input.old_oid.is_none())
+        && (!new_absent || !matches!(input.new_side, NewSide::Index(Some(_))));
     let a_path = quote_patch_path("a", rel);
     let b_path = quote_patch_path("b", rel);
     let patch_header = |old_absent, new_absent, old_mode: Option<u32>, new_mode: Option<u32>| {
@@ -771,13 +775,26 @@ fn build_text_diff(
         } else if new_absent {
             header.push_str(&format!("deleted file mode {:o}\n", old_mode.unwrap_or(0o100644)));
         }
-        header.push_str(&format!("--- {old_path}\n+++ {new_path}\n"));
+        // Git applies empty-file creation and removal from the mode header.
+        // With no changed lines there is no unified hunk body.
+        if !empty_file_change {
+            header.push_str(&format!("--- {old_path}\n+++ {new_path}\n"));
+        }
         header
     };
     let forward_header = patch_header(old_absent, new_absent, input.old_mode, input.new_mode);
     // Git versions that lose the mode when reversing a deletion still honor
     // an explicit new-file mode on the inverse patch.
     let reverse_header = patch_header(new_absent, old_absent, input.new_mode, input.old_mode);
+
+    if empty_file_change {
+        let mut rows = DiffRows::default();
+        rows.chrome(DiffLineKind::HunkSpacer, None, None);
+        rows.header(1, true);
+        rows.view.push(placeholder_line(if old_absent { "(empty file added)" } else { "(empty file deleted)" }));
+        rows.finish_hunk(forward_header.into_bytes(), reverse_header.into_bytes());
+        return Some(rows.into_file(&rel.to_string_lossy(), "", ""));
+    }
 
     let mode = DiffMode::Editable { forward_header, reverse_header };
     let rows = DiffRows::build(old_bytes, new_bytes, mode, Instant::now() + DIFF_TIMEOUT)?;
@@ -872,10 +889,7 @@ impl DiffRows {
                     );
                     let reverse_patch =
                         unified_patch(reverse_header, &new, right, &old, left, context_before, after);
-                    rows.chrome(DiffLineKind::HunkButtons, Some(rows.hunks.len()), None);
-                    rows.chrome(DiffLineKind::HunkFooter, None, None);
-                    rows.chrome(DiffLineKind::HunkSpacer, None, None);
-                    rows.hunks.push(HunkPatch { patch, reverse_patch });
+                    rows.finish_hunk(patch, reverse_patch);
                 }
             }
         }
@@ -891,6 +905,13 @@ impl DiffRows {
         // Browser jumps land on the first change. Log jumps land on its header.
         self.hunk_starts.push(self.view.len() + usize::from(editable));
         self.chrome(DiffLineKind::HunkHeader, Some(index), Some(total));
+    }
+
+    fn finish_hunk(&mut self, patch: Vec<u8>, reverse_patch: Vec<u8>) {
+        self.chrome(DiffLineKind::HunkButtons, Some(self.hunks.len()), None);
+        self.chrome(DiffLineKind::HunkFooter, None, None);
+        self.chrome(DiffLineKind::HunkSpacer, None, None);
+        self.hunks.push(HunkPatch { patch, reverse_patch });
     }
 
     fn append_ops(&mut self, old: &[&[u8]], new: &[&[u8]], ops: &[similar::DiffOp], deadline: Instant) {

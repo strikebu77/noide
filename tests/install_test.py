@@ -16,17 +16,46 @@ INSTALLER = Path(__file__).resolve().parents[1] / "install.sh"
 ARCHIVE = "noide-macos-universal.tar.gz"
 
 
+def sign_manifest(release, private_key):
+    manifest = release / f"{ARCHIVE}.sha256"
+    subprocess.run(["openssl", "dgst", "-sha256", "-sign", str(private_key),
+                    "-out", str(manifest) + ".sigstore.json", str(manifest)], check=True)
+
+
+def write_release(release, version="first", symlink=False):
+    payload = f"#!/bin/sh\nprintf 'noide {version}\\n'\n".encode()
+    with tarfile.open(release / ARCHIVE, "w:gz") as archive:
+        entry = tarfile.TarInfo("noide")
+        entry.mode = 0o755
+        if symlink:
+            entry.type = tarfile.SYMTYPE
+            entry.linkname = "/bin/sh"
+            archive.addfile(entry)
+        else:
+            entry.size = len(payload)
+            archive.addfile(entry, io.BytesIO(payload))
+    digest = hashlib.sha256((release / ARCHIVE).read_bytes()).hexdigest()
+    (release / f"{ARCHIVE}.sha256").write_text(f"{digest}  {ARCHIVE}\n")
+
+
 class InstallerTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.keys = tempfile.TemporaryDirectory()
-        cls.addClassCleanup(cls.keys.cleanup)
-        cls.private = Path(cls.keys.name, "private.pem")
-        cls.public = Path(cls.keys.name, "public.pem")
+        fixture = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(fixture.cleanup)
+        root = Path(fixture.name)
+        cls.private = root / "private.pem"
+        cls.public = root / "public.pem"
         subprocess.run(["openssl", "ecparam", "-name", "prime256v1", "-genkey",
                         "-noout", "-out", str(cls.private)], check=True)
         subprocess.run(["openssl", "pkey", "-in", str(cls.private), "-pubout",
                         "-out", str(cls.public)], check=True)
+        cls.fixture_release = root / "release"
+        cls.fixture_release.mkdir()
+        cls.installer = root / "install.sh"
+        cls.make_test_runtime()
+        write_release(cls.fixture_release)
+        sign_manifest(cls.fixture_release, cls.private)
 
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="noide installer ")
@@ -36,8 +65,9 @@ class InstallerTest(unittest.TestCase):
         self.tools = self.root / "tools"
         self.release = self.root / "release"
         self.downloads = self.root / "downloads"
-        for directory in (self.home, self.tools, self.release, self.downloads):
+        for directory in (self.home, self.tools, self.downloads):
             directory.mkdir()
+        shutil.copytree(self.fixture_release, self.release)
         self.env = dict(os.environ)
         self.env.pop("NOIDE_INSTALL_DIR", None)
         self.env.pop("ZDOTDIR", None)
@@ -63,15 +93,14 @@ while [ "$#" -gt 0 ]; do
 done
 cp "$TEST_RELEASE/${url##*/}" "$output"
 """)
-        self.make_test_runtime()
-        self.write_release()
 
     def tool(self, name, contents):
         path = self.tools / name
         path.write_text(contents)
         path.chmod(0o755)
 
-    def make_test_runtime(self):
+    @classmethod
+    def make_test_runtime(cls):
         # Only this temporary installer trusts the offline fixture interpreter.
         # Require the same identity and issuer as the real Sigstore invocation.
         script = b"""#!/bin/sh
@@ -96,33 +125,12 @@ exec openssl dgst -sha256 -verify "$TEST_PUBLIC_KEY" -signature "$6" "$7"
             tar.addfile(entry, io.BytesIO(script))
         payload = data.getvalue()
         for arch in ("aarch64", "x86_64"):
-            (self.release / f"cpython-3.13.18%2B20261124-{arch}-apple-darwin-install_only_stripped.tar.gz").write_bytes(payload)
+            (cls.fixture_release / f"cpython-3.13.18%2B20261124-{arch}-apple-darwin-install_only_stripped.tar.gz").write_bytes(payload)
         digest = hashlib.sha256(payload).hexdigest()
         source, count = re.subn(r"python_digest=[a-f0-9]{64}", "python_digest=" + digest, INSTALLER.read_text())
-        self.assertEqual(count, 2)
-        self.installer = self.root / "install.sh"
-        self.installer.write_text(source)
-
-    def sign_manifest(self):
-        manifest = self.release / f"{ARCHIVE}.sha256"
-        subprocess.run(["openssl", "dgst", "-sha256", "-sign", str(self.private),
-                        "-out", str(manifest) + ".sigstore.json", str(manifest)], check=True)
-
-    def write_release(self, version="first", symlink=False):
-        payload = f"#!/bin/sh\nprintf 'noide {version}\\n'\n".encode()
-        with tarfile.open(self.release / ARCHIVE, "w:gz") as archive:
-            entry = tarfile.TarInfo("noide")
-            entry.mode = 0o755
-            if symlink:
-                entry.type = tarfile.SYMTYPE
-                entry.linkname = "/bin/sh"
-                archive.addfile(entry)
-            else:
-                entry.size = len(payload)
-                archive.addfile(entry, io.BytesIO(payload))
-        digest = hashlib.sha256((self.release / ARCHIVE).read_bytes()).hexdigest()
-        (self.release / f"{ARCHIVE}.sha256").write_text(f"{digest}  {ARCHIVE}\n")
-        self.sign_manifest()
+        if count != 2:
+            raise ValueError(f"expected two pinned runtime digests, found {count}")
+        cls.installer.write_text(source)
 
     def run_installer(self, *args):
         result = subprocess.run(
@@ -135,7 +143,8 @@ exec openssl dgst -sha256 -verify "$TEST_PUBLIC_KEY" -signature "$6" "$7"
         for arch in ("arm64", "x86_64"):
             with self.subTest(arch=arch):
                 self.env["TEST_ARCH"] = arch
-                self.write_release(arch)
+                write_release(self.release, version=arch)
+                sign_manifest(self.release, self.private)
                 result = self.run_installer()
                 self.assertEqual(result.returncode, 0, result.stderr)
                 binary = self.home / ".local/bin/noide"
@@ -232,7 +241,6 @@ exec openssl dgst -sha256 -verify "$TEST_PUBLIC_KEY" -signature "$6" "$7"
         self.assertEqual(self.run_installer().returncode, 0)
         binary = self.home / ".local/bin/noide"
         previous = binary.read_bytes()
-        self.write_release("replacement")
         (self.release / ARCHIVE).write_bytes(b"corrupted download")
         result = self.run_installer()
         self.assertNotEqual(result.returncode, 0)
@@ -243,7 +251,7 @@ exec openssl dgst -sha256 -verify "$TEST_PUBLIC_KEY" -signature "$6" "$7"
         manifest = self.release / f"{ARCHIVE}.sha256"
         record = manifest.read_text()
         manifest.write_text(record * 2)
-        self.sign_manifest()
+        sign_manifest(self.release, self.private)
         result = self.run_installer()
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("checksum verification failed", result.stderr)
@@ -253,10 +261,7 @@ exec openssl dgst -sha256 -verify "$TEST_PUBLIC_KEY" -signature "$6" "$7"
         self.assertEqual(self.run_installer().returncode, 0)
         binary = self.home / ".local/bin/noide"
         previous = binary.read_bytes()
-        bundle = self.release / f"{ARCHIVE}.sha256.sigstore.json"
-        first_signature = bundle.read_bytes()
-        self.write_release("replacement")
-        bundle.write_bytes(first_signature)
+        write_release(self.release, version="replacement")
         self.env["REAL_TAR"] = shutil.which("tar")
         self.env["EXTRACTED"] = str(self.root / "payload-extracted")
         self.tool("tar", """#!/bin/sh
@@ -286,7 +291,8 @@ exec "$REAL_TAR" "$@"
         self.assertEqual(self.run_installer().returncode, 0)
         binary = self.home / ".local/bin/noide"
         previous = binary.read_bytes()
-        self.write_release("replacement")
+        write_release(self.release, version="replacement")
+        sign_manifest(self.release, self.private)
         self.tool("mv", "#!/bin/sh\nexit 1\n")
         self.assertNotEqual(self.run_installer().returncode, 0)
         self.assertEqual(binary.read_bytes(), previous)
@@ -301,7 +307,8 @@ exec "$REAL_TAR" "$@"
         self.assertFalse((self.home / ".zshrc").exists())
 
     def test_rejects_symlink_payload(self):
-        self.write_release(symlink=True)
+        write_release(self.release, symlink=True)
+        sign_manifest(self.release, self.private)
         result = self.run_installer()
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("regular noide binary", result.stderr)

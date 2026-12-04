@@ -493,7 +493,7 @@ mod tests {
 
     #[test]
     fn unborn_branch_shows_its_name_before_the_first_commit() {
-        let root = TestDir::with_initial_commit();
+        let root = TestDir::git();
         git(&root, &["symbolic-ref", "HEAD", "refs/heads/new-project"]);
         let repo = git2::Repository::open(&root).unwrap();
         let state = GitState::from_repo(&repo);

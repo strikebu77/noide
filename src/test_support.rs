@@ -23,18 +23,30 @@ impl TestDir {
 
     pub fn git() -> Self {
         let dir = Self::new();
-        git(&dir, &["init", "-q"]);
-        git(&dir, &["config", "user.email", "t@t.t"]);
-        git(&dir, &["config", "user.name", "t"]);
-        git(&dir, &["config", "core.hooksPath", "/dev/null"]);
+        dir.init_repo();
         dir
     }
 
     pub fn with_initial_commit() -> Self {
-        let dir = Self::git();
-        git(&dir, &["symbolic-ref", "HEAD", "refs/heads/main"]);
-        git(&dir, &["commit", "--allow-empty", "-qm", "init"]);
+        let dir = Self::new();
+        let repo = dir.init_repo();
+        let sig = repo.signature().unwrap();
+        let tree = repo.find_tree(repo.treebuilder(None).unwrap().write().unwrap()).unwrap();
+        repo.commit(Some("HEAD"), &sig, &sig, "init\n", &tree, &[]).unwrap();
         dir
+    }
+
+    fn init_repo(&self) -> git2::Repository {
+        let mut options = git2::RepositoryInitOptions::new();
+        options.initial_head("main").external_template(false);
+        let repo = git2::Repository::init_opts(self, &options).unwrap();
+        let mut config = git2::Config::open(&repo.path().join("config")).unwrap();
+        config.set_str("user.email", "t@t.t").unwrap();
+        config.set_str("user.name", "t").unwrap();
+        config.set_str("core.hooksPath", ".git/noide-test-hooks").unwrap();
+        config.set_bool("commit.gpgsign", false).unwrap();
+        config.set_bool("core.autocrlf", false).unwrap();
+        repo
     }
 
     pub fn app(&self) -> crate::App {

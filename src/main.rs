@@ -4178,42 +4178,31 @@ mod tests {
         ];
 
         let mut term = ansi_terminal(w, h);
+        let mut vt = vt100::Parser::new(h, w, 0);
 
         for (i, (label, action)) in steps.iter().enumerate() {
             apply_opt(&mut app, action);
             term.draw(|f| draw(f, &mut app)).unwrap();
 
-            let output = term.backend().writer();
-            let mut vt = vt100::Parser::new(h, w, 0);
-            vt.process(output);
+            vt.process(term.backend().writer());
+            term.backend_mut().writer_mut().clear();
             let screen = vt.screen();
 
             let selected = app.state.selected().unwrap();
 
             // Use the rendered list rect and offset in either pane arrangement.
-            eprintln!("\n=== Step {i}: {label} (selected={selected}) ===");
             for row in app.list_rect.y..app.list_rect.bottom() {
                 let entry_idx = app.state.offset() + (row - app.list_rect.y) as usize;
-                let mut has_bg = false;
-                for col in app.list_rect.x..app.list_rect.right() {
-                    if let Some(cell) = screen.cell(row, col) {
-                        if cell.bgcolor() != vt100::Color::Default {
-                            has_bg = true;
-                        }
-                    }
-                }
-                let marker = if entry_idx == selected { ">>>" } else if has_bg { "BUG" } else { "   " };
-                let line = screen.contents_between(row, app.list_rect.x, row, app.list_rect.right());
-                eprintln!("  {marker} row {row}: |{line}| bg={has_bg}");
-
-                if entry_idx != selected && has_bg {
-                    panic!(
-                        "step {i} ({label}): row {row} has background color but is NOT selected (selected={selected})"
-                    );
-                }
+                let has_bg = (app.list_rect.x..app.list_rect.right()).any(|col| {
+                    screen.cell(row, col).is_some_and(|cell| cell.bgcolor() != vt100::Color::Default)
+                });
+                let has_cursor = screen.cell(row, app.list_rect.x).unwrap().contents() == "▌";
+                assert_eq!(has_cursor, entry_idx == selected,
+                    "step {i} ({label}), misplaced cursor on row {row}");
+                assert!(!has_bg || entry_idx == selected,
+                    "step {i} ({label}), stale background on row {row}");
             }
         }
-
     }
 
     // Regression: the idle event loop must stop fast-polling once the *visible*
@@ -4285,40 +4274,6 @@ mod tests {
     }
 
     #[test]
-    fn visual_inspection() {
-        let dir = TestDir::new();
-        fs::create_dir(dir.join("src")).unwrap();
-        fs::write(dir.join("src").join("main.rs"), "fn main() {\n    println!(\"hello\");\n}\n").unwrap();
-        fs::write(dir.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
-        fs::write(dir.join("README.md"), "# Demo\nA test project.\n").unwrap();
-
-        let mut app = dir.app();
-
-        // Frame 1: first entry selected (src/ directory)
-        let screen = vt_screenshot(&mut app, 60, 15);
-        eprintln!("\n=== Frame 1: src/ selected ===");
-        for line in &screen {
-            eprintln!("|{line}|");
-        }
-
-        // Frame 2: move to Cargo.toml
-        app.apply(Action::Down);
-        let screen = vt_screenshot(&mut app, 60, 15);
-        eprintln!("\n=== Frame 2: Cargo.toml selected ===");
-        for line in &screen {
-            eprintln!("|{line}|");
-        }
-
-        // Frame 3: move to README.md
-        app.apply(Action::Down);
-        let screen = vt_screenshot(&mut app, 60, 15);
-        eprintln!("\n=== Frame 3: README.md selected ===");
-        for line in &screen {
-            eprintln!("|{line}|");
-        }
-    }
-
-    #[test]
     fn interactive_session_no_artifacts() {
         let dir = TestDir::new();
         fs::create_dir(dir.join("src")).unwrap();
@@ -4350,40 +4305,22 @@ mod tests {
             ("down", Some(Action::Down)),
         ];
 
-        // Collect the "expected" screen for each state rendered fresh
+        // Compare each incremental frame against a fresh render of the same state.
         let mut app_fresh = dir.app();
-        let mut fresh_screens: Vec<Vec<String>> = Vec::new();
-
-        // Replay same actions on fresh app, each time rendering from scratch
-        for (_, action) in steps {
-            apply_opt(&mut app_fresh, action);
-            fresh_screens.push(vt_screenshot(&mut app_fresh, w, h));
-        }
-
-        // Now do the real session: sequential frames with diff accumulation
-        // Use a SINGLE terminal (stateful, diff-based)
         let mut term = ansi_terminal(w, h);
+        let mut vt = vt100::Parser::new(h, w, 0);
 
         for (i, (label, action)) in steps.iter().enumerate() {
+            apply_opt(&mut app_fresh, action);
+            let fresh = vt_screenshot(&mut app_fresh, w, h);
             apply_opt(&mut app, action);
             term.draw(|f| draw(f, &mut app)).unwrap();
 
-            // Read the screen through vt100
-            let output = term.backend().writer();
-            let mut vt = vt100::Parser::new(h, w, 0);
-            vt.process(output);
-            let screen: Vec<String> = (0..h)
-                .map(|row| vt.screen().contents_between(row, 0, row, w))
-                .collect();
+            vt.process(term.backend().writer());
+            term.backend_mut().writer_mut().clear();
 
-            // Compare with fresh render
-            let fresh = &fresh_screens[i];
-            eprintln!("\n=== Step {i}: {label} ===");
-            for line in &screen {
-                eprintln!("  |{line}|");
-            }
-
-            for (row, (got, want)) in screen.iter().zip(fresh.iter()).enumerate() {
+            for (row, want) in (0..h).zip(fresh) {
+                let got = vt.screen().contents_between(row, 0, row, w);
                 assert_eq!(
                     got, want,
                     "step {i} ({label}), row {row} differs:\n  got:  |{got}|\n  want: |{want}|"
@@ -5139,7 +5076,7 @@ mod tests {
     fn hunk_actions_distinguish_empty_files_from_absent_files() {
         for old in [None, Some(""), Some("old\n")] {
             for new in [None, Some(""), Some("new\n")] {
-                if old.unwrap_or("") == new.unwrap_or("") { continue; }
+                if old == new { continue; }
                 let dir = TestDir::with_initial_commit();
                 if let Some(content) = old { git_commit_file(&dir, "a.rs", content); }
                 if let Some(content) = new {
@@ -5150,19 +5087,26 @@ mod tests {
                 let mut app = dir.app_with_status();
                 app.state.select(Some(unstaged_idx(&app, "a.rs")));
                 app.update_preview_auto();
+                assert_eq!(app.preview.diff.hunks.len(), 1, "{old:?} -> {new:?}");
                 assert!(git::ops::apply_patch(&app, 0, &["--cached"]), "{old:?} -> {new:?}");
                 let repo = git2::Repository::open(&dir).unwrap();
-                let ie = repo.index().unwrap().get_path(Path::new("a.rs"), 0);
-                assert_eq!(ie.is_some(), new.is_some(), "{old:?} -> {new:?}");
-                if let Some(ie) = ie {
-                    assert_eq!(repo.find_blob(ie.id).unwrap().content(), new.unwrap().as_bytes());
+                let mut index = repo.index().unwrap();
+                let blob = |index: &git2::Index| {
+                    index.get_path(Path::new("a.rs"), 0).map(|entry| repo.find_blob(entry.id).unwrap())
+                };
+                assert_eq!(blob(&index).as_ref().map(git2::Blob::content), new.map(str::as_bytes),
+                    "{old:?} -> {new:?}");
+                if old.unwrap_or_default().is_empty() && new.unwrap_or_default().is_empty() {
+                    app.load_git_status();
+                    app.state.select(app.find_unified_index(Path::new("a.rs"), true));
+                    app.update_preview_auto();
+                    assert!(app.in_staged_section());
+                    assert_eq!(app.preview.diff.hunks.len(), 1, "staged {old:?} -> {new:?}");
                 }
                 assert!(git::ops::apply_patch(&app, 0, &["--cached", "--reverse"]));
-                let mut index = repo.index().unwrap();
                 index.read(true).unwrap();
-                let ie = index.get_path(Path::new("a.rs"), 0);
-                assert_eq!(ie.is_some(), old.is_some(), "reverse {old:?} -> {new:?}");
-
+                assert_eq!(blob(&index).as_ref().map(git2::Blob::content), old.map(str::as_bytes),
+                    "reverse {old:?} -> {new:?}");
             }
         }
     }
@@ -5377,8 +5321,6 @@ mod tests {
         assert!(app.preview.diff_mode, "precondition: diff_mode on for Modified file");
         app.preview.scroll = 5;
 
-        // Force a fresh mtime — FS timestamps often have 1s granularity.
-        std::thread::sleep(std::time::Duration::from_millis(20));
         let modified2: String = (0..60).map(|i| {
             if i == 10 { "line 10 CHANGED again\n".to_string() } else { format!("line {i}\n") }
         }).collect();
@@ -5388,9 +5330,10 @@ mod tests {
 
         let view_len = app.preview.diff.view.len();
         assert!(view_len > 0, "diff view must be populated");
-        assert!(app.preview.scroll < view_len,
-            "scroll out of bounds: scroll={}, view_len={view_len}",
-            app.preview.scroll);
+        assert!(app.preview.diff.view.iter().any(|line|
+            line.spans.iter().map(|span| span.text()).collect::<String>().contains("CHANGED again")),
+            "diff must show the latest edit");
+        assert_eq!(app.preview.scroll, 5, "refresh must preserve the viewport");
     }
 
     #[test]
@@ -5511,7 +5454,7 @@ mod tests {
     #[test]
     fn watcher_fetch_backoff_doubles_and_resets() {
         let dir = TestDir::new();
-        let mut w = crate::watcher::Watchers::new(&dir);
+        let (mut w, _) = watcher::Watchers::test_with_events(&dir);
         let base = w.test_current_fetch_interval();
 
         let finish_fetch = |w: &mut crate::watcher::Watchers, success: bool| {
@@ -6083,7 +6026,7 @@ mod tests {
     #[test]
     fn watcher_delivers_an_isolated_save_then_coalesces_followup_writes() {
         let dir = TestDir::new();
-        let mut w = crate::watcher::Watchers::new(&dir);
+        let (mut w, _) = watcher::Watchers::test_with_events(&dir);
         w.test_mark_fs_dirty_at(Instant::now() - Duration::from_millis(10));
         assert!(matches!(w.take_fs_refresh(), watcher::FsRefresh::Full));
         w.test_mark_fs_dirty_now();
@@ -6096,9 +6039,7 @@ mod tests {
         let dir = TestDir::new();
         let path = dir.join("edited");
         fs::write(&path, "x").unwrap();
-        let mut watcher = watcher::Watchers::new(&dir);
-        let (tx, rx) = std::sync::mpsc::channel();
-        watcher.test_install_rx(rx);
+        let (mut watcher, tx) = watcher::Watchers::test_with_events(&dir);
         for i in 0..5 {
             tx.send(notify::Event::new(notify::EventKind::Modify(notify::event::ModifyKind::Data(
                 notify::event::DataChange::Content))).add_path(path.clone())).unwrap();
@@ -6112,7 +6053,7 @@ mod tests {
     #[test]
     fn watcher_drain_after_debounce_returns_true() {
         let dir = TestDir::new();
-        let mut w = crate::watcher::Watchers::new(&dir);
+        let (mut w, _) = watcher::Watchers::test_with_events(&dir);
         // Pretend the event arrived 500ms ago: past the 250ms fs_debounce.
         let past = Instant::now() - Duration::from_millis(500);
         w.test_mark_fs_dirty_at(past);
@@ -6126,7 +6067,7 @@ mod tests {
     #[test]
     fn watcher_fetch_due_first_call_is_false() {
         let dir = TestDir::new();
-        let mut w = crate::watcher::Watchers::new(&dir);
+        let (mut w, _) = watcher::Watchers::test_with_events(&dir);
         // Brand-new Watchers: last_fetch = now; fetch_due requires 60s elapsed.
         assert!(!w.take_fetch_due(),
             "fetch must NOT be due on first tick (last_fetch just set)");
@@ -6433,9 +6374,7 @@ mod tests {
     #[test]
     fn watcher_fs_scope_accumulates_parents_dedups_and_skips_pruned() {
         let dir = TestDir::new();
-        let mut w = crate::watcher::Watchers::new(&dir);
-        let (tx, rx) = std::sync::mpsc::channel();
-        w.test_install_rx(rx);
+        let (mut w, tx) = watcher::Watchers::test_with_events(&dir);
         w.test_set_git_dir(dir.join(".git"));
         let mk = |p: std::path::PathBuf| {
             notify::Event::new(notify::EventKind::Create(notify::event::CreateKind::File))
@@ -6466,9 +6405,7 @@ mod tests {
     #[test]
     fn watcher_fs_scope_overflows_to_full_marker_past_cap() {
         let dir = TestDir::new();
-        let mut w = crate::watcher::Watchers::new(&dir);
-        let (tx, rx) = std::sync::mpsc::channel();
-        w.test_install_rx(rx);
+        let (mut w, tx) = watcher::Watchers::test_with_events(&dir);
         let mk = |p: std::path::PathBuf| {
             notify::Event::new(notify::EventKind::Create(notify::event::CreateKind::File))
                 .add_path(p)
@@ -6572,11 +6509,7 @@ mod tests {
     fn watcher_drain_collects_mixed_bursts_before_debounce() {
         use notify::event::{DataChange, ModifyKind};
         let dir = TestDir::new();
-        let mut w = crate::watcher::Watchers::new(&dir);
-        // Scripted channel: the real stream's events go to the discarded
-        // receiver and cannot pollute this sequence.
-        let (tx, rx) = std::sync::mpsc::channel();
-        w.test_install_rx(rx);
+        let (mut w, tx) = watcher::Watchers::test_with_events(&dir);
         // Classification is prefix-based; no real .git needed.
         w.test_set_git_dir(dir.join(".git"));
 
@@ -6721,30 +6654,38 @@ mod tests {
             "reload_dir must not clobber the git-mode commit diff");
     }
 
+    fn wait_for_watch(
+        w: &mut watcher::Watchers,
+        message: &str,
+        mut ready: impl FnMut(&mut watcher::Watchers) -> bool,
+    ) {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            w.drain_events();
+            if ready(w) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "{message}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn assert_file_creation_refresh(w: &mut watcher::Watchers, path: &Path) {
+        fs::write(path, b"hello").unwrap();
+        // The created file must reach the refresh, even if directory events
+        // are still pending from setup or a rename.
+        wait_for_watch(w, &format!("no filesystem refresh for {}", path.display()), |w| {
+            matches!(w.take_fs_refresh(), watcher::FsRefresh::Scoped { dirs, .. }
+                if dirs.iter().any(|dir| Some(dir.as_path()) == path.parent()))
+        });
+    }
+
     #[test]
     fn watcher_recursive_catches_deep_file_event() {
-        // Regression test: NonRecursive cwd watch missed deep edits; Recursive must catch them.
         let dir = TestDir::new();
         fs::create_dir_all(dir.join("a/b")).unwrap();
-        let mut w = crate::watcher::Watchers::new(&dir);
-        // Allow notify to finish binding recursive watches on macOS/Linux.
-        std::thread::sleep(Duration::from_millis(100));
-
-        fs::write(dir.join("a/b/c.txt"), b"hello").unwrap();
-
-        // Poll drain_events for up to 2s waiting for the deep event to arrive
-        // AND the 250ms fs_debounce to elapse.
-        let deadline = Instant::now() + Duration::from_secs(2);
-        let mut fired = false;
-        while Instant::now() < deadline {
-            w.drain_events();
-            if !matches!(w.take_fs_refresh(), watcher::FsRefresh::None) {
-                fired = true;
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        assert!(fired, "recursive watch must fire on deeply-nested file creation");
+        let mut w = watcher::Watchers::new(&dir);
+        assert_file_creation_refresh(&mut w, &dir.join("a/b/c.txt"));
     }
 
     #[test]
@@ -6771,30 +6712,14 @@ mod tests {
 
     #[test]
     fn watcher_watches_newly_created_dir() {
-        // A dir created after startup must get its own watch (manual recursion
-        // has no kernel-side auto-cover), so edits inside it still fire.
         let dir = TestDir::new();
-        let mut w = crate::watcher::Watchers::new(&dir);
-        std::thread::sleep(Duration::from_millis(100));
-        fs::create_dir_all(dir.join("new/deep")).unwrap();
-
-        let deadline = Instant::now() + Duration::from_secs(2);
-        let mut wrote = false;
-        let mut fired = false;
-        while Instant::now() < deadline {
-            w.drain_events();
-            if !wrote && w.test_is_watching(&dir.join("new/deep")) {
-                fs::write(dir.join("new/deep/f.txt"), b"x").unwrap();
-                wrote = true;
-            }
-            if wrote && !matches!(w.take_fs_refresh(), watcher::FsRefresh::None) {
-                fired = true;
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(25));
-        }
-        assert!(wrote, "newly-created deep dir must become watched");
-        assert!(fired, "edits in a newly-watched dir must fire fs_dirty");
+        let mut w = watcher::Watchers::new(&dir);
+        let deep = dir.join("new/deep");
+        fs::create_dir_all(&deep).unwrap();
+        wait_for_watch(&mut w, "newly-created deep dir must become watched", |w| {
+            w.test_is_watching(&deep)
+        });
+        assert_file_creation_refresh(&mut w, &deep.join("f.txt"));
     }
 
     #[test]
@@ -6809,12 +6734,9 @@ mod tests {
     #[test]
     fn watcher_fallback_poll_fires_after_interval() {
         let dir = TestDir::new();
-        let mut w = crate::watcher::Watchers::new(&dir);
-        // Without this, fallback_poll_due returns false because watcher is Some.
-        w.test_drop_watcher();
-        // Shorten interval so we don't sleep 2s in tests.
-        w.test_set_git_refresh_interval(Duration::from_millis(1));
-        std::thread::sleep(Duration::from_millis(5));
+        let (mut w, _) = watcher::Watchers::test_with_events(&dir);
+        assert!(!w.fallback_poll_due(), "the polling interval has not elapsed");
+        w.test_set_last_git_refresh(Instant::now() - Duration::from_secs(3));
         assert!(w.fallback_poll_due(),
             "fallback poll must fire when watcher is None and interval passed");
         // Immediately after firing, timer reset — second call must be false.
@@ -6829,7 +6751,7 @@ mod tests {
         // Once events have been arriving for DEBOUNCE_MAX_WAIT the refresh
         // must fire even though the latest event is fresh.
         let dir = TestDir::new();
-        let mut w = crate::watcher::Watchers::new(&dir);
+        let (mut w, _) = watcher::Watchers::test_with_events(&dir);
         let now = Instant::now();
         w.test_mark_fs_dirty_span(now - Duration::from_millis(1500), now);
         assert!(
@@ -6848,33 +6770,17 @@ mod tests {
         // name's stale bookkeeping must be dropped so a later re-create under
         // that name gets a real watch instead of reading "already watched".
         let dir = TestDir::new();
-        fs::create_dir(dir.join("sub")).unwrap();
-        let mut w = crate::watcher::Watchers::new(&dir);
-        std::thread::sleep(Duration::from_millis(100));
-        assert!(w.test_is_watching(&dir.join("sub")), "precondition: sub watched");
+        let sub = dir.join("sub");
+        let moved = dir.join("moved");
+        fs::create_dir(&sub).unwrap();
+        let mut w = watcher::Watchers::new(&dir);
+        assert!(w.test_is_watching(&sub), "precondition: sub watched");
 
-        fs::rename(dir.join("sub"), dir.join("moved")).unwrap();
-
-        let deadline = Instant::now() + Duration::from_secs(3);
-        let mut wrote = false;
-        let mut fired = false;
-        while Instant::now() < deadline {
-            w.drain_events();
-            if !wrote
-                && w.test_is_watching(&dir.join("moved"))
-                && !w.test_is_watching(&dir.join("sub"))
-            {
-                fs::write(dir.join("moved/x.txt"), b"x").unwrap();
-                wrote = true;
-            }
-            if wrote && !matches!(w.take_fs_refresh(), watcher::FsRefresh::None) {
-                fired = true;
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(25));
-        }
-        assert!(wrote, "renamed-in dir must become watched and the stale name dropped");
-        assert!(fired, "edits inside a renamed-in dir must fire fs events");
+        fs::rename(&sub, &moved).unwrap();
+        wait_for_watch(&mut w, "renamed-in dir must become watched and the stale name dropped", |w| {
+            w.test_is_watching(&moved) && !w.test_is_watching(&sub)
+        });
+        assert_file_creation_refresh(&mut w, &moved.join("x.txt"));
     }
 
     #[test]

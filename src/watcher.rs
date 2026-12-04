@@ -795,12 +795,10 @@ impl Watchers {
         self.git_dirty
     }
 
-    /// Route `drain_events` through a controlled channel: the real stream keeps
-    /// feeding its own (now detached) receiver, so live FS events cannot
-    /// pollute a test's scripted event sequence.
     #[cfg(test)]
-    pub fn test_install_rx(&mut self, rx: mpsc::Receiver<notify::Event>) {
-        self.fs_rx = rx;
+    pub fn test_with_events(cwd: &Path) -> (Self, mpsc::Sender<notify::Event>) {
+        let (tx, rx) = mpsc::channel();
+        (Self::unbound(cwd, rx), tx)
     }
 
     /// Point the classifier at a git dir without a real repository —
@@ -816,8 +814,8 @@ impl Watchers {
     }
 
     #[cfg(test)]
-    pub fn test_drop_watcher(&mut self) {
-        self.watcher = None;
+    pub fn test_set_last_git_refresh(&mut self, at: Instant) {
+        self.last_git_refresh = at;
     }
 
     #[cfg(test)]

@@ -11,7 +11,7 @@ fn auto_fetch_requires_confirmation_for_each_repository() {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     let first = TestDir::git();
     let second = TestDir::git();
-    let settings_dir = TestDir::git();
+    let settings_dir = TestDir::new();
     let settings = settings_dir.0.join("noide/auto-fetch.conf");
     let mut app = first.app();
     app.sync.auto_fetch_settings = Some(settings.clone());
@@ -680,9 +680,7 @@ fn file_write_refreshes_preview_and_git_without_relisting() {
     app.state.select(app.find_unified_index(path, false));
     app.update_preview_auto();
     app.git_status_spawn = false;
-    let mut watcher = watcher::Watchers::new(&f.0);
-    let (tx, rx) = std::sync::mpsc::channel();
-    watcher.test_install_rx(rx);
+    let (mut watcher, tx) = watcher::Watchers::test_with_events(&f.0);
     let expire = |watcher: &mut watcher::Watchers| {
         watcher.drain_events();
         let past = Instant::now() - Duration::from_secs(1);
