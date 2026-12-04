@@ -869,6 +869,7 @@ impl App {
             SearchHit::Folder { rel_path, .. } => {
                 let target = self.cwd.join(rel_path.as_ref());
                 if !target.is_dir() { return false; }
+                self.close_git_mode();
                 self.cwd = target;
                 self.load_dir();
             }
@@ -879,6 +880,7 @@ impl App {
                 }
                 let Some(idx) = self.reveal_rel_path(rel_path) else { return false; };
                 if self.entry_at(idx).is_none_or(|entry| entry.is_dir) { return false; }
+                self.close_git_mode();
                 self.state.select(Some(idx));
                 if let SearchHit::Line { line_no, .. } = hit {
                     self.clear_preview_interaction();
@@ -2291,9 +2293,15 @@ impl App {
     }
 
     pub(crate) fn exit_git_mode(&mut self) {
-        self.git_mode.close();
-        self.preview.take_for_refresh();
+        self.close_git_mode();
         self.update_preview_auto();
+    }
+
+    fn close_git_mode(&mut self) {
+        if self.git_mode.active {
+            self.git_mode.close();
+            self.preview.take_for_refresh();
+        }
     }
 
     /// Flip the "expanded message" state of the currently-focused commit's
@@ -8195,6 +8203,76 @@ mod tests {
 
         input::process_key(&mut app, ev);
         assert!(!app.git_mode.active, "Shift+G must exit git mode when active");
+    }
+
+    #[test]
+    fn search_from_git_log_restores_diff_or_reveals_hit() {
+        use crossterm::event::KeyEvent;
+
+        let dir = TestDir::with_initial_commit();
+        git_commit_file(&dir, "a.txt", &"commit content\n".repeat(80));
+        fs::write(dir.join("b.txt"), "Found this in the worktree\n").unwrap();
+        let mut app = dir.app_with_status();
+        git_mode_sync_load(&mut app);
+        let mut term = test_terminal();
+        let search = KeyEvent::new(KeyCode::Char('F'), SHIFT);
+
+        assert!(render_snapshot(&mut term, &mut app).contains("F search"));
+        input::process_key(&mut app, KeyEvent::new(KeyCode::Down, SHIFT));
+        let row = app.git_mode.selection_identity();
+        let scroll = app.preview.scroll;
+        assert!(scroll > 0);
+
+        input::process_key(&mut app, search);
+        assert!(render_snapshot(&mut term, &mut app).contains("Search files and text"));
+        input::process_key(&mut app, KeyEvent::new(KeyCode::Esc, NONE));
+        assert!(!app.search.active);
+        assert!(render_snapshot(&mut term, &mut app).contains("Git log"));
+        assert_eq!(app.git_mode.selection_identity(), row);
+        assert_eq!(app.preview.scroll, scroll);
+
+        input::process_key(&mut app, search);
+        input::process_key(&mut app, search);
+        assert_eq!(app.search.query, "F");
+        app.search.set_results(vec![search::SearchHit::Line {
+            rel_path: "b.txt".into(),
+            line_no: 1,
+            text: "Found this in the worktree".into(),
+            text_offset: 0,
+            match_ranges: vec![(0, 1)],
+        }]);
+        input::process_key(&mut app, KeyEvent::new(KeyCode::Enter, NONE));
+        assert!(!app.search.active && !app.git_mode.active);
+        assert_eq!(app.selected_entry().unwrap().path, Path::new("b.txt"));
+        assert!(render_snapshot(&mut term, &mut app).contains("Found this in the worktree"));
+    }
+
+    #[test]
+    fn search_opens_over_the_branch_picker_and_after_dialog_dismissal() {
+        use crossterm::event::{KeyEvent, MouseButton, MouseEvent, MouseEventKind};
+
+        let dir = TestDir::with_initial_commit();
+        let mut app = dir.app_with_status();
+        let search = KeyEvent::new(KeyCode::Char('F'), SHIFT);
+        input::process_key(&mut app, KeyEvent::new(KeyCode::Char('b'), NONE));
+        input::process_key(&mut app, KeyEvent::new(KeyCode::Char('m'), NONE));
+        let mut term = test_terminal();
+        render_snapshot(&mut term, &mut app);
+
+        app.dialog.error = Some("Git command failed".into());
+        input::process_key(&mut app, search);
+        assert!(app.search.active && app.dialog.error.is_none());
+        render_snapshot(&mut term, &mut app);
+        let row = app.search.results_rect().y;
+        input::process_mouse(&mut app, MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 0,
+            row,
+            modifiers: NONE,
+        });
+        input::process_key(&mut app, KeyEvent::new(KeyCode::Esc, NONE));
+        assert!(!app.search.active && app.picker.open);
+        assert_eq!(app.picker.query, "m");
     }
 
     #[test]

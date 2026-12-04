@@ -33,13 +33,12 @@ Run `noide` in the directory you want to explore. The preview follows your selec
 | `Enter` | Enter a directory as the new root, or expand or collapse it in the staged tree |
 | `←` / `Backspace` | Collapse the parent or go up a directory |
 | `Shift+↑` / `Shift+↓` | Scroll the preview |
-| `F` | Search file names, directory names, and file contents |
 | `e` | Open the selected file in your editor |
 | `G` | Browse the Git log |
 | `b` | Switch branches |
 | `q` | Quit |
 
-In search, press `Enter` to open a result and keep the query and highlights. Press `F` again to continue searching, or `Ctrl+U` in search to clear the query.
+Press `F` from any screen, including the Git log and its diffs, to search file names, directory names, and file contents under the current browser directory. Press `Esc` to return to the view you came from or `Enter` to open a result in the browser and keep the query and highlights. Press `F` again to continue searching, or `Ctrl+U` in search to clear the query.
 
 In a changed file, use `n` and `N` to jump to the next or previous diff hunk. Press `s` to stage the hunk, `u` to unstage a staged hunk, or `Space` to stage or unstage the whole file. Press `d` to switch between the diff and the file.
 

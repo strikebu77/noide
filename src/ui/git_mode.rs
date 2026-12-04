@@ -314,6 +314,7 @@ fn draw_footer(f: &mut Frame, footer: Rect, app: &App) {
     if !app.git_mode.rows.is_empty() {
         hints.push(("\u{2191}\u{2193}", "navigate"));
     }
+    hints.push(("F", "search"));
     match app.git_mode.current_row() {
         Some(GitRow::Working { staged }) => {
             let expanded = app.git_mode.working_node(*staged).map_or(false, |w| w.expanded);

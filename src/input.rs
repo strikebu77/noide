@@ -56,12 +56,12 @@ pub fn process_mouse(app: &mut App, me: MouseEvent) -> bool {
     {
         return false;
     }
+    if app.search.active {
+        return process_search_mouse(app, me);
+    }
     // Modal picker captures the mouse while open (nothing behind it reacts).
     if app.picker.open {
         return process_picker_mouse(app, me);
-    }
-    if app.search.active {
-        return process_search_mouse(app, me);
     }
     let log = app.git_mode.active;
     let pos = Position::new(me.column, me.row);
@@ -169,14 +169,10 @@ fn button_at(app: &App, pos: Position) -> Option<PressedButton> {
     }
 }
 
-pub fn process_key(app: &mut App, key: event::KeyEvent) -> bool {
-    if key.kind != KeyEventKind::Press {
-        return false;
-    }
-
+fn process_dialog_key(app: &mut App, key: event::KeyEvent) -> bool {
     // Handle error dialog — any key dismisses
     if app.dialog.error.take().is_some() {
-        return false;
+        return true;
     }
 
     // Handle the "couldn't authenticate" dialog — Enter arms the interactive
@@ -186,7 +182,7 @@ pub fn process_key(app: &mut App, key: event::KeyEvent) -> bool {
         if key.code == KeyCode::Enter {
             app.exit.auth_retry = Some(request);
         }
-        return false;
+        return true;
     }
 
     // Handle confirmation dialogs — y confirms, anything else cancels
@@ -197,13 +193,13 @@ pub fn process_key(app: &mut App, key: event::KeyEvent) -> bool {
         {
             app.dialog.error = Some(format!("Could not save auto-fetch setting: {err}"));
         }
-        return false;
+        return true;
     }
     if let Some((rel_path, is_staged)) = app.dialog.confirm_discard.take() {
         if key.code == KeyCode::Char('y') {
             git::ops::discard_file(app, &rel_path, is_staged);
         }
-        return false;
+        return true;
     }
     if let Some(discard) = app.dialog.confirm_discard_hunk.take() {
         if key.code == KeyCode::Char('y') {
@@ -218,12 +214,32 @@ pub fn process_key(app: &mut App, key: event::KeyEvent) -> bool {
                 app.dialog.error = Some("The selected hunk changed. Review it before discarding.".into());
             }
         }
-        return false;
+        return true;
     }
     if let Some(target) = app.dialog.confirm_delete.take() {
         if key.code == KeyCode::Char('y') {
             git::ops::delete_entry(app, &target);
         }
+        return true;
+    }
+    false
+}
+
+pub fn process_key(app: &mut App, key: event::KeyEvent) -> bool {
+    if key.kind != KeyEventKind::Press {
+        return false;
+    }
+
+    // Let a dialog dismiss or cancel before opening search with the same key.
+    let open_search = !app.search.active && key.code == KeyCode::Char('F');
+    let handled_dialog = process_dialog_key(app, key);
+    if open_search {
+        app.sel.invalidate_text();
+        app.sel.pressed_button = None;
+        app.search.open(&app.cwd);
+        return false;
+    }
+    if handled_dialog {
         return false;
     }
 
@@ -241,15 +257,11 @@ pub fn process_key(app: &mut App, key: event::KeyEvent) -> bool {
         return false;
     }
 
-    // Modal picker: all keys are routed to it while open (typing filters, so
-    // this must run before any global single-letter bindings like q).
-    if app.picker.open {
-        return process_picker_key(app, key);
-    }
-
-    // Global search mode: all keys are routed to the search overlay.
     if app.search.active {
         return process_search_key(app, key);
+    }
+    if app.picker.open {
+        return process_picker_key(app, key);
     }
 
     if matches!(key.code, KeyCode::Char('c' | 'C'))
@@ -281,13 +293,6 @@ pub fn process_key(app: &mut App, key: event::KeyEvent) -> bool {
     // Git mode: all keys are routed to the log overlay.
     if app.git_mode.active {
         return process_git_mode_key(app, key);
-    }
-
-    // Shift+F opens the search overlay.
-    if key.code == KeyCode::Char('F') {
-        app.sel.invalidate_text();
-        app.search.open(&app.cwd);
-        return false;
     }
 
     // Shift+G enters git mode.
@@ -527,5 +532,7 @@ fn open_search_selection(app: &mut App) {
     if !app.open_search_hit(&hit) {
         app.search.active = true;
         app.search.invalidate();
+    } else if app.picker.open {
+        app.picker.close();
     }
 }

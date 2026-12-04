@@ -428,6 +428,7 @@ pub(crate) fn footer_hints(app: &App) -> Vec<(&'static str, &'static str)> {
     if app.total_list_len() > 0 {
         hints.push(("\u{2191}\u{2193}", "navigate"));
     }
+    hints.push(("F", "search"));
     if let Some(entry) = selected {
         if entry.is_dir {
             if !in_staged {

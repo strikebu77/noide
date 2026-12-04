@@ -125,7 +125,7 @@ pub(crate) fn draw_picker(f: &mut Frame, area: Rect, app: &mut App) {
     let hints_y = list_y + list_h;
     let key_s = Style::default().fg(C_FG).bg(C_MODAL_BG).add_modifier(Modifier::BOLD);
     let mut hx = x0 + 1;
-    for (key, desc) in [("\u{23ce}", " switch  "), ("esc", " cancel")] {
+    for (key, desc) in [("\u{23ce}", " switch  "), ("esc", " cancel  "), ("F", " search")] {
         hx = put_str(f, hx, hints_y, right, key, key_s);
         hx = put_str(f, hx, hints_y, right, desc, dim);
     }
