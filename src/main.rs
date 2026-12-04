@@ -13,7 +13,7 @@ use ratatui::{
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     env, fs,
-    io::{self, stdout, BufWriter, Read, Write},
+    io::{self, stdout, BufWriter, Read},
     path::{Path, PathBuf},
     sync::{Arc, LazyLock},
     time::SystemTime,
@@ -40,7 +40,7 @@ mod util;
 mod watcher;
 mod wake;
 use action::Action;
-use clipboard::{osc52_sequence, Selection};
+use clipboard::{SelectableText, Selection};
 use util::{platform_opener, spawn_detached, visual_row_count};
 
 use git::sync::SyncRequest;
@@ -436,8 +436,37 @@ pub(crate) struct DialogState {
 #[derive(Default)]
 pub(crate) struct SelectionState {
     pub(crate) selection: Option<Selection>,
+    pub(crate) text: SelectableText,
+    pub(crate) dragging: bool,
+    pub(crate) copy_requested: bool,
     /// Button currently held down (for press visual effect).
     pub(crate) pressed_button: Option<PressedButton>,
+}
+
+impl SelectionState {
+    pub(crate) fn clear_selection(&mut self) {
+        self.selection = None;
+        self.dragging = false;
+        self.copy_requested = false;
+    }
+
+    pub(crate) fn invalidate_text(&mut self) {
+        self.clear_selection();
+        self.text.reset(Rect::ZERO);
+    }
+
+    pub(crate) fn move_endpoint(&mut self, pos: ratatui::layout::Position) -> bool {
+        if !self.dragging {
+            return false;
+        }
+        if let (Some(selection), Some(end)) = (&mut self.selection, self.text.endpoint(pos))
+            && selection.end != end
+        {
+            selection.end = end;
+            return true;
+        }
+        false
+    }
 }
 
 #[derive(Default)]
@@ -1612,6 +1641,7 @@ impl App {
 
     // ── Preview updating ────────────────────────────────────────
     pub(crate) fn update_preview(&mut self) {
+        self.clear_preview_interaction();
         let input = self.selected_diff_input();
         self.update_preview_from(input);
     }
@@ -1992,7 +2022,6 @@ impl App {
         if same_file {
             self.refresh_preview();
         } else {
-            self.clear_preview_interaction();
             self.update_preview();
         }
     }
@@ -2010,13 +2039,13 @@ impl App {
         }
         let old = self.preview.take_for_refresh();
         self.update_preview_from(input);
-        if same_file && self.preview.restore_after_refresh(old) {
+        if !same_file || self.preview.restore_after_refresh(old) {
             self.clear_preview_interaction();
         }
     }
 
     fn clear_preview_interaction(&mut self) {
-        self.sel.selection = None;
+        self.sel.invalidate_text();
         self.hunk_button_rects.clear();
         if matches!(self.sel.pressed_button, Some(PressedButton::Stage(_) | PressedButton::Unstage(_) | PressedButton::Discard(_))) {
             self.sel.pressed_button = None;
@@ -2077,6 +2106,7 @@ impl App {
             self.dialog.error = Some("No local branches yet".to_string());
             return;
         }
+        self.sel.invalidate_text();
         self.picker.open_branches(branches);
     }
 
@@ -2165,6 +2195,7 @@ impl App {
                 }
             }
             Action::ScrollUp | Action::ScrollDown | Action::ScrollPageUp | Action::ScrollPageDown => {
+                self.sel.invalidate_text();
                 let count = if matches!(action, Action::ScrollPageUp | Action::ScrollPageDown) {
                     self.preview.page_height()
                 } else {
@@ -2189,6 +2220,7 @@ impl App {
                 if self.git_mode.active && self.git_mode.preview_dirty {
                     self.git_mode_refresh_preview();
                 }
+                self.sel.invalidate_text();
                 self.preview.navigate_hunk(matches!(action, Action::NextHunk));
             }
             Action::EditFile => {
@@ -2231,47 +2263,6 @@ impl App {
         false
     }
 
-    // ── Selection & clipboard ───────────────────────────────────
-    fn extract_selection_text(&self) -> Option<String> {
-        let sel = self.sel.selection.as_ref()?;
-        let (sx, sy, ex, ey) = sel.normalized();
-        let py = self.preview.rect.y;
-        let px = self.preview.rect.x;
-        let content_col = (self.preview.content_x.saturating_sub(px)) as usize;
-        if sy < py || ey < py { return None; }
-        let mut lines = Vec::new();
-        for y in sy..=ey {
-            let row_idx = (y - py) as usize;
-            if row_idx >= self.preview.screen_chars.len() { continue; }
-            let row = &self.preview.screen_chars[row_idx];
-            if row.is_empty() { lines.push(String::new()); continue; }
-            let sel_start = if y == sy { (sx.saturating_sub(px)) as usize } else { 0 };
-            let sel_end = if y == ey { (ex.saturating_sub(px)) as usize } else { row.len().saturating_sub(1) };
-            let start_x = sel_start.max(content_col);
-            let end_x = sel_end.min(row.len().saturating_sub(1));
-            if start_x > end_x {
-                lines.push(String::new());
-                continue;
-            }
-            let line: String = row[start_x..=end_x].iter().collect();
-            lines.push(line.trim_end().to_string());
-        }
-        // Remove trailing empty lines
-        while lines.last().is_some_and(|l| l.is_empty()) {
-            lines.pop();
-        }
-        if lines.is_empty() { return None; }
-        Some(lines.join("\n"))
-    }
-
-    pub(crate) fn copy_selection_to_clipboard(&self) {
-        if let Some(text) = self.extract_selection_text() {
-            let sequence = osc52_sequence(text.as_bytes(), std::env::var_os("TMUX").is_some());
-            let _ = std::io::stdout().write_all(&sequence);
-            let _ = std::io::stdout().flush();
-        }
-    }
-
     // ── Git mode ────────────────────────────────────────────────
     pub(crate) fn enter_git_mode(&mut self) {
         let Some(root) = &self.git.repo_root else {
@@ -2279,6 +2270,7 @@ impl App {
             return;
         };
         self.git_mode.open(root);
+        self.clear_preview_interaction();
         if self.git_mode.commits.is_empty()
             && let Some(tip) = self.git.first_commits.first()
             && let Some((_, repo)) = &self.repo_cache
@@ -2305,6 +2297,7 @@ impl App {
     /// inner header. No-op if no commit is currently on screen.
     pub(crate) fn git_mode_toggle_message(&mut self) {
         if let Some(ci) = self.git_mode.header_commit_index() {
+            self.sel.invalidate_text();
             self.git_mode.toggle_header_expanded(ci);
         }
     }
@@ -2669,12 +2662,14 @@ pub(crate) fn draw(f: &mut ratatui::Frame, app: &mut App) {
     app.flush_nav_preview();
     let area = f.area();
     if area.is_empty() {
+        app.sel.invalidate_text();
         return;
     }
 
     // Global search overlay replaces the file/preview view entirely while active.
     // Dialogs still render on top of it (AGENTS.md invariant #4).
     if app.search.active {
+        app.sel.invalidate_text();
         ui::search::draw_search(f, area, app);
         ui::dialogs::draw_dialogs(f, area, app);
         return;
@@ -2698,9 +2693,6 @@ pub(crate) fn draw(f: &mut ratatui::Frame, app: &mut App) {
     // ── Header ─────────────────────────────────────────────────
     ui::header::draw_header(f, header, app);
 
-    // ── Footer ─────────────────────────────────────────────────
-    ui::helpers::render_footer(f, footer, footer_hints(app));
-
     // ── Content area ───────────────────────────────────────────
     let panes = split_list_preview(content, 30);
 
@@ -2720,6 +2712,7 @@ pub(crate) fn draw(f: &mut ratatui::Frame, app: &mut App) {
 
     // ── Preview ────────────────────────────────────────────────
     ui::preview::draw_preview(f, panes.preview, app);
+    ui::helpers::render_footer(f, footer, footer_hints(app));
 
     // Modal picker overlays the content; dialogs still render above it.
     ui::picker::draw_picker(f, area, app);
@@ -2848,6 +2841,7 @@ mod test_support;
 mod tests {
     use super::*;
     use crate::action::key_to_action;
+    use std::io::Write;
     use std::fs;
     use crate::test_support::{TestDir, git as git_run};
 
@@ -3545,9 +3539,12 @@ mod tests {
         );
         // Dim `W×H` caption under the image.
         assert!(snapshot.contains("4\u{d7}2"), "caption missing:\n{snapshot}");
-        // The image area is excluded from text copy — the mirror holds blanks
-        // where the image sits (exercised via the selection overlay path).
-        assert!(!app.preview.image_areas.is_empty());
+        let area = app.preview.rect;
+        let selection = Selection {
+            anchor: (area.x, area.y),
+            end: (area.right() - 1, area.bottom() - 1),
+        };
+        assert_eq!(app.sel.text.copy(term.backend().buffer(), selection), None);
     }
 
     #[test]

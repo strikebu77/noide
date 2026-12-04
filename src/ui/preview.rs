@@ -7,7 +7,7 @@ use ratatui::{
 
 use crate::git::DiffLineKind;
 use crate::ui::helpers::{
-    button_style, fill_bg, put_str, render_centered, render_line_wrapped,
+    button_style, fill_bg, put_str, render_centered, render_line_wrapped, render_stream_row,
 };
 use crate::{
     App, HunkButtonRect, PressedButton,
@@ -146,38 +146,28 @@ impl<'a> SpanStyleCursor<'a> {
     }
 }
 
-/// Render the preview pane: diff view, syntax-highlighted file preview, or
-/// placeholder. Also renders the selection overlay when active.
-/// Mutates `app.preview.{content_x, content_w}`, `app.hunk_button_rects`,
-/// and `app.preview.screen_chars`.
+/// Render the preview pane and record the screen bounds of source text rows.
 pub(crate) fn draw_preview(f: &mut Frame, preview_area: Rect, app: &mut App) {
     app.hunk_button_rects.clear();
     let preview_area = preview_area.intersection(f.area());
+    if app.sel.text.area != preview_area {
+        app.sel.clear_selection();
+    }
+    app.sel.text.reset(preview_area);
     if preview_area.is_empty() {
         app.preview.content_w = 0;
         return;
     }
-    let preview_style = Style::default().fg(C_FG);
-    fill_bg(f, preview_area, preview_style);
-
-    let preview_h = preview_area.height as usize;
-    let preview_w = preview_area.width as usize;
-
+    fill_bg(f, preview_area, Style::default().fg(C_FG));
     let is_diff = !app.preview.diff.view.is_empty();
     let has_preview = is_diff || !app.preview.content.is_empty();
-    app.preview.content_x = preview_area.x;
-    // Rebuilt every frame by whichever branch draws images; the selection
-    // overlay below reads it to leave image cells untouched.
-    app.preview.image_areas.clear();
 
     if let Some(placeholder) = app.preview.placeholder {
         render_centered(f, preview_area, placeholder);
     } else if !is_diff && !app.git_mode.active && app.preview.image.is_some() {
-        // Pane image is main-view state (like diff_mode); never let a stale
-        // one bleed into git mode's pane when a commit diff came up empty.
         draw_pane_image(f, preview_area, app);
     } else if !is_diff && app.preview.stream.is_some() {
-        draw_stream_preview(f, preview_area, &mut app.preview);
+        draw_stream_preview(f, preview_area, &mut app.preview, &mut app.sel.text);
     } else if !has_preview && app.selected_entry().is_some() {
         render_centered(f, preview_area, "(no preview)");
     } else if has_preview {
@@ -193,69 +183,8 @@ pub(crate) fn draw_preview(f: &mut Frame, preview_area: Rect, app: &mut App) {
         }
     }
 
-    // ── Selection overlay ──────────────────────────────────────
-    if let Some(ref sel) = app.sel.selection {
-        // Cells under an image are excluded twice below: their symbols are
-        // protocol payload (not copyable text), and REVERSE-ing a kitty
-        // placeholder cell would flip the fg color that encodes the image id.
-        let img_areas = app.preview.image_areas.clone();
-        let in_image = |x: u16, y: u16| {
-            img_areas
-                .iter()
-                .any(|r| x >= r.x && x < r.right() && y >= r.y && y < r.bottom())
-        };
-        // Reuse buffer if dimensions match, otherwise reallocate.
-        let sc = &mut app.preview.screen_chars;
-        if sc.len() != preview_h || sc.first().map_or(true, |r| r.len() != preview_w) {
-            *sc = vec![vec![' '; preview_w]; preview_h];
-        } else {
-            for row in sc.iter_mut() { row.fill(' '); }
-        }
-        for ry in 0..preview_h {
-            let y = preview_area.y + ry as u16;
-            for rx in 0..preview_w {
-                let x = preview_area.x + rx as u16;
-                app.preview.screen_chars[ry][rx] = if in_image(x, y) {
-                    ' '
-                } else {
-                    f.buffer_mut()[(x, y)].symbol().chars().next().unwrap_or(' ')
-                };
-            }
-        }
-
-        let (sx, sy, ex, ey) = sel.normalized();
-        let content_start = app.preview.content_x;
-        let content_col = (content_start.saturating_sub(preview_area.x)) as usize;
-        for y in sy..=ey {
-            if y < preview_area.y || y >= preview_area.y + preview_area.height {
-                continue;
-            }
-            let row_idx = (y - preview_area.y) as usize;
-            if row_idx >= app.preview.screen_chars.len() {
-                continue;
-            }
-            let row = &app.preview.screen_chars[row_idx];
-
-            let last_content_col = match row[content_col.min(row.len())..].iter().rposition(|&c| c != ' ') {
-                Some(i) => content_col + i,
-                None => continue,
-            };
-            let last_content_x = preview_area.x + last_content_col as u16;
-
-            let x_start = if y == sy { sx.max(content_start) } else { content_start };
-            let x_end = if y == ey { ex.min(last_content_x) } else { last_content_x };
-            if x_start > x_end {
-                continue;
-            }
-
-            for x in x_start..=x_end {
-                if in_image(x, y) {
-                    continue;
-                }
-                let cell = &mut f.buffer_mut()[(x, y)];
-                cell.set_style(cell.style().add_modifier(Modifier::REVERSED));
-            }
-        }
+    if let Some(selection) = app.sel.selection {
+        app.sel.text.highlight(f.buffer_mut(), selection);
     }
 }
 
@@ -292,7 +221,6 @@ fn draw_pane_image(f: &mut Frame, area: Rect, app: &mut App) {
                             psize.height.min(img_box.height),
                         );
                         f.render_widget(ratatui_image::Image::new(p), dst);
-                        app.preview.image_areas.push(dst);
 
                         let caption = app.img.caption(*dims);
                         let cap_y = area.bottom().saturating_sub(1);
@@ -362,7 +290,7 @@ fn draw_diff(f: &mut Frame, inner: Rect, preview_area: Rect, app: &mut App) {
 
     let content_x = inner.x + gutter_w.min(inner.width);
     let content_w = inner.width.saturating_sub(gutter_w);
-    app.preview.content_x = content_x;
+    app.sel.text.content_x = content_x;
     app.preview.content_w = content_w as usize;
     if content_w == 0 || inner.is_empty() { return; }
     app.preview.clamp_scroll(app.preview.scroll, app.preview.voffset);
@@ -627,7 +555,11 @@ fn draw_diff(f: &mut Frame, inner: Rect, preview_area: Rect, app: &mut App) {
                 (ch, style)
             });
         let overlaid = overlay_search_hit(styled_chars, hits, start);
-        render_line_wrapped(f, overlaid, content_x, right, &mut y, skip, inner.bottom());
+        let text = dl.text();
+        render_line_wrapped(
+            f, &text[start..], overlaid, &mut app.sel.text, &mut y, skip,
+            start != 0, dl.old_lineno.is_some() || dl.new_lineno.is_some(), inner.bottom(),
+        );
     }
 
     // ── Inline image blocks ────────────────────────────────────
@@ -640,7 +572,6 @@ fn draw_diff(f: &mut Frame, inner: Rect, preview_area: Rect, app: &mut App) {
     // one-line note until the background decoder result lands.
     if !image_hits.is_empty() {
         let img_area = Rect::new(content_x, inner.y, content_w, inner.height);
-        let mut areas: Vec<Rect> = Vec::new();
         for (si, slot) in app.preview.diff.images.iter().enumerate() {
             let Some(&(_, row_within, first_y)) =
                 image_hits.iter().find(|&&(s, _, _)| s == si)
@@ -664,16 +595,6 @@ fn draw_diff(f: &mut Frame, inner: Rect, preview_area: Rect, app: &mut App) {
                         ratatui_image::sliced::SlicedImage::new(proto, pos),
                         img_area,
                     );
-                    let y0 = img_top.max(inner.y as i32);
-                    let y1 = (img_top + size.height as i32).min(inner.bottom() as i32);
-                    if y1 > y0 {
-                        areas.push(Rect::new(
-                            content_x + x_off,
-                            y0 as u16,
-                            size.width.min(content_w),
-                            (y1 - y0) as u16,
-                        ));
-                    }
                 }
                 None => {
                     let msg = slot.failed.unwrap_or("(decoding image\u{2026})");
@@ -684,7 +605,6 @@ fn draw_diff(f: &mut Frame, inner: Rect, preview_area: Rect, app: &mut App) {
                 }
             }
         }
-        app.preview.image_areas.extend(areas);
     }
 
     // ── Fixed diff footer ─────────────────────────────────────
@@ -758,13 +678,16 @@ fn draw_diff(f: &mut Frame, inner: Rect, preview_area: Rect, app: &mut App) {
 
 // ── Normal file preview ────────────────────────────────────────
 
-fn draw_stream_preview(f: &mut Frame, area: Rect, preview: &mut crate::preview::PreviewState) {
+fn draw_stream_preview(
+    f: &mut Frame, area: Rect, preview: &mut crate::preview::PreviewState,
+    rows: &mut crate::clipboard::SelectableText,
+) {
     let stream = preview.stream.as_mut().unwrap();
     let gutter = stream.gutter();
     let gutter = if gutter <= area.width.saturating_sub(2) as usize { gutter } else { 0 };
     let content_x = (area.x + 1 + gutter as u16).min(area.right());
     let width = area.right() - content_x;
-    preview.content_x = content_x;
+    rows.content_x = content_x;
     preview.content_w = width as usize;
     stream.request_page(width as usize, area.height as usize);
 
@@ -782,7 +705,11 @@ fn draw_stream_preview(f: &mut Frame, area: Rect, preview: &mut crate::preview::
                 let text = format!("{number:>width$} ", width = gutter - 1);
                 put_str(f, area.x + 1, y, content_x, &text, number_style);
             }
-            put_str(f, content_x, y, area.right(), &row.text, text_style);
+            let (end, ascii) = render_stream_row(f, &row.text, content_x, area.right(), y, text_style);
+            if width > 0 {
+                let plain = ascii.then(|| &row.text[..usize::from(end - content_x)]);
+                rows.push(y, end, row.line_number.is_none(), plain);
+            }
         }
     }
 }
@@ -804,7 +731,7 @@ fn draw_file_preview(f: &mut Frame, inner: Rect, app: &mut App) {
 
     let content_x = inner.x + gutter_w.min(inner.width);
     let content_w = inner.width.saturating_sub(gutter_w);
-    app.preview.content_x = content_x;
+    app.sel.text.content_x = content_x;
     app.preview.content_w = content_w as usize;
     if content_w == 0 || inner.is_empty() { return; }
     app.preview.clamp_scroll(app.preview.scroll, app.preview.voffset);
@@ -829,7 +756,6 @@ fn draw_file_preview(f: &mut Frame, inner: Rect, app: &mut App) {
         Vec::new()
     };
 
-    let right = content_x + content_w;
     let mut y = inner.y;
     for line_idx in app.preview.scroll..total_lines {
         if y >= inner.bottom() {
@@ -848,21 +774,21 @@ fn draw_file_preview(f: &mut Frame, inner: Rect, app: &mut App) {
         }
 
         let hits: &[(usize, usize)] = hit_ranges(&hit_map, line_idx + 1);
+        let (s, e) = app.preview.line_spans[line_idx];
+        let text = &app.preview.content[s..e];
         if let Some(hl_spans) = app.preview.highlights.get(line_idx) {
             let styled_chars = hl_spans
                 .iter()
                 .flat_map(|(text, style)| text.chars().map(move |ch| (ch, *style)));
             let overlaid = overlay_search_hit(styled_chars, hits, 0);
-            render_line_wrapped(f, overlaid, content_x, right, &mut y, skip, inner.bottom());
+            render_line_wrapped(f, text, overlaid, &mut app.sel.text, &mut y, skip, false, true, inner.bottom());
         } else {
-            let (s, e) = app.preview.line_spans[line_idx];
-            let text = &app.preview.content[s..e];
             let (start, skip) = wrapped_ascii_start(text, content_w, skip, false);
-            let styled_chars = text[start..]
-                .chars()
-                .map(|ch| (ch, preview_style));
+            let styled_chars = text[start..].chars().map(|ch| (ch, preview_style));
             let overlaid = overlay_search_hit(styled_chars, hits, start);
-            render_line_wrapped(f, overlaid, content_x, right, &mut y, skip, inner.bottom());
+            render_line_wrapped(
+                f, &text[start..], overlaid, &mut app.sel.text, &mut y, skip, start != 0, true, inner.bottom(),
+            );
         }
     }
 }

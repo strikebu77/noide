@@ -351,6 +351,9 @@ fn draw_footer(f: &mut Frame, footer: Rect, app: &App) {
             }
         }
     }
+    if app.sel.selection.is_some() {
+        hints.push(("Ctrl+C", "copy"));
+    }
     hints.push(("b", "branch"));
     hints.push(("f", "auto-fetch"));
     hints.push(("Shift+G", "exit"));

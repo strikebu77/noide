@@ -69,15 +69,12 @@ pub fn process_mouse(app: &mut App, me: MouseEvent) -> bool {
     let preview = app.preview.rect.contains(pos);
     match me.kind {
         MouseEventKind::ScrollUp | MouseEventKind::ScrollDown if preview => {
-            if !log {
-                app.sel.selection = None;
-            }
             app.apply(if me.kind == MouseEventKind::ScrollUp {
                 Action::ScrollUp
             } else {
                 Action::ScrollDown
             });
-            log
+            true
         }
         MouseEventKind::ScrollUp | MouseEventKind::ScrollDown if list.contains(pos) => {
             let (state, max) = if log {
@@ -97,9 +94,9 @@ pub fn process_mouse(app: &mut App, me: MouseEvent) -> bool {
             true
         }
         MouseEventKind::Down(MouseButton::Left) => {
-            if !log && !preview {
-                app.sel.selection = None;
-            }
+            let cleared = app.sel.selection.is_some() || app.sel.pressed_button.is_some();
+            app.sel.clear_selection();
+            app.sel.pressed_button = None;
             if let Some(button) = button_at(app, pos) {
                 app.sel.pressed_button = Some(button);
             } else if list.contains(pos) {
@@ -121,16 +118,19 @@ pub fn process_mouse(app: &mut App, me: MouseEvent) -> bool {
                         app.update_preview_auto();
                     }
                 }
-            } else if !log && preview {
+            } else if preview && app.sel.text.starts_at(pos) {
                 let cell = (pos.x, pos.y);
                 app.sel.selection = Some(Selection { anchor: cell, end: cell });
+                app.sel.dragging = true;
             } else {
-                return false;
+                return cleared;
             }
             true
         }
         MouseEventKind::Up(MouseButton::Left) => {
-            let Some(pressed) = app.sel.pressed_button.take() else { return false };
+            let moved = app.sel.move_endpoint(pos);
+            app.sel.dragging = false;
+            let Some(pressed) = app.sel.pressed_button.take() else { return moved };
             if button_at(app, pos) == Some(pressed) {
                 match pressed {
                     PressedButton::Sync => {
@@ -150,15 +150,7 @@ pub fn process_mouse(app: &mut App, me: MouseEvent) -> bool {
             }
             true
         }
-        MouseEventKind::Drag(MouseButton::Left) if !log => {
-            let Some(sel) = &mut app.sel.selection else { return false };
-            let rect = app.preview.rect;
-            sel.end = (
-                pos.x.clamp(rect.x, rect.x + rect.width.saturating_sub(1)),
-                pos.y.clamp(rect.y, rect.y + rect.height.saturating_sub(1)),
-            );
-            true
-        }
+        MouseEventKind::Drag(MouseButton::Left) => app.sel.move_endpoint(pos),
         _ => false,
     }
 }
@@ -260,6 +252,18 @@ pub fn process_key(app: &mut App, key: event::KeyEvent) -> bool {
         return process_search_key(app, key);
     }
 
+    if matches!(key.code, KeyCode::Char('c' | 'C'))
+        && key.modifiers.contains(event::KeyModifiers::CONTROL)
+    {
+        app.sel.copy_requested = app.sel.selection.is_some();
+        return false;
+    }
+    let cleared = app.sel.selection.is_some();
+    app.sel.clear_selection();
+    if cleared && key.code == KeyCode::Esc {
+        return false;
+    }
+
     if key.code == KeyCode::Char('f') && key.modifiers.is_empty() {
         if let Some(root) = &app.git.repo_root {
             match (crate::git::autofetch::AutoFetchRepo::open(root), &app.sync.auto_fetch_settings) {
@@ -281,6 +285,7 @@ pub fn process_key(app: &mut App, key: event::KeyEvent) -> bool {
 
     // Shift+F opens the search overlay.
     if key.code == KeyCode::Char('F') {
+        app.sel.invalidate_text();
         app.search.open();
         return false;
     }
@@ -296,23 +301,6 @@ pub fn process_key(app: &mut App, key: event::KeyEvent) -> bool {
         app.open_branch_picker();
         return false;
     }
-
-    // Copy selection with Ctrl+C (Cmd+C on macOS terminals)
-    if app.sel.selection.is_some() {
-        let ctrl = key.modifiers.contains(event::KeyModifiers::CONTROL);
-        if ctrl && key.code == KeyCode::Char('c') {
-            app.copy_selection_to_clipboard();
-            return false;
-        }
-        // Esc clears selection without quitting
-        if key.code == KeyCode::Esc {
-            app.sel.selection = None;
-            return false;
-        }
-    }
-
-    // Any other key clears selection
-    app.sel.selection = None;
 
     // Hunk keys read diff state — rebuild a navigation-stale preview first
     // so diff_mode and the hunk list reflect the current selection.

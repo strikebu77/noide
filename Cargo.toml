@@ -28,6 +28,7 @@ ratatui-image = { version = "11", default-features = false, features = ["crosste
 shlex = "1"
 similar = "2"
 trash = "5"
+unicode-segmentation = "1"
 notify = { version = "7", default-features = false, features = ["macos_fsevent"] }
 syntect = { version = "5", default-features = false, features = ["regex-fancy"] }
 two-face = { version = "0.5", default-features = false, features = ["syntect-fancy"] }

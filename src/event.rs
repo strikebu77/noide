@@ -155,23 +155,23 @@ pub(crate) fn run(
             term.swap_buffers();
             term.swap_buffers();
         }
-        // DEC 2026 synchronized-update bracket: the terminal keeps showing
-        // the last complete frame until End lands, so a frame can never be
-        // seen half-applied (tearing on fast GPU terminals; under tmux 3.7+
-        // the pane output is buffered the same way). Markers ride the same
-        // BufWriter as the frame bytes — ordering guaranteed by
-        // construction, one flush total — and End is written even if the
-        // draw fails, because a stuck ?2026h freezes repaints for the
-        // terminal's own ~1s timeout. The editor/auth-retry handoffs below
-        // run outside this bracket: raw mode is suspended there and the
-        // bracket must never span it.
+        // A successful draw flushes the backend. Retain its completed buffer
+        // for clipboard reads until the next draw, and close the bracket on
+        // the same terminal even when drawing fails partway through.
         write!(term.backend_mut().writer_mut(), "{SYNC_BEGIN}")?;
-        // `.map(|_| ())` drops the CompletedFrame (which borrows `term`)
-        // immediately so the End marker can go through the same writer.
-        let draw_result = term.draw(|f| draw(f, app)).map(|_| ());
-        write!(term.backend_mut().writer_mut(), "{SYNC_END}")?;
-        term.backend_mut().flush()?;
-        draw_result?;
+        let frame = match term.draw(|f| draw(f, app)) {
+            Ok(frame) => {
+                let mut out = io::stdout().lock();
+                out.write_all(SYNC_END.as_bytes())?;
+                out.flush()?;
+                frame
+            }
+            Err(error) => {
+                write!(term.backend_mut().writer_mut(), "{SYNC_END}")?;
+                term.backend_mut().flush()?;
+                return Err(error);
+            }
+        };
         last_frame = Instant::now();
         mouse_redraw_due = None;
 
@@ -407,6 +407,7 @@ pub(crate) fn run(
             }
             if app.ready_for_git_status() { break; }
             if app.preview.stream.as_mut().is_some_and(|stream| stream.poll()) {
+                app.sel.invalidate_text();
                 break;
             }
             // Wake as soon as a search result or Git log row arrives.
@@ -430,6 +431,23 @@ pub(crate) fn run(
                 match graphics.read()? {
                     Event::Key(key) => {
                         quit |= input::process_key(app, key);
+                        if std::mem::take(&mut app.sel.copy_requested) {
+                            if let Some(selection) = app.sel.selection
+                                && let Some(text) = app.sel.text.copy(frame.buffer, selection)
+                            {
+                                let sequence = crate::clipboard::osc52_sequence(
+                                    text.as_bytes(), env::var_os("TMUX").is_some(),
+                                );
+                                let mut out = io::stdout().lock();
+                                if let Err(error) = out.write_all(&sequence).and_then(|()| out.flush()) {
+                                    app.dialog.error = Some(format!("Could not copy selection: {error}"));
+                                    break;
+                                }
+                            }
+                            if !immediate_redraw && mouse_redraw_due.is_none() && !resize_debounce.pending() {
+                                continue;
+                            }
+                        }
                         // Navigation repeats and queued search edits coalesce. Flush other actions
                         // now so pending checkout/editor work starts before any
                         // subsequent input can change its target context.
@@ -452,6 +470,15 @@ pub(crate) fn run(
                                     mouse_redraw_due = Some(deadline);
                                 }
                             }
+                        } else {
+                            let now = Instant::now();
+                            if immediate_redraw
+                                || mouse_redraw_due.is_some_and(|deadline| now >= deadline)
+                                || resize_debounce.settled(now)
+                            {
+                                break;
+                            }
+                            continue;
                         }
                     }
                     // Record the newest size and keep draining; the repaint
@@ -460,8 +487,10 @@ pub(crate) fn run(
                     // the outer loop then arms the full repaint).
                     Event::Resize(w, h) => {
                         last_size = (w, h);
+                        app.sel.invalidate_text();
                         resize_debounce.observed();
                     }
+                    Event::FocusLost => app.sel.dragging = false,
                     // Refresh-on-focus: safety net for anything the watcher
                     // missed while another program had the terminal (lazygit /
                     // yazi pattern). reload_dir_bg() refreshes status off-thread.
@@ -516,6 +545,7 @@ pub(crate) fn run(
                     let size = terminal::size()?;
                     if size != last_size {
                         last_size = size;
+                        app.sel.invalidate_text();
                         resize_debounce.observed();
                     }
                 }

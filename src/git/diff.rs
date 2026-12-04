@@ -92,6 +92,16 @@ pub struct DiffViewLine {
     pub file_status: Option<GitFileStatus>,
 }
 
+impl DiffViewLine {
+    pub(crate) fn text(&self) -> std::borrow::Cow<'_, str> {
+        match self.spans.as_slice() {
+            [] => "".into(),
+            [span] => span.text().into(),
+            spans => spans.iter().map(InlineSpan::text).collect::<String>().into(),
+        }
+    }
+}
+
 /// One file's slice of a diff view: each side's full text (for lazy, in-order
 /// syntax highlighting) plus the `[view_start, view_end)` range of
 /// [`DiffLoadResult::view`] rows it owns, so the renderer can map a row back to

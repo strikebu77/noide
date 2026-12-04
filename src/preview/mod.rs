@@ -12,9 +12,7 @@ use crate::{DiffState, HlState, visual_row_count};
 mod stream;
 pub(crate) use stream::TextStream;
 
-/// All preview-pane state: file content (or diff), scroll, syntax
-/// highlighting, screen-mirror buffer for selection extraction. Owned
-/// by App as `app.preview`.
+/// All preview-pane state: file content (or diff), scroll and highlighting.
 #[derive(Default)]
 pub(crate) struct PreviewState {
     pub(crate) content: String,
@@ -25,8 +23,6 @@ pub(crate) struct PreviewState {
     pub(crate) voffset: usize,
     /// Text content width (for visual row calculations).
     pub(crate) content_w: usize,
-    /// Screen x where preview content starts (after gutter/line numbers).
-    pub(crate) content_x: u16,
     /// Visible height of the preview area (for scroll clamping).
     pub(crate) height: usize,
     pub(crate) rect: Rect,
@@ -48,18 +44,11 @@ pub(crate) struct PreviewState {
     /// *diffs* live in `diff.images`). Bytes are stashed here; an idle slice
     /// starts the single background decoder and later drains its result.
     pub(crate) image: Option<PaneImg>,
-    /// Screen areas covered by images this frame (pane image or diff image
-    /// blocks). The selection overlay skips them: REVERSE-ing a kitty
-    /// placeholder cell would corrupt the fg-color-encoded image id, and
-    /// their cells hold protocol payloads, not copyable text.
-    pub(crate) image_areas: Vec<Rect>,
     /// Up/Down navigation only marks the preview stale; it is rebuilt once
     /// per frame (in `draw`) so a burst of key repeats costs one rebuild,
     /// not one per key — same coalescing pattern as git mode's
     /// `preview_dirty`. Cleared by `App::update_preview`.
     pub(crate) nav_dirty: bool,
-    /// Text content of each screen row in the preview area, for copy extraction.
-    pub(crate) screen_chars: Vec<Vec<char>>,
 }
 
 impl PreviewState {
@@ -155,19 +144,20 @@ impl PreviewState {
                     | DiffLineKind::HunkHeader
                     | DiffLineKind::HunkButtons
                     | DiffLineKind::HunkFooter
+                    | DiffLineKind::FileHeader
                     | DiffLineKind::Image => 1,
                     _ => match dl.spans.as_slice() {
                         [span] if span.is_ascii_without_tabs() => {
                             span.text().len().div_ceil(w).max(1)
                         }
-                        spans => visual_row_count(spans.iter().map(|s| s.text()), w),
+                        _ => visual_row_count(&dl.text(), w),
                     },
                 })
                 .unwrap_or(1)
         } else {
             self.line_spans
                 .get(idx)
-                .map(|&(s, e)| visual_row_count([&self.content[s..e]], w))
+                .map(|&(s, e)| visual_row_count(&self.content[s..e], w))
                 .unwrap_or(1)
         }
     }
@@ -261,7 +251,6 @@ impl PreviewState {
     pub(crate) fn take_for_refresh(&mut self) -> Self {
         let empty = Self {
             content_w: self.content_w,
-            content_x: self.content_x,
             height: self.height,
             rect: self.rect,
             diff_mode: self.diff_mode,

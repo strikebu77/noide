@@ -6,6 +6,7 @@
 
 - `cargo run` starts the app. `cargo build --release` builds `target/release/noide`. `cargo test` runs the Rust tests.
 - `make install` and `make uninstall` manage the local Cargo installation. `make build` builds the Docker dev image. Use `make run`, `make dev`, or `make shell` to work in it.
+- To measure preview selection and copy performance, use `cargo test --release selection_measurement -- --ignored --nocapture`.
 - To measure diff performance, use `cargo test --release diff_refresh_measurement -- --ignored --nocapture` for refreshes or substitute `diff_navigation_measurement` for navigation. `python3 tests/search_latency.py target/release/noide` measures search latency.
 - `python3 tests/history_latency.py target/release/noide` measures time to the latest commit's diff and the full log page on linear and merged histories. Add `--changed-files 3000` to include staged and unstaged file counts. Pass two release binaries to compare them on the same repository.
 - `python3 tests/status_latency.py target/release/noide --changed 3` measures saves, directory expansion, working diffs and ignore rule edits in completed terminal frames. It creates 100,003 committed files by default. Pass two release binaries for a comparison on the same worktree.
@@ -20,7 +21,7 @@
 - **Explore history.** The Git log opens at the latest commit. You can browse the first rows while the rest of the 500-commit page loads in topological order. Staged and unstaged rows refresh across the whole worktree, including when you open the log from a subdirectory. Combined diffs use the latest complete file list. An open unstaged file or small combined diff follows saves during a status scan. Expand a row to browse its files. Select a commit for a combined hunk view or a file for its full read-only diff.
 - **Switch and sync.** The header shows the branch, repository operation, stashes, and upstream counts when applicable. It updates when you initialize Git in the open directory or when shared refs change in a linked worktree. Click the branch to switch or the sync button to pull then push. Auto-fetch requires opt-in per worktree.
 - **Search.** Recursive search streams matching file and directory names before matching lines. Opening a line reveals its location in the preview. Keeping the query preserves highlights within the search root.
-- **Use the mouse.** Click a folder or commit to expand it. The wheel moves the browser or log selection over the list and scrolls the preview over the pane. Drag across preview text to select it for clipboard copy.
+- **Use the mouse.** Click a folder or commit to expand it. The wheel moves the browser or log selection over the list and scrolls the preview over the pane. Drag across file previews or diffs in the browser or Git log. Copy with `Ctrl+C`. Copy joins soft-wrapped rows, preserves blank lines and spaces, and copies tabs as displayed spaces.
 
 ## Key bindings
 
@@ -32,7 +33,8 @@ Uppercase letters mean Shift plus the letter. Shortcuts depend on the active vie
 | Browser | `Left` / `Backspace` | Collapse the parent of a nested entry, including a tracked deletion, or go up a directory from a top-level filesystem entry |
 | Browser | `e`, `o`, `t` | Edit the selected file, open the current directory in the system file manager, or quit and cd here with shell integration |
 | Browser | `q` / `Esc` | Quit. `Esc` clears an active text selection first |
-| Browser | `Ctrl+C`, `Ctrl+L` | Copy selected text via OSC 52, or force a redraw (`Ctrl+L` also works in search and the log) |
+| Browser or log preview | Left drag, `Ctrl+C`, `Esc` | Select file or diff text, copy via OSC 52, or clear the selection |
+| Browser, log, search or branch picker | `Ctrl+L` | Force a redraw |
 | Browser | `F`, `G` | Open search or browse the worktree’s Git log as it loads, starting at the latest commit |
 | Browser or log | `b`, `f` | Open the branch picker or confirm toggling auto-fetch for this worktree |
 | Browser or log | `Shift+↑` / `Shift+↓`, `n` / `N` | Scroll the preview by line, or jump to the next / previous diff hunk |

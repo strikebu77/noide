@@ -1,4 +1,6 @@
 use crate::TAB_WIDTH;
+use ratatui::buffer::CellWidth;
+use unicode_segmentation::UnicodeSegmentation;
 
 /// Passive list rebuilds keep the selected item on the same screen row when
 /// entries are inserted/removed above it. Offsets, like selection, index rows.
@@ -101,29 +103,60 @@ pub(crate) fn editor_command(editor: &std::ffi::OsStr, path: &std::path::Path) -
     Ok(command)
 }
 
-/// Count wrapped rows, carrying the tab column across styled spans.
-pub(crate) fn visual_row_count<'a>(
-    spans: impl IntoIterator<Item = &'a str>,
-    content_w: usize,
-) -> usize {
-    if content_w == 0 {
+/// The first grapheme of a nonempty preview string. Ordinary ASCII needs no
+/// Unicode segmentation, but an ASCII base can still have combining marks.
+#[inline]
+pub(crate) fn preview_glyph(text: &str) -> &str {
+    let bytes = text.as_bytes();
+    if bytes[0].is_ascii() && bytes.get(1).is_none_or(u8::is_ascii) {
+        &text[..1]
+    } else {
+        text.graphemes(true).next().unwrap()
+    }
+}
+
+/// Keep terminal controls inert and give isolated zero-width graphemes and
+/// glyphs too wide for the entire pane a visible, single-column replacement.
+#[inline]
+pub(crate) fn preview_symbol(glyph: &str, width: usize) -> (&str, usize) {
+    if let [byte] = glyph.as_bytes() {
+        return if byte.is_ascii_control() { ("�", 1) } else { (glyph, 1) };
+    }
+    if glyph.chars().next().is_some_and(char::is_control) {
+        return ("�", 1);
+    }
+    let cells = usize::from(glyph.cell_width());
+    if cells == 0 || cells > width { ("�", 1) } else { (glyph, cells) }
+}
+
+/// Count wrapped display rows using the same glyph widths as the renderer.
+pub(crate) fn visual_row_count(mut text: &str, width: usize) -> usize {
+    if width == 0 {
         return 1;
     }
-    let tw = TAB_WIDTH as usize;
-    let mut cells = 0usize;
-    for span in spans {
-        let mut start = 0;
-        for tab in memchr::memchr_iter(b'\t', span.as_bytes()) {
-            cells += span[start..tab].chars().count();
-            // Wrapping happens when the next cell is emitted. A tab after
-            // an exactly full row still takes its width from that column.
-            let col = if cells == 0 { 0 } else { (cells - 1) % content_w + 1 };
-            cells += tw - col % tw;
-            start = tab + 1;
-        }
-        cells += span[start..].chars().count();
+    if text.is_ascii() && memchr::memchr(b'\t', text.as_bytes()).is_none() {
+        return text.len().div_ceil(width).max(1);
     }
-    cells.saturating_sub(1) / content_w + 1
+    let tab_width = usize::from(TAB_WIDTH);
+    let mut rows = 1;
+    let mut column = 0;
+    while !text.is_empty() {
+        let glyph = preview_glyph(text);
+        text = &text[glyph.len()..];
+        if glyph == "\t" {
+            let end = column + tab_width - column % tab_width;
+            rows += (end - 1) / width;
+            column = (end - 1) % width + 1;
+        } else {
+            let (_, cells) = preview_symbol(glyph, width);
+            if column + cells > width {
+                rows += 1;
+                column = 0;
+            }
+            column += cells;
+        }
+    }
+    rows
 }
 
 #[cfg(test)]
@@ -131,10 +164,11 @@ mod tests {
     use super::visual_row_count;
 
     #[test]
-    fn wrapped_row_count_preserves_tab_columns_and_counts_unicode_chars() {
-        assert_eq!(visual_row_count(["abc", "\t", "z"], 3), 2);
-        assert_eq!(visual_row_count(["é\t", "字", "\tz"], 2), 5);
-        assert_eq!(visual_row_count(["", "abc"], 3), 1);
-        assert_eq!(visual_row_count([""], 3), 1);
+    fn wrapped_row_count_preserves_tab_columns_and_counts_terminal_cells() {
+        assert_eq!(visual_row_count("abc\tz", 3), 2);
+        assert_eq!(visual_row_count("é\t字\tz", 2), 5);
+        assert_eq!(visual_row_count("ae\u{301}👩‍💻", 3), 2);
+        assert_eq!(visual_row_count("abc", 3), 1);
+        assert_eq!(visual_row_count("", 3), 1);
     }
 }

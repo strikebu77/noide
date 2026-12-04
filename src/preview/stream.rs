@@ -13,6 +13,8 @@ use std::time::SystemTime;
 use crate::{BINARY_CHECK_BYTES, TAB_WIDTH};
 
 const BLOCK_BYTES: usize = 64 * 1024;
+// Leave lookahead at a block boundary for multi-codepoint glyphs.
+const GLYPH_LOOKAHEAD: usize = 256;
 const HISTORY_ROWS: usize = 64;
 const MAX_CHECKPOINTS: usize = 4096;
 
@@ -494,20 +496,41 @@ impl Viewport {
                 _ => {
                     let prefix = &bytes[..bytes.len().min(self.width - column)];
                     let end = memchr::memchr3(b'\r', b'\n', b'\t', prefix).unwrap_or(prefix.len());
-                    let valid = match std::str::from_utf8(&prefix[..end]) {
-                        Ok(text) => text,
-                        Err(error) => std::str::from_utf8(&prefix[..error.valid_up_to()]).unwrap(),
+                    let prefix = &prefix[..end];
+                    let mut ascii = if prefix.is_ascii() {
+                        prefix.len()
+                    } else {
+                        prefix.iter().take_while(|byte| byte.is_ascii()).count()
                     };
-                    if !valid.is_empty() {
-                        text.push_str(valid);
-                        at.byte += valid.len() as u64;
-                        column += valid.chars().count();
+                    if ascii > 0 && bytes.get(ascii).is_some_and(|byte| !byte.is_ascii()) {
+                        ascii -= 1; // The last ASCII byte may have a combining mark.
+                    }
+                    if ascii > 0 {
+                        text.push_str(std::str::from_utf8(&prefix[..ascii]).unwrap());
+                        at.byte += ascii as u64;
+                        column += ascii;
                         continue;
                     }
-                    let (ch, len) = decode_char(bytes);
-                    text.push(ch);
+                    let lookahead = &bytes[..bytes.len().min(GLYPH_LOOKAHEAD)];
+                    let valid = match std::str::from_utf8(lookahead) {
+                        Ok(valid) => valid,
+                        Err(error) => std::str::from_utf8(&lookahead[..error.valid_up_to()]).unwrap(),
+                    };
+                    let mut char_buf = [0; 4];
+                    let (glyph, len) = if valid.is_empty() {
+                        let (ch, len) = decode_char(bytes);
+                        (&*ch.encode_utf8(&mut char_buf), len)
+                    } else {
+                        let glyph = crate::util::preview_glyph(valid);
+                        (glyph, glyph.len())
+                    };
+                    let (symbol, cells) = crate::util::preview_symbol(glyph, self.width);
+                    if column + cells > self.width {
+                        break;
+                    }
+                    text.push_str(symbol);
                     at.byte += len as u64;
-                    column += 1;
+                    column += cells;
                 }
             }
         }
@@ -559,7 +582,7 @@ impl FileBlocks {
             len,
             start: 0,
             valid: 0,
-            data: vec![0; BLOCK_BYTES + 3].into_boxed_slice(),
+            data: vec![0; BLOCK_BYTES + GLYPH_LOOKAHEAD].into_boxed_slice(),
             canceled,
         }
     }

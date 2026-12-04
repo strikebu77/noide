@@ -41,7 +41,7 @@ Run `noide` in the directory you want to explore. The preview follows your selec
 
 In a changed file, use `n` and `N` to jump to the next or previous diff hunk. Press `s` to stage the hunk, `u` to unstage a staged hunk, or `Space` to stage or unstage the whole file. Press `d` to switch between the diff and the file.
 
-You can also click folders to expand them, scroll either pane with the mouse wheel, and drag across preview text to select it for copying with `Ctrl+C`. See the [full key bindings](AGENTS.md#key-bindings).
+You can also click folders to expand them, scroll either pane with the mouse wheel, and drag across file or diff text in the browser or Git log to select it for copying with `Ctrl+C`. See the [full key bindings](AGENTS.md#key-bindings).
 
 ## Quit to the current directory
 

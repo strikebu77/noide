@@ -551,62 +551,116 @@ pub(crate) fn fill_bg(f: &mut ratatui::Frame, area: Rect, style: Style) {
             // cover text, which still needs to be erased.
             if cell.symbol() != " " { cell.set_symbol(" "); }
             cell.set_style(style);
+            cell.diff_option = ratatui::buffer::CellDiffOption::None;
         }
     }
 }
 
-/// Render characters with wrapping, skipping the first `skip` visual rows.
-/// Used by both normal preview and diff rendering.
+/// Paint one glyph and mark any remaining cells it covers for hit-testing.
+fn put_preview_glyph(
+    buffer: &mut Buffer, x: u16, y: u16, glyph: &str, width: u16, style: Style,
+) {
+    buffer[(x, y)].set_symbol(glyph).set_style(style);
+    for cover in x + 1..x + width {
+        buffer[(cover, y)].set_diff_option(ratatui::buffer::CellDiffOption::Skip);
+    }
+}
+
+/// Render a logical preview line, skipping the visual rows above the pane.
+/// Styles follow the original characters even when a glyph spans style runs.
 pub(crate) fn render_line_wrapped(
     f: &mut ratatui::Frame,
-    chars: impl Iterator<Item = (char, Style)>,
-    content_x: u16,
-    right: u16,
+    mut text: &str,
+    mut styles: impl Iterator<Item = (char, Style)>,
+    rows: &mut crate::clipboard::SelectableText,
     y: &mut u16,
     skip: usize,
+    continued: bool,
+    selectable: bool,
     bottom: u16,
 ) {
-    let area = f.area();
-    let right = right.min(area.right());
-    let bottom = bottom.min(area.bottom());
-    if content_x < area.x || content_x >= right || *y < area.y || *y >= bottom {
-        return;
-    }
-    let mut x = content_x;
-    let mut vrow: usize = 0;
-    let mut char_buf = [0u8; 4];
-    for (ch, style) in chars {
-        if ch == '\t' {
-            let tab_stop = TAB_WIDTH - (x - content_x) % TAB_WIDTH;
-            for _ in 0..tab_stop {
-                if x >= right {
-                    if vrow >= skip { *y += 1; }
-                    x = content_x;
+    let (left, right) = (rows.content_x, rows.area.right());
+    let width = usize::from(right - left);
+    let mut x = left;
+    let mut vrow = 0;
+    let buffer = f.buffer_mut();
+    let mut finish_row = |y: &mut u16, x, vrow, ascii| {
+        if vrow >= skip {
+            if selectable {
+                rows.push(*y, x, continued || vrow > 0, ascii);
+            }
+            *y += 1;
+        }
+        *y >= bottom
+    };
+    let mut row_text = text;
+    let mut ascii = true;
+    while !text.is_empty() {
+        let rest = text;
+        let glyph = crate::util::preview_glyph(text);
+        text = &text[glyph.len()..];
+        let style = styles.next().map_or_else(Style::default, |(_, style)| style);
+        if glyph.len() > 1 {
+            let rest = glyph.chars().count() - 1;
+            if rest > 0 {
+                styles.nth(rest - 1);
+            }
+        }
+        if glyph == "\t" {
+            ascii = false;
+            let count = TAB_WIDTH - (x - left) % TAB_WIDTH;
+            for _ in 0..count {
+                if x == right {
+                    if finish_row(y, x, vrow, None) { return; }
+                    x = left;
                     vrow += 1;
-                    if *y >= bottom { return; }
                 }
                 if vrow >= skip {
-                    f.buffer_mut()[(x, *y)].set_symbol(" ").set_style(style);
+                    buffer[(x, *y)].set_style(style);
                 }
                 x += 1;
             }
         } else {
-            if x >= right {
-                if vrow >= skip { *y += 1; }
-                x = content_x;
+            let (symbol, cells) = crate::util::preview_symbol(glyph, width);
+            let cells = cells as u16;
+            if cells > right - x {
+                let prefix = ascii.then(|| &row_text[..row_text.len() - rest.len()]);
+                if finish_row(y, x, vrow, prefix) { return; }
+                x = left;
                 vrow += 1;
-                if *y >= bottom { return; }
+                row_text = rest;
+                ascii = true;
             }
+            ascii &= symbol.len() == 1;
             if vrow >= skip {
-                f.buffer_mut()[(x, *y)]
-                    .set_symbol(safe_char(ch).encode_utf8(&mut char_buf))
-                    .set_style(style);
+                put_preview_glyph(buffer, x, *y, symbol, cells, style);
             }
-            x += 1;
+            x += cells;
         }
-        if *y >= bottom { return; }
     }
-    if vrow >= skip { *y += 1; }
+    finish_row(y, x, vrow, ascii.then_some(row_text));
+}
+
+/// Streamed rows are already wrapped by the worker. Clip a cached row when
+/// a resized pane is waiting for its replacement page.
+pub(crate) fn render_stream_row(
+    f: &mut ratatui::Frame, mut text: &str, x: u16, right: u16, y: u16, style: Style,
+) -> (u16, bool) {
+    let mut col = x;
+    let mut ascii = true;
+    let width = usize::from(right - x);
+    let buffer = f.buffer_mut();
+    while !text.is_empty() && col < right {
+        let glyph = crate::util::preview_glyph(text);
+        let (symbol, cells) = crate::util::preview_symbol(glyph, width);
+        let cells = cells as u16;
+        if cells > right - col { break; }
+        ascii &= symbol.len() == 1;
+        put_preview_glyph(buffer, col, y, symbol, cells, style);
+        col += cells;
+        text = &text[glyph.len()..];
+    }
+    (col, ascii)
 }
 
 pub(crate) fn render_centered(f: &mut ratatui::Frame, area: Rect, text: &str) {

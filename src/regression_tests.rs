@@ -148,12 +148,13 @@ fn search_result_navigation_clears_the_previous_text_selection() {
     let mut app = f.app();
     app.state.select(app.find_unified_index(Path::new("a.txt"), false));
     app.update_preview_auto();
-    preview_cells(&mut app);
-    let x = app.preview.content_x;
+    let mut term = Terminal::new(ratatui::backend::TestBackend::new(120, 30)).unwrap();
+    let frame = term.draw(|frame| draw(frame, &mut app)).unwrap();
+    let x = app.sel.text.content_x;
     let y = app.preview.rect.y;
-    app.sel.selection = Some(Selection { anchor: (x, y), end: (x + 4, y) });
-    preview_cells(&mut app);
-    assert_eq!(app.extract_selection_text().as_deref(), Some("alpha"));
+    let selection = Selection { anchor: (x, y), end: (x + 4, y) };
+    app.sel.selection = Some(selection);
+    assert_eq!(app.sel.text.copy(frame.buffer, selection).as_deref(), Some("alpha"));
 
     app.search.open();
     app.search.set_results(vec![search::SearchHit::Line {
@@ -170,7 +171,7 @@ fn search_result_navigation_clears_the_previous_text_selection() {
     input::process_key(&mut app, enter);
     preview_cells(&mut app);
     assert_eq!(app.selected_entry().unwrap().path, Path::new("b.txt"));
-    assert_eq!(app.extract_selection_text(), None);
+    assert!(app.sel.selection.is_none());
 }
 
 #[test]
@@ -630,7 +631,7 @@ fn wrapped_previews_keep_search_highlights_after_scrolling() {
         };
         app.preview.voffset = match_column / width;
         term.draw(|frame| draw(frame, &mut app)).unwrap();
-        let x = app.preview.content_x + (match_column % width) as u16;
+        let x = app.sel.text.content_x + (match_column % width) as u16;
         let cell = &term.backend().buffer()[(x, app.preview.rect.y)];
         assert_eq!(cell.symbol(), "N");
         assert_eq!(cell.bg, C_SEARCH_HL_BG);
@@ -1415,6 +1416,129 @@ fn tiny_previews_clip_selection_and_diff_gutters() {
                 term.draw(|frame| draw(frame, &mut app)).unwrap();
             }
         }
+    }
+}
+
+#[test]
+fn selection_uses_release_position_and_copies_wrapped_unicode_text() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+
+    let f = TestDir::git();
+    fs::write(f.0.join("text"), "ab字e\u{301}👩‍💻\tZ  \r\n\r\nlast").unwrap();
+    let mut app = f.app();
+    app.state.select(app.find_unified_index(Path::new("text"), false));
+    app.update_preview_auto();
+    let area = Rect::new(0, 0, 8, 8); // five text columns after the gutter
+    app.preview.rect = area;
+    let mut term = Terminal::new(ratatui::backend::TestBackend::new(area.width, area.height)).unwrap();
+    let frame = term.draw(|f| ui::preview::draw_preview(f, area, &mut app)).unwrap();
+    let x = app.sel.text.content_x;
+    let mouse = |app: &mut App, kind, column, row| {
+        input::process_mouse(app, MouseEvent { kind, column, row, modifiers: KeyModifiers::NONE });
+    };
+    let left = MouseButton::Left;
+    mouse(&mut app, MouseEventKind::Down(left), x + 3, 0); // continuation of 字
+    mouse(&mut app, MouseEventKind::Up(left), x + 3, 0);
+    assert_eq!(app.sel.text.copy(frame.buffer, app.sel.selection.unwrap()).as_deref(), Some("字"));
+
+    mouse(&mut app, MouseEventKind::Down(left), x + 1, 4);
+    mouse(&mut app, MouseEventKind::Drag(left), x + 3, 0);
+    mouse(&mut app, MouseEventKind::Up(left), x + 2, 0);
+    mouse(&mut app, MouseEventKind::Drag(left), x + 1, 0); // no button press in progress
+    input::process_key(&mut app, KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+    assert!(app.sel.copy_requested);
+    assert_eq!(
+        app.sel.text.copy(frame.buffer, app.sel.selection.unwrap()).as_deref(),
+        Some("字e\u{301}👩‍💻  Z  \n\nla"),
+    );
+    let frame = term.draw(|f| ui::preview::draw_preview(f, area, &mut app)).unwrap();
+    assert!(frame.buffer[(x + 2, 0)].modifier.contains(Modifier::REVERSED));
+    assert!(frame.buffer[(x + 3, 0)].modifier.contains(Modifier::REVERSED));
+    assert!(!frame.buffer[(x + 1, 0)].modifier.contains(Modifier::REVERSED));
+    input::process_key(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(app.sel.selection.is_none());
+
+    mouse(&mut app, MouseEventKind::Down(left), x, 0);
+    input::process_key(&mut app, KeyEvent::new(KeyCode::Down, KeyModifiers::SHIFT));
+    assert!(app.sel.selection.is_none());
+    assert!(!app.sel.text.starts_at(ratatui::layout::Position::new(x, 0)));
+}
+
+#[test]
+fn streamed_selection_copies_across_wraps_and_blank_lines() {
+    let f = TestDir::git();
+    let path = f.0.join("large.txt");
+    let contents = format!("ab字e\u{301}👩‍💻Z  \r\n\r\nlast\n{}", "padding\n".repeat(50_000));
+    fs::write(&path, contents).unwrap();
+    let mut app = f.app();
+    app.state.select(app.find_unified_index(Path::new("large.txt"), false));
+    app.update_preview_auto();
+    let gutter = app.preview.stream.as_ref().unwrap().gutter() as u16;
+    let area = Rect::new(0, 0, gutter + 6, 8);
+    app.preview.rect = area;
+    let mut term = Terminal::new(ratatui::backend::TestBackend::new(area.width, area.height)).unwrap();
+    term.draw(|f| ui::preview::draw_preview(f, area, &mut app)).unwrap();
+    let stream = app.preview.stream.as_mut().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !stream.poll() {
+        assert!(Instant::now() < deadline, "stream page did not load");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let frame = term.draw(|f| ui::preview::draw_preview(f, area, &mut app)).unwrap();
+    let x = app.sel.text.content_x;
+    let selection = Selection { anchor: (x, 0), end: (x + 3, 3) };
+    assert_eq!(
+        app.sel.text.copy(frame.buffer, selection).as_deref(),
+        Some("ab字e\u{301}👩‍💻Z  \n\nlast"),
+    );
+    app.sel.selection = Some(selection);
+    let smaller = Rect { width: area.width - 1, ..area };
+    term.draw(|f| ui::preview::draw_preview(f, smaller, &mut app)).unwrap();
+    assert!(app.sel.selection.is_none());
+}
+
+#[test]
+fn browser_and_log_selection_exclude_diff_controls_and_images() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+    use git::diff::{DiffLineKind as Kind, InlineSpan, make_diff_line, make_single_span};
+
+    let f = TestDir::git();
+    let mut app = f.app();
+    app.preview.diff.view = Arc::new([
+        make_diff_line(Kind::Removed, Some(1), None, make_single_span("old  ", false)),
+        make_diff_line(Kind::HunkButtons, Some(0), None, Vec::new()),
+        make_diff_line(Kind::Image, Some(0), Some(0), Vec::new()),
+        make_diff_line(Kind::FileHeader, Some(1), Some(1), make_single_span("file.txt", false)),
+        make_diff_line(Kind::HunkHeader, Some(0), Some(1), Vec::new()),
+        make_diff_line(Kind::Added, None, Some(1), vec![
+            InlineSpan::new("e".into(), true),
+            InlineSpan::new("\u{301}new".into(), false),
+        ]),
+    ]);
+    app.preview.diff.hunk_starts = Arc::new([0]);
+    let area = Rect::new(0, 0, 50, 8);
+    app.preview.rect = area;
+    let mut term = Terminal::new(ratatui::backend::TestBackend::new(area.width, area.height)).unwrap();
+    for log in [false, true] {
+        app.git_mode.active = log;
+        let frame = term.draw(|f| ui::preview::draw_preview(f, area, &mut app)).unwrap();
+        let x = app.sel.text.content_x;
+        let mouse = |app: &mut App, kind, column, row| {
+            input::process_mouse(app, MouseEvent { kind, column, row, modifiers: KeyModifiers::NONE });
+        };
+        let left = MouseButton::Left;
+        for (col, row) in [(0, 0), (x, 1), (x, 2), (x, 3), (x, 4), (x, 7)] {
+            mouse(&mut app, MouseEventKind::Down(left), col, row);
+            assert!(app.sel.selection.is_none());
+        }
+        mouse(&mut app, MouseEventKind::Down(left), x, 0);
+        mouse(&mut app, MouseEventKind::Up(left), 100, 100);
+        input::process_key(&mut app, KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert!(app.sel.copy_requested);
+        assert_eq!(app.sel.text.copy(frame.buffer, app.sel.selection.unwrap()).as_deref(), Some("old  \ne\u{301}new"));
+        input::process_key(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.sel.selection.is_none());
+        assert_eq!(app.git_mode.active, log);
     }
 }
 
