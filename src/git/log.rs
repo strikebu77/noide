@@ -67,7 +67,7 @@ fn merge_boundary(repo: &Repository, tip: Oid, budget: usize) -> Option<Oid> {
 }
 
 impl Commit {
-    fn from_git(c: &git2::Commit, now: i64) -> Self {
+    pub(crate) fn from_git(c: &git2::Commit, now: i64) -> Self {
         let oid = c.id();
         let sig = c.author();
         Self {
@@ -82,7 +82,7 @@ impl Commit {
     }
 }
 
-// Four two-line commits fill the log's eight-line list pane.
+// Stream a small batch first so the latest diff can open before the full page.
 pub(crate) const FIRST_SCREEN_COMMITS: usize = 4;
 
 /// These rows have a known topological order without walking any branches.

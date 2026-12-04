@@ -8,7 +8,7 @@ use ratatui::{
 
 use crate::git_mode::{GitRow, WorkingNode};
 use crate::ui::helpers::{
-    button_style, fill_bg, format_breadcrumbs, put_str, render_centered, render_hline,
+    button_style, fill_bg, format_breadcrumbs, put_str, render_centered, render_hline, CommitRow,
 };
 use crate::{
     App, PressedButton, C_ACCENT, C_ACCENT_DARK, C_FG, C_FG_DIM, C_FG_MUTED, C_GIT_ADD,
@@ -384,8 +384,8 @@ fn draw_commit_list(f: &mut Frame, area: Rect, app: &mut App) {
     let height = area.height as usize;
     let selected_idx = app.git_mode.state.selected();
 
-    // Build only the rows that fit on screen — a 500-commit log is ~500
-    // two-line items, each several allocations, and rebuilding them all on
+    // Build only the rows that fit on screen — a 500-commit log takes
+    // several allocations per row, and rebuilding them all on
     // every frame (spinner ticks, highlight slices) was pure waste. The offset
     // is computed here (variable row heights, clamped scroll padding) and written back
     // into `state` so the mouse handlers' `row_at_line`/`state.offset()`
@@ -410,7 +410,13 @@ fn draw_commit_list(f: &mut Frame, area: Rect, app: &mut App) {
             GitRow::Commit { ci } => {
                 let c = &app.git_mode.commits[*ci];
                 let expanded = app.git_mode.commit_view(*ci).is_some_and(|v| v.expanded);
-                render_commit_row(c, expanded, is_sel)
+                let row = CommitRow {
+                    short: c.short.clone(),
+                    subject: &c.subject,
+                    relative: &c.relative,
+                    author: &c.author,
+                };
+                ListItem::new(row.line(if expanded { "▾ " } else { "▸ " }, is_sel, list_w, None))
             }
             GitRow::WorkingFile { entry, .. } | GitRow::File { entry, .. } => {
                 super::helpers::render_entry_item(entry, is_sel, list_w, super::helpers::EntryView::GitLog)
@@ -479,50 +485,6 @@ fn render_working_row(node: Option<&WorkingNode>, staged: bool, is_sel: bool) ->
             sep,
         ));
         spans2.push(Span::styled(format!("\u{2212}{removed}"), Style::default().fg(C_GIT_DEL)));
-    }
-
-    ListItem::new(vec![line1, Line::from(spans2)])
-}
-
-fn render_commit_row(
-    c: &crate::git::Commit,
-    expanded: bool,
-    is_sel: bool,
-) -> ListItem<'static> {
-    let bold = if is_sel { Modifier::BOLD } else { Modifier::empty() };
-
-    let bar_style = Style::default().fg(if is_sel { C_ACCENT } else { C_FG });
-    let bar_char = if is_sel { "\u{258c}" } else { " " };
-    let tri = if expanded { "\u{25be} " } else { "\u{25b8} " };
-
-    // Two-line layout, split by meaning so each commit reads as a block:
-    //   line 1 — the subject (what changed), prominent
-    //   line 2 — hash · relative · author (which/when/who), muted
-    // Author/email and the full message still live in the preview-pane
-    // inner header; the list keeps just enough to scan and identify.
-    let line1 = Line::from(vec![
-        Span::styled(bar_char.to_string(), bar_style),
-        Span::styled(tri.to_string(), Style::default().fg(C_FG_DIM)),
-        Span::styled(
-            super::helpers::safe_text(&c.subject).into_owned(),
-            Style::default().fg(C_FG).add_modifier(bold),
-        ),
-    ]);
-
-    // Indent past the bar + triangle so the metadata aligns under the subject.
-    // The bar repeats so the selected commit's two lines stay visually joined.
-    let sep = Style::default().fg(C_FG_DIM);
-    let meta = Style::default().fg(C_FG_MUTED);
-    let mut spans2 = vec![
-        Span::styled(bar_char.to_string(), bar_style),
-        Span::styled("  ".to_string(), Style::default().fg(C_FG)),
-        Span::styled(c.short.clone(), Style::default().fg(C_ACCENT)),
-        Span::styled(" \u{00b7} ".to_string(), sep),
-        Span::styled(c.relative.clone(), meta),
-    ];
-    if !c.author.is_empty() {
-        spans2.push(Span::styled(" \u{00b7} ".to_string(), sep));
-        spans2.push(Span::styled(super::helpers::safe_text(&c.author).into_owned(), meta));
     }
 
     ListItem::new(vec![line1, Line::from(spans2)])

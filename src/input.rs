@@ -236,6 +236,7 @@ pub fn process_key(app: &mut App, key: event::KeyEvent) -> bool {
     if open_search {
         app.sel.invalidate_text();
         app.sel.pressed_button = None;
+        app.refresh_search_history();
         app.search.open(&app.cwd);
         return false;
     }
@@ -511,11 +512,28 @@ fn process_search_mouse(app: &mut App, me: MouseEvent) -> bool {
             app.search.scroll_by(3);
             true
         }
-        MouseEventKind::Down(MouseButton::Left) if in_results => {
+        MouseEventKind::Down(MouseButton::Left) => {
+            app.search.pressed_commit = None;
+            if !in_results { return false; }
             let slot = (me.row - app.search.results_rect().y) as usize;
             let Some(idx) = app.search.row_at_line(slot) else { return true; };
-            if idx < app.search.results().len() {
-                app.search.selected = idx;
+            app.search.selected = idx;
+            if let Some(crate::search::SearchHit::Commit { oid, .. }) = app.search.results().get(idx) {
+                app.search.pressed_commit = Some(*oid);
+            }
+            true
+        }
+        MouseEventKind::Up(MouseButton::Left) => {
+            let Some(pressed) = app.search.pressed_commit.take() else { return false };
+            if in_results {
+                let slot = (me.row - app.search.results_rect().y) as usize;
+                if let Some(idx) = app.search.row_at_line(slot)
+                    && matches!(app.search.results().get(idx),
+                        Some(crate::search::SearchHit::Commit { oid, .. }) if *oid == pressed)
+                {
+                    app.search.selected = idx;
+                    open_search_selection(app);
+                }
             }
             true
         }
@@ -523,11 +541,12 @@ fn process_search_mouse(app: &mut App, me: MouseEvent) -> bool {
     }
 }
 
-/// Reveal the selected hit while keeping the result stream for the browser.
+/// Open the selected hit while keeping the result stream for the next search.
 fn open_search_selection(app: &mut App) {
     let Some(hit) = app.search.results().get(app.search.selected).cloned() else {
         return;
     };
+    app.search.pressed_commit = None;
     app.search.active = false;
     if !app.open_search_hit(&hit) {
         app.search.active = true;

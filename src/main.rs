@@ -866,6 +866,25 @@ impl App {
     pub(crate) fn open_search_hit(&mut self, hit: &search::SearchHit) -> bool {
         use search::SearchHit;
         match hit {
+            SearchHit::Commit { oid, .. } => {
+                if !self.ensure_repo() { return false; }
+                let Some((_, repo)) = &self.repo_cache else { return false };
+                let Some(history) = &self.search.history else { return false };
+                if search::History::read(repo).as_ref() != Some(history) {
+                    return false;
+                }
+                let commit = match repo.find_commit(*oid) {
+                    Ok(commit) => git::log::Commit::from_git(&commit, git::log::chrono_now()),
+                    Err(_) => return false,
+                };
+                if self.git.repo_root.as_deref() != Some(history.root.as_path()) {
+                    self.load_repo_context();
+                }
+                if !self.git_mode.active {
+                    self.enter_git_mode();
+                }
+                self.git_mode.focus_commit(commit);
+            }
             SearchHit::Folder { rel_path, .. } => {
                 let target = self.cwd.join(rel_path.as_ref());
                 if !target.is_dir() { return false; }
@@ -895,6 +914,12 @@ impl App {
             }
         }
         true
+    }
+
+    pub(crate) fn refresh_search_history(&mut self) {
+        self.ensure_repo();
+        let history = self.repo_cache.as_ref().and_then(|(_, repo)| search::History::read(repo));
+        self.search.set_history(history);
     }
 
     /// After a git operation, re-select the entry by rel_path or clamp.
@@ -6830,7 +6855,7 @@ mod tests {
         term.draw(|f| draw(f, &mut app)).unwrap();
 
         let off = app.git_mode.state.offset();
-        assert!(off > 0, "selecting the last of 40 two-line commits must scroll (offset={off})");
+        assert!(off > 0, "selecting the last of 40 commits must scroll (offset={off})");
         let h = app.git_mode.list_rect.height as usize;
         let used: usize = (off..=last).map(|i| app.git_mode.row_height(i) as usize).sum();
         assert!(used <= h, "selected row must be fully visible: {used} lines used of {h}");
@@ -6841,13 +6866,8 @@ mod tests {
         use crate::git::log::CommitFile;
         use crate::git_mode::{GitModeState, GitRow};
 
-        // The 80-col test terminal uses the stacked layout: an 8-line commit
-        // list holding four 2-line rows. The fixed 3-row scroll padding used
-        // to eat that whole window, so every Down step landed the cursor on
-        // the top visible row (and every Up step on the bottom one); the pad
-        // must shrink to what fits so a mid-list cursor keeps at least one
-        // context row on each side, and neither edge may push the cursor out
-        // of the window.
+        // Mid-list navigation keeps at least one context row on each side.
+        // The scroll clamps also keep both ends of the list reachable.
         let dir = TestDir::new();
         fs::write(dir.join("f"), "").unwrap();
         let mut app = dir.app();
@@ -6856,8 +6876,7 @@ mod tests {
         app.git_mode.rebuild_rows();
         let total = app.git_mode.rows.len();
 
-        // Terminal lines the rows a..=b occupy (row_height is 2 for commit
-        // rows, 1 for file rows) — the metric the scroll offset must respect.
+        // The scroll offset respects the measured height of each row.
         let visible_lines =
             |gm: &GitModeState, from: usize, to: usize| -> usize {
                 (from..=to).map(|i| gm.row_height(i) as usize).sum()
@@ -6907,16 +6926,12 @@ mod tests {
             }
         }
 
-        // Mixed heights: expand the last commit so the bottom row is a 1-line
-        // file row under 2-line commit rows — a tail the 8-line viewport can't
-        // tile evenly. With the cursor on it, the selection-visibility floor
-        // must outrank the fill-the-viewport cap, or the file row is clamped
-        // right off the bottom edge (regression guard for the offset clamp).
+        // A wrapped file under the last commit must be fully visible too.
         let n = app.git_mode.commits.len();
         let view = app.git_mode.views.entry(app.git_mode.commits[n - 1].oid).or_default();
         view.expanded = true;
         view.files = Some(vec![CommitFile {
-            rel_path: "f.rs".into(),
+            rel_path: format!("{}.rs", "long_".repeat(24)),
             status: GitFileStatus::Modified,
             added: 1,
             removed: 0,
@@ -6925,8 +6940,9 @@ mod tests {
         let last = app.git_mode.rows.len() - 1;
         assert!(
             matches!(app.git_mode.rows[last], GitRow::File { .. }),
-            "expanded last commit must put a 1-line file row at the bottom",
+            "expanded last commit must put a file row at the bottom",
         );
+        assert!(app.git_mode.row_height(last) > 1);
         app.git_mode.state.select(Some(last));
         term.draw(|f| draw(f, &mut app)).unwrap();
         let off = app.git_mode.state.offset();
@@ -6935,7 +6951,7 @@ mod tests {
         assert!(off <= last, "trailing file row scrolled above the window (off={off})");
         assert!(
             used <= h,
-            "selected trailing 1-line file row must be fully visible, not clipped or \
+            "selected trailing file row must be fully visible, not clipped or \
              hidden: {used} of {h} (off={off})",
         );
     }
@@ -7373,6 +7389,63 @@ mod tests {
         let runs = collect_search_highlights(&term);
         assert_eq!(runs, vec!["NEEDLE"],
             "overlay should shift long lines so the match is visible, got {:?}", runs);
+    }
+
+    #[test]
+    fn search_click_opens_a_commit_beyond_the_first_history_page() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+        use git_mode::RowIdentity;
+
+        let dir = TestDir::git();
+        let title = format!("{} Find This Commit", "長い題名".repeat(30));
+        git_commit_file_with_message(&dir, "history.txt", "the old diff\n", &[&title]);
+        let repo = git2::Repository::open(&dir).unwrap();
+        let mut tip = repo.head().unwrap().peel_to_commit().unwrap();
+        let old = tip.id();
+        let tree = tip.tree().unwrap();
+        let sig = repo.signature().unwrap();
+        for i in 0..git_mode::GIT_MODE_COMMIT_LIMIT {
+            let oid = repo.commit(None, &sig, &sig, &format!("Newer {i}"), &tree, &[&tip]).unwrap();
+            tip = repo.find_commit(oid).unwrap();
+        }
+        repo.reference("refs/heads/main", tip.id(), true, "history fixture").unwrap();
+
+        let subdir = dir.join("subdir");
+        fs::create_dir(&subdir).unwrap();
+        let mut app = App::new(subdir);
+        input::process_key(&mut app, KeyEvent::new(KeyCode::Char('F'), KeyModifiers::SHIFT));
+        app.search.query = "find this commit".into();
+        app.search.cursor = app.search.query.len();
+        app.search.spawn(app.cwd.clone(), false);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while app.search.running {
+            app.search.drain(Duration::from_millis(10));
+            assert!(Instant::now() < deadline, "commit search did not finish");
+        }
+        assert!(matches!(app.search.results(), [search::SearchHit::Commit { oid, .. }] if *oid == old));
+
+        let mut term = test_terminal();
+        term.draw(|f| draw(f, &mut app)).unwrap();
+        assert_eq!(collect_search_highlights(&term), ["Find This Commit"]);
+        let row = app.search.results_rect().y;
+        let mouse = |kind, row| MouseEvent { kind, column: 8, row, modifiers: KeyModifiers::NONE };
+        input::process_mouse(&mut app, mouse(MouseEventKind::Down(MouseButton::Left), row));
+        input::process_mouse(&mut app, mouse(MouseEventKind::Up(MouseButton::Left), row + 1));
+        assert!(app.search.active);
+        input::process_mouse(&mut app, mouse(MouseEventKind::Down(MouseButton::Left), row));
+        input::process_mouse(&mut app, mouse(MouseEventKind::Up(MouseButton::Left), row));
+        assert!(!app.search.active && app.git_mode.active);
+        assert_eq!(app.git_mode.selection_identity(), Some(RowIdentity::Commit(old)));
+
+        let tx = app.git_mode.begin_load();
+        git_mode::load_history(&dir, true, tx);
+        while app.git_mode.finish_load(Duration::ZERO) {}
+        assert_eq!(app.git_mode.commits.len(), git_mode::GIT_MODE_COMMIT_LIMIT + 1);
+        assert_eq!(app.git_mode.selection_identity(), Some(RowIdentity::Commit(old)));
+        app.git_mode_refresh_preview();
+        let snapshot = render_snapshot(&mut term, &mut app);
+        assert!(snapshot.contains("the old diff"), "{snapshot}");
+        assert_eq!(app.git_mode.row_height(app.git_mode.state.selected().unwrap()), 1);
     }
 
     #[test]
@@ -8224,7 +8297,7 @@ mod tests {
         assert!(scroll > 0);
 
         input::process_key(&mut app, search);
-        assert!(render_snapshot(&mut term, &mut app).contains("Search files and text"));
+        assert!(render_snapshot(&mut term, &mut app).contains("Search files, text and commits"));
         input::process_key(&mut app, KeyEvent::new(KeyCode::Esc, NONE));
         assert!(!app.search.active);
         assert!(render_snapshot(&mut term, &mut app).contains("Git log"));

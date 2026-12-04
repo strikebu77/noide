@@ -137,12 +137,14 @@ def test_merge_conflict(binary, root):
     with opened(binary, root) as term:
         frame(term, "main branch ready", r" main\s*$")
         frame(term, "log before merge", r"merge baseline", lambda: keys(term, b"G"))
+        start = time.perf_counter()
         merge = subprocess.run(["git", "merge", "other"], cwd=root, env=ENV, capture_output=True)
         assert merge.returncode == 1 and b"CONFLICT" in merge.stdout, merge
-        frame(term, "merge operation visible", r"MERGING")
-        term.wait("conflict only in the unstaged group",
-                  lambda rows: any("Unstaged changes" in row for row in rows)
-                  and not any("Staged changes" in row for row in rows), timeout=5)
+        received = term.wait("merge operation and unstaged conflict",
+                             lambda rows: "MERGING" in rows[0]
+                             and any("Unstaged changes" in row for row in rows)
+                             and not any("Staged changes" in row for row in rows), timeout=5)
+        print(f"merge operation and unstaged conflict: {1000 * (received - start):.1f} ms", flush=True)
         probe.write_text("resolved merge\n")
         git(root, "add", "probe.txt")
         term.wait("resolved conflict only in the staged group",

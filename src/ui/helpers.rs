@@ -491,6 +491,124 @@ pub(crate) fn safe_text(text: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
+pub(super) struct CommitRow<'a> {
+    pub(super) short: String,
+    pub(super) subject: &'a str,
+    pub(super) relative: &'a str,
+    pub(super) author: &'a str,
+}
+
+impl<'a> CommitRow<'a> {
+    pub(super) fn line(
+        self, marker: &'static str, selected: bool, width: usize, match_range: Option<(usize, usize)>,
+    ) -> Line<'a> {
+        use unicode_segmentation::UnicodeSegmentation;
+
+        const SEPARATOR: &str = " · ";
+        const METADATA_GAP: usize = 3;
+        const MIN_SUBJECT_WIDTH: usize = 12;
+
+        let dim = Style::default().fg(C_FG_DIM);
+        let muted = Style::default().fg(C_FG_MUTED);
+        let accent = Style::default().fg(C_ACCENT);
+        let mut subject_style = Style::default().fg(C_FG);
+        if selected {
+            subject_style = subject_style.add_modifier(Modifier::BOLD);
+        }
+        let mut spans = vec![
+            Span::styled(if selected { "▌" } else { " " }, accent),
+            Span::styled(marker, dim),
+            Span::styled(self.short, accent),
+        ];
+        let prefix_width: usize = spans.iter().map(Span::width).sum();
+        let subject = self.subject;
+        let subject_width = commit_text_width(subject);
+        let separator_width = if subject_width == 0 { 0 } else { 3 };
+        let available = width.saturating_sub(prefix_width + separator_width);
+        if available == 0 {
+            return Line::from(spans);
+        }
+
+        // Include complete graphemes when a match intersects a combining sequence.
+        let range = match_range.map(|(start, end)| {
+            let start = subject.grapheme_indices(true)
+                .take_while(|&(i, _)| i <= start).last().map_or(0, |(i, _)| i);
+            let end = subject.grapheme_indices(true)
+                .find(|&(i, _)| i >= end).map_or(subject.len(), |(i, _)| i);
+            (start, end)
+        });
+        let match_width = range.map_or(0, |(s, e)| commit_text_width(&subject[s..e]));
+        let minimum = subject_width.min(MIN_SUBJECT_WIDTH.max(match_width + 2));
+        let author = safe_text(self.author.trim());
+        let time = Span::styled(format!("{} ago", self.relative), muted);
+        let author_width = if author.is_empty() { 0 } else { 3 + Span::raw(author.as_ref()).width() };
+        let time_width = time.width();
+        let show_time = available >= minimum + METADATA_GAP + time_width;
+        let show_author = show_time && available >= minimum + METADATA_GAP + time_width + author_width
+            && author_width > 0;
+        let metadata_width = if show_time { time_width + if show_author { author_width } else { 0 } } else { 0 };
+        let title_width = if show_time { available - METADATA_GAP - metadata_width } else { available };
+
+        if separator_width > 0 {
+            spans.push(Span::styled(SEPARATOR, dim));
+            let start = range.filter(|&(_, end)| {
+                commit_text_width(&subject[..end]) + usize::from(end < subject.len()) > title_width
+            }).map_or(0, |(start, _)| {
+                let context = title_width.saturating_sub(match_width + 2).min(title_width / 3);
+                let mut from = start;
+                let mut used = 0;
+                for (i, glyph) in subject[..start].grapheme_indices(true).rev() {
+                    used += commit_text_width(glyph);
+                    if used > context { break; }
+                    from = i;
+                }
+                from
+            });
+            let remaining = title_width - usize::from(start > 0);
+            if start > 0 { spans.push(Span::styled("…", dim)); }
+            let tail = &subject[start..];
+            let end = if commit_text_width(tail) <= remaining {
+                subject.len()
+            } else {
+                let limit = remaining.saturating_sub(1);
+                let mut used = 0;
+                start + tail.grapheme_indices(true).find_map(|(i, glyph)| {
+                    used += commit_text_width(glyph);
+                    (used > limit).then_some(i)
+                }).unwrap_or(tail.len())
+            };
+            if let Some((s, e)) = range.filter(|&(s, e)| s < end && e > start) {
+                let s = s.max(start);
+                let e = e.min(end);
+                spans.push(Span::styled(safe_text(&subject[start..s]), subject_style));
+                spans.push(Span::styled(safe_text(&subject[s..e]),
+                    subject_style.bg(crate::C_SEARCH_HL_BG).add_modifier(Modifier::BOLD)));
+                spans.push(Span::styled(safe_text(&subject[e..end]), subject_style));
+            } else {
+                spans.push(Span::styled(safe_text(&subject[start..end]), subject_style));
+            }
+            if end < subject.len() && remaining > 0 {
+                spans.push(Span::styled("…", dim));
+            }
+        }
+
+        if show_time {
+            let used: usize = spans.iter().map(Span::width).sum();
+            push_padding(&mut spans, width.saturating_sub(used + metadata_width), dim);
+            spans.push(time);
+            if show_author {
+                spans.push(Span::styled(SEPARATOR, dim));
+                spans.push(Span::styled(author, muted));
+            }
+        }
+        Line::from(spans)
+    }
+}
+
+fn commit_text_width(text: &str) -> usize {
+    Span::raw(safe_text(text)).width()
+}
+
 /// Write `text` into the buffer at (x, y), returning the new x position.
 pub(crate) fn put_str(
     f: &mut ratatui::Frame,
@@ -1050,5 +1168,26 @@ mod tests {
         let narrow = format_breadcrumbs(&b, 6);
         assert_ne!(narrow, first, "narrow width truncates the prefix");
         assert_eq!(format_breadcrumbs(&b, 80), first);
+    }
+
+    #[test]
+    fn commit_line_truncates_title_before_dropping_metadata() {
+        let row = |width, author| CommitRow {
+            short: "aba7d5b".into(),
+            subject: "Preserve search state when opening results",
+            relative: "1d",
+            author,
+        }.line("▸ ", true, width, None);
+        let text = |line: Line<'_>| line.to_string();
+        let wide = row(62, "strikebu77");
+        assert_eq!(wide.width(), 62);
+        assert!(text(wide).contains("aba7d5b · Preserve search"));
+        let clipped = text(row(54, "strikebu77"));
+        assert!(clipped.contains('…') && clipped.ends_with("1d ago · strikebu77"));
+        let compact = text(row(34, "strikebu77"));
+        assert!(compact.contains('…') && compact.ends_with("1d ago"));
+        let narrow = text(row(25, "strikebu77"));
+        assert!(narrow.ends_with('…') && !narrow.contains("ago"));
+        assert!(text(row(72, "")).ends_with("1d ago"));
     }
 }

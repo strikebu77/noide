@@ -128,6 +128,8 @@ pub(crate) struct GitModeState {
     pub(crate) staged: Option<WorkingNode>,
     pub(crate) unstaged: Option<WorkingNode>,
     pub(crate) commits: Vec<Commit>,
+    /// A search jump outside the current page can append one commit to the log.
+    extra_commit: Option<git2::Oid>,
     /// Immutable file lists and expansion choices follow commits across reloads.
     pub(crate) views: HashMap<git2::Oid, CommitView>,
     /// OIDs with a requested file-list expansion that has not completed.
@@ -185,6 +187,7 @@ impl GitModeState {
         self.worktree = root.map(Path::to_owned);
         if let Some(load) = &mut self.load_rx { load.stale = true; }
         self.commits.clear();
+        self.extra_commit = None;
         self.views.clear();
         self.staged = None;
         self.unstaged = None;
@@ -223,6 +226,9 @@ impl GitModeState {
         self.files_loading.clear();
         self.pending_file_loads.clear();
         self.cancel_working_preview();
+        if self.remove_extra_commit() {
+            self.rebuild_rows();
+        }
     }
 
     /// Reserve the worker slot for this worktree until its final batch arrives.
@@ -267,6 +273,11 @@ impl GitModeState {
             return true;
         }
         match batch {
+            CommitBatch::Remaining(commits) if self.extra_commit.is_some() => {
+                let mut page = self.commits[..self.commits.len() - 1].to_vec();
+                page.extend(commits);
+                self.remap_after_reload(page);
+            }
             CommitBatch::Remaining(commits) => {
                 // New rows follow the first screen. Its selection, expanded
                 // trees and preview can all stay where the user left them.
@@ -411,15 +422,48 @@ impl GitModeState {
         self.pending_spawn || self.load_rx.is_some() || !self.files_loading.is_empty() || self.working_preview_requested.is_some()
     }
 
-    fn remap_after_reload(&mut self, commits: Vec<Commit>) {
+    fn remap_after_reload(&mut self, mut commits: Vec<Commit>) {
         let selection = self.selection_identity();
-        let live: HashSet<_> = commits.iter().map(|commit| commit.oid).collect();
+        let mut live: HashSet<_> = commits.iter().map(|commit| commit.oid).collect();
+        if let Some(oid) = self.extra_commit {
+            if live.insert(oid) {
+                commits.push(self.commits.last().unwrap().clone());
+            } else {
+                self.extra_commit = None;
+            }
+        }
         self.views.retain(|oid, _| live.contains(oid));
         self.files_loading.retain(|oid| self.views.get(oid).is_some_and(|v| v.expanded));
         self.pending_file_loads.retain(|oid| self.files_loading.contains(oid));
         self.commits = commits;
         self.rebuild_rows();
         self.reselect(selection);
+    }
+
+    fn remove_extra_commit(&mut self) -> bool {
+        let Some(oid) = self.extra_commit.take() else { return false };
+        self.commits.pop();
+        self.views.remove(&oid);
+        self.cancel_file_load(oid);
+        true
+    }
+
+    pub(crate) fn focus_commit(&mut self, commit: Commit) {
+        let oid = commit.oid;
+        if self.extra_commit != Some(oid) && self.remove_extra_commit() {
+            self.rebuild_rows();
+        }
+        let ci = self.commits.iter().position(|c| c.oid == oid).unwrap_or_else(|| {
+            let ci = self.commits.len();
+            self.commits.push(commit);
+            self.extra_commit = Some(oid);
+            self.rebuild_rows();
+            ci
+        });
+        if let Some(row) = self.commit_header_index(ci) {
+            self.select_row(row);
+            self.preview_dirty = true;
+        }
     }
 
     /// Rebuild the visible rows list from the working nodes + commits +
@@ -516,13 +560,11 @@ impl GitModeState {
     }
 
     /// Rendered height, in terminal rows, of the list item at index `i`.
-    /// Commit headers render across two lines (subject, then metadata);
-    /// file names wrap to the current pane width. Variable-height items mean
-    /// mouse hit-testing, scroll clamping, and paging must consult this
-    /// instead of assuming one line per row.
+    /// Working headers take two lines and file names can wrap. Mouse
+    /// hit-testing, scroll clamping, and paging use the actual row height.
     pub(crate) fn row_height(&self, i: usize) -> u16 {
         match self.rows.get(i) {
-            Some(GitRow::Commit { .. }) | Some(GitRow::Working { .. }) => 2,
+            Some(GitRow::Working { .. }) => 2,
             Some(GitRow::File { entry, .. } | GitRow::WorkingFile { entry, .. }) =>
                 crate::ui::helpers::render_entry_item(entry, false, self.list_rect.width as usize, crate::ui::helpers::EntryView::GitLog)
                     .height().min(u16::MAX as usize) as u16,
@@ -562,7 +604,7 @@ impl GitModeState {
 
     /// Number of rows that fit in the viewport at the current offset — the
     /// PageUp/PageDown step, so one page maps to roughly one screen even with
-    /// two-line commit rows mixed in.
+    /// working headers and wrapped file rows mixed in.
     pub(crate) fn visible_row_count(&self) -> usize {
         let vh = self.list_rect.height as usize;
         let mut acc = 0usize;

@@ -12,6 +12,7 @@ use ratatui::layout::Rect;
 
 use crate::BINARY_CHECK_BYTES;
 
+mod history;
 mod index;
 use index::{Entry as IndexEntry, FileFilter, Index, Kind, Trigrams};
 
@@ -58,6 +59,13 @@ pub(crate) const SKIP_DIRS: &[&str] = &[
 #[derive(Clone)]
 #[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 pub(crate) enum SearchHit {
+    Commit {
+        oid: git2::Oid,
+        subject: String,
+        author: String,
+        relative: String,
+        match_range: (usize, usize),
+    },
     /// Directory whose name matched the query.
     Folder { rel_path: Arc<str>, match_range: (usize, usize) },
     /// File whose name matched the query.
@@ -76,11 +84,12 @@ pub(crate) enum SearchHit {
 }
 
 impl SearchHit {
-    fn rel_path(&self) -> &Arc<str> {
+    fn rel_path(&self) -> Option<&Arc<str>> {
         match self {
             Self::Folder { rel_path, .. }
             | Self::File { rel_path, .. }
-            | Self::Line { rel_path, .. } => rel_path,
+            | Self::Line { rel_path, .. } => Some(rel_path),
+            Self::Commit { .. } => None,
         }
     }
 
@@ -89,10 +98,13 @@ impl SearchHit {
             Self::Line { text, match_ranges, .. } => {
                 text.capacity() + match_ranges.capacity() * std::mem::size_of::<(usize, usize)>()
             }
+            Self::Commit { subject, author, relative, .. } => {
+                subject.capacity() + author.capacity() + relative.capacity()
+            }
             _ => 0,
         };
         // Charge every hit for the path and its two Arc reference counts.
-        let path_bytes = self.rel_path().len() + std::mem::size_of::<[usize; 2]>();
+        let path_bytes = self.rel_path().map_or(0, |path| path.len() + std::mem::size_of::<[usize; 2]>());
         std::mem::size_of::<Self>() + path_bytes + snippet
     }
 }
@@ -111,6 +123,31 @@ pub(crate) enum SearchMsg {
     Done { reusable: bool },
 }
 
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct History {
+    pub(crate) root: PathBuf,
+    pub(crate) head: git2::Oid,
+    shallow: Option<(std::time::SystemTime, u64)>,
+    grafts: Option<(std::time::SystemTime, u64)>,
+}
+
+impl History {
+    pub(crate) fn read(repo: &git2::Repository) -> Option<Self> {
+        let revision = |name| {
+            let metadata = fs::metadata(repo.commondir().join(name)).ok()?;
+            Some((metadata.modified().ok()?, metadata.len()))
+        };
+        Some(Self {
+            root: repo.workdir()?.to_owned(),
+            head: repo.refname_to_id("HEAD").ok()?,
+            // Fetching a shallow repository can change which parents are
+            // reachable even if HEAD does not move.
+            shallow: revision("shallow"),
+            grafts: revision("info/grafts"),
+        })
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct SearchState {
     pub(crate) active: bool,
@@ -122,6 +159,7 @@ pub(crate) struct SearchState {
     // Measured lazily at results_rect.width. Zero marks an unmeasured row.
     result_heights: Vec<usize>,
     pub(crate) selected: usize,
+    pub(crate) pressed_commit: Option<git2::Oid>,
     pub(crate) scroll: usize,
     pub(crate) truncated: bool,
     /// Edits already waiting in the input queue share one search.
@@ -140,14 +178,27 @@ pub(crate) struct SearchState {
     /// cwd the current results were gathered from. Persistent highlights are
     /// only valid while the app's cwd still matches this snapshot.
     pub(crate) cwd_at_spawn: Option<PathBuf>,
+    pub(crate) history: Option<History>,
+    history_loader: history::Loader,
     /// Binary case-sensitivity toggle. False (default) = always case-insensitive,
     /// true = always case-sensitive. Controlled by `Tab` inside the overlay.
     pub(crate) match_case: bool,
 }
 
 impl SearchState {
+    pub(crate) fn set_history(&mut self, history: Option<History>) {
+        if self.history != history {
+            self.history_loader.clear();
+            self.history = history;
+            self.touch();
+        }
+    }
+
     pub(crate) fn open(&mut self, cwd: &Path) {
         self.active = true;
+        if let Some(history) = &self.history {
+            self.history_loader.start(history);
+        }
         if self.cwd_at_spawn.as_deref() != Some(cwd) || !(self.running || self.reusable_results) {
             self.touch();
         }
@@ -159,6 +210,7 @@ impl SearchState {
         self.running = false;
         self.done_rx = None;
         self.pending = false;
+        self.pressed_commit = None;
     }
 
     fn cancel_running(&mut self) {
@@ -198,6 +250,7 @@ impl SearchState {
         self.clear_results();
         self.truncated = false;
         self.selected = 0;
+        self.pressed_commit = None;
         self.scroll = 0;
     }
 
@@ -229,9 +282,14 @@ impl SearchState {
         self.spinner_frame = 0;
         let match_case = self.match_case;
         let index = watched.then(|| self.index.get_or_insert_with(Default::default).clone());
+        let history = self.history.clone().map(|history| {
+            let index = self.history_loader.start(&history);
+            (history, index)
+        });
 
         std::thread::spawn(move || {
-            run_search(cwd, query, match_case, cancel, tx, index.as_deref());
+            let history = history.as_ref().map(|(history, index)| (history, index.as_ref()));
+            run_search(cwd, query, match_case, cancel, tx, index.as_deref(), history);
         });
     }
 
@@ -295,15 +353,18 @@ impl SearchState {
     }
 
     fn push_result(&mut self, hit: SearchHit) {
-        let hits = self.hits_by_path.entry(Arc::clone(hit.rel_path())).or_default();
-        match &hit {
-            SearchHit::Folder { match_range, .. } => {
-                hits.folder.get_or_insert(*match_range);
+        if let Some(path) = hit.rel_path() {
+            let hits = self.hits_by_path.entry(Arc::clone(path)).or_default();
+            match &hit {
+                SearchHit::Folder { match_range, .. } => {
+                    hits.folder.get_or_insert(*match_range);
+                }
+                SearchHit::File { match_range, .. } => {
+                    hits.file.get_or_insert(*match_range);
+                }
+                SearchHit::Line { .. } => hits.lines.push(self.results.len()),
+                SearchHit::Commit { .. } => unreachable!(),
             }
-            SearchHit::File { match_range, .. } => {
-                hits.file.get_or_insert(*match_range);
-            }
-            SearchHit::Line { .. } => hits.lines.push(self.results.len()),
         }
         self.results.push(hit);
         self.result_heights.push(0);
@@ -909,6 +970,7 @@ fn run_search(
     cancel: Arc<AtomicBool>,
     tx: Sender<SearchMsg>,
     cache: Option<&OnceLock<Index>>,
+    history: Option<(&History, &history::Index)>,
 ) {
     let needle = query.as_bytes();
     if needle.is_empty() || cancel.load(Ordering::Relaxed) {
@@ -935,23 +997,35 @@ fn run_search(
         listing: Mutex::new(Some(Index::default())),
         reusable: AtomicBool::new(cache.is_some()),
     };
+    std::thread::scope(|scope| {
+        if let Some((history, index)) = history {
+            let shared = &shared;
+            scope.spawn(move || history::scan(history, index, shared));
+        }
+        scan_files(&cwd, &shared, cache);
+    });
+    let reusable = shared.reusable.load(Ordering::Relaxed);
+    let _ = tx.send(SearchMsg::Done { reusable });
+}
+
+fn scan_files(cwd: &Path, shared: &SearchShared<'_>, cache: Option<&OnceLock<Index>>) {
     let threads = std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get);
     if let Some(index) = cache.and_then(OnceLock::get) {
-        scan_index(index, &cwd, &shared, threads, true);
+        scan_index(index, cwd, shared, threads, true);
     } else {
-        let root_canon = fs::canonicalize(&cwd).unwrap_or_else(|_| cwd.clone());
+        let root_canon = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_owned());
         let walk = |pass| {
             {
                 let mut q = shared.queue.lock().unwrap();
                 q.dirs.push(DirJob {
-                    path: cwd.clone(), canon: root_canon.clone(), rel: String::new(), depth: 0,
+                    path: cwd.to_owned(), canon: root_canon.clone(), rel: String::new(), depth: 0,
                 });
                 q.visited.clear();
                 q.visited.insert(root_canon.clone());
             }
             std::thread::scope(|scope| {
-                for _ in 1..threads { scope.spawn(|| worker(&shared, pass)); }
-                worker(&shared, pass);
+                for _ in 1..threads { scope.spawn(|| worker(shared, pass)); }
+                worker(shared, pass);
             });
         };
         walk(Pass::Names);
@@ -962,14 +1036,12 @@ fn run_search(
                     Some(slot) => slot.get_or_init(|| index),
                     None => &index,
                 };
-                scan_index(index, &cwd, &shared, threads, false);
+                scan_index(index, cwd, shared, threads, false);
             } else {
                 walk(Pass::Contents);
             }
         }
     }
-    let reusable = shared.reusable.load(Ordering::Relaxed);
-    let _ = tx.send(SearchMsg::Done { reusable });
 }
 
 /// Up to MAX_LINE_MATCHES occurrences of the finder's needle, in order,
@@ -999,6 +1071,43 @@ fn find_all_from(
 mod tests {
     use super::*;
     use crate::test_support::TestDir;
+
+    #[test]
+    fn history_cache_survives_file_invalidation_and_updates_when_shallow_history_changes() {
+        let dir = TestDir::with_initial_commit();
+        let repo = git2::Repository::open(&dir).unwrap();
+        let parent = repo.head().unwrap().peel_to_commit().unwrap();
+        let tree = parent.tree().unwrap();
+        let sig = repo.signature().unwrap();
+        let tip = repo.commit(Some("HEAD"), &sig, &sig, "tip", &tree, &[&parent]).unwrap();
+        let history = History::read(&repo).unwrap();
+        let mut search = SearchState::default();
+        search.set_history(Some(history.clone()));
+        search.query = "init".into();
+        search.open(&dir);
+        let index = search.history_loader.start(&history);
+
+        let run = |search: &mut SearchState| {
+            search.spawn(dir.to_path_buf(), false);
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            while search.running {
+                search.drain(Duration::from_millis(10));
+                assert!(std::time::Instant::now() < deadline);
+            }
+        };
+        run(&mut search);
+        assert!(matches!(search.results(), [SearchHit::Commit { oid, .. }] if *oid == parent.id()));
+        search.invalidate();
+        assert!(Arc::ptr_eq(&index, &search.history_loader.start(&history)));
+
+        fs::write(repo.path().join("shallow"), format!("{tip}\n")).unwrap();
+        let shallow = History::read(&repo).unwrap();
+        assert!(shallow.head == history.head && shallow != history);
+        search.set_history(Some(shallow.clone()));
+        assert!(!Arc::ptr_eq(&index, &search.history_loader.start(&shallow)));
+        run(&mut search);
+        assert!(search.results().is_empty(), "the shallow boundary hides the old commit");
+    }
 
     #[test]
     fn dense_results_bound_ranges_snippets_and_total_memory() {
@@ -1045,7 +1154,7 @@ mod tests {
         let text = format!("{}needle{}", "é".repeat(8000), "界".repeat(8000));
         fs::write(dir.join("file"), &text).unwrap();
         let (tx, rx) = mpsc::channel();
-        run_search(dir.to_path_buf(), "needle".into(), false, Arc::new(AtomicBool::new(false)), tx, None);
+        run_search(dir.to_path_buf(), "needle".into(), false, Arc::new(AtomicBool::new(false)), tx, None, None);
         let hit = rx.try_iter().find_map(|m| match m { SearchMsg::Hit(h @ SearchHit::Line { .. }) => Some(h), _ => None }).unwrap();
         if let SearchHit::Line { text: snippet, text_offset, match_ranges, .. } = hit {
             assert_eq!(match_ranges, vec![(16000, 16006)]);
@@ -1271,7 +1380,7 @@ mod tests {
 
     fn indexed_hits(cwd: &Path, query: &str, case_sensitive: bool, index: Option<&OnceLock<Index>>) -> Vec<SearchHit> {
         let (tx, rx) = mpsc::channel();
-        run_search(cwd.to_owned(), query.to_owned(), case_sensitive, Arc::default(), tx, index);
+        run_search(cwd.to_owned(), query.to_owned(), case_sensitive, Arc::default(), tx, index, None);
         rx.into_iter().filter_map(|msg| match msg {
             SearchMsg::Hit(hit) => Some(hit),
             _ => None,
@@ -1297,7 +1406,7 @@ mod tests {
             let mut live = collect_hits(tmp.to_owned(), query, case);
             let key = |hit: &SearchHit| {
                 let line = match hit { SearchHit::Line { line_no, .. } => *line_no, _ => 0 };
-                (line, Arc::clone(hit.rel_path()))
+                (line, Arc::clone(hit.rel_path().unwrap()))
             };
             assert!(warm.windows(2).all(|pair| key(&pair[0]).0 == 0 || key(&pair[1]).0 > 0));
             warm.sort_by_key(key);
@@ -1542,7 +1651,7 @@ mod tests {
         let cancel = Arc::new(AtomicBool::new(false));
         let c2 = cancel.clone();
         let cwd = tmp.to_path_buf();
-        let t = std::thread::spawn(move || run_search(cwd, "needle".into(), true, c2, tx, None));
+        let t = std::thread::spawn(move || run_search(cwd, "needle".into(), true, c2, tx, None, None));
         let mut got_hit = false;
         for msg in rx.iter() {
             if matches!(msg, SearchMsg::Hit(_)) {
@@ -1574,7 +1683,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let cwd = tmp.to_path_buf();
-        let t = std::thread::spawn(move || run_search(cwd, "needle".into(), true, cancel, tx, Some(&slot)));
+        let t = std::thread::spawn(move || run_search(cwd, "needle".into(), true, cancel, tx, Some(&slot), None));
         let mut hits = 0usize;
         let mut truncations = 0usize;
         for msg in rx.iter() {

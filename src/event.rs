@@ -112,6 +112,7 @@ pub(crate) fn run(
 
     loop {
         if app.search.pending {
+            app.refresh_search_history();
             let watched = watches.as_mut().is_some_and(|w| {
                 w.drain_events();
                 w.can_index_search(&app.cwd)
@@ -327,6 +328,9 @@ pub(crate) fn run(
             if watchers.take_git_debounced() {
                 let index_only = watchers.take_index_only();
                 if index_only { app.request_index_status(); } else { app.request_git_status(); }
+                if !index_only && !app.search.query.is_empty() {
+                    app.refresh_search_history();
+                }
                 app.refresh_diff_if_changed();
                 // External commit / ref change while the commit browser is
                 // open: reload its list in the background (state survives —

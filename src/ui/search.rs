@@ -7,7 +7,7 @@ use ratatui::{
 };
 
 use crate::search::{shift_basename_range, SearchHit};
-use crate::ui::helpers::{fill_bg, put_str, render_centered, render_hline};
+use crate::ui::helpers::{fill_bg, put_str, render_centered, render_hline, CommitRow};
 use crate::{
     App, C_ACCENT, C_DIR, C_FG, C_FG_DIM, C_FG_MUTED, C_ON_ACCENT, C_SEARCH_HL_BG, SPINNER,
 };
@@ -46,7 +46,7 @@ fn draw_header(f: &mut Frame, header: Rect, app: &mut App) {
             x,
             y,
             right,
-            "Search files and text\u{2026}",
+            "Search files, text and commits\u{2026}",
             placeholder_style,
         );
     } else {
@@ -119,7 +119,7 @@ fn draw_results(f: &mut Frame, area: Rect, app: &mut App) {
         render_centered(
             f,
             area,
-            "Type to search file names, folders, and file contents",
+            "Type to search file names, folders, file contents, and commit titles",
         );
         return;
     }
@@ -143,7 +143,7 @@ fn draw_results(f: &mut Frame, area: Rect, app: &mut App) {
         if used >= h { break; }
         let hit = &app.search.results()[idx];
         let selected = idx == app.search.selected;
-        let lines = result_path(hit, area.width as usize, selected);
+        let lines = result_lines(hit, area.width as usize, selected);
         let row_h = lines.len();
         let row_area = Rect::new(area.x, area.y + used as u16, area.width, row_h.min(h - used) as u16);
         draw_result_row(f, hit, lines, row_area, selected);
@@ -151,7 +151,7 @@ fn draw_results(f: &mut Frame, area: Rect, app: &mut App) {
     }
 }
 
-fn result_path(hit: &SearchHit, width: usize, selected: bool) -> Vec<Line<'_>> {
+fn result_lines(hit: &SearchHit, width: usize, selected: bool) -> Vec<Line<'_>> {
     let bold = if selected { Modifier::BOLD } else { Modifier::empty() };
     let (path, range, folder) = match hit {
         SearchHit::Folder { rel_path, match_range, .. } =>
@@ -159,6 +159,12 @@ fn result_path(hit: &SearchHit, width: usize, selected: bool) -> Vec<Line<'_>> {
         SearchHit::File { rel_path, match_range, .. } =>
             (rel_path, Some(shift_basename_range(rel_path, *match_range)), false),
         SearchHit::Line { rel_path, .. } => (rel_path, None, false),
+        SearchHit::Commit { oid, subject, author, relative, match_range } => {
+            let mut short = oid.to_string();
+            short.truncate(7);
+            let row = CommitRow { short, subject, relative, author };
+            return vec![row.line(" ● ", selected, width, Some(*match_range))];
+        }
     };
     let style = Style::default().fg(if folder { C_DIR } else if matches!(hit, SearchHit::Line { .. }) { C_FG_DIM } else { C_FG }).add_modifier(bold);
     let prefix = match (selected, folder) {
@@ -191,7 +197,8 @@ fn result_path(hit: &SearchHit, width: usize, selected: bool) -> Vec<Line<'_>> {
 }
 
 pub(crate) fn result_height(hit: &SearchHit, width: usize) -> usize {
-    result_path(hit, width, false).len()
+    if matches!(hit, SearchHit::Commit { .. }) { 1 }
+    else { result_lines(hit, width, false).len() }
 }
 
 fn draw_result_row(f: &mut Frame, hit: &SearchHit, lines: Vec<Line<'_>>, area: Rect, is_selected: bool) {
