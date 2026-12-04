@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use crate::action::{key_to_action, Action};
 use crate::git::{self, GitFileStatus};
-use crate::{App, HunkButtonRect, PressedButton, Selection};
+use crate::{App, CopyRequest, HunkButtonRect, PressedButton, Selection};
 
 pub(crate) struct HunkDiscard {
     pub(crate) path: PathBuf,
@@ -268,7 +268,7 @@ pub fn process_key(app: &mut App, key: event::KeyEvent) -> bool {
     if matches!(key.code, KeyCode::Char('c' | 'C'))
         && key.modifiers.contains(event::KeyModifiers::CONTROL)
     {
-        app.sel.copy_requested = app.sel.selection.is_some();
+        app.sel.copy_requested = app.sel.selection.map(CopyRequest::Selection);
         return false;
     }
     let cleared = app.sel.selection.is_some();
@@ -312,14 +312,13 @@ pub fn process_key(app: &mut App, key: event::KeyEvent) -> bool {
     // so diff_mode and the hunk list reflect the current selection.
     if matches!(key.code, KeyCode::Char('s') | KeyCode::Char('u') | KeyCode::Char('x')) {
         app.flush_nav_preview();
-    }
-
-    if app.preview.diff_mode && let Some(i) = app.current_hunk_index() {
-        match key.code {
-            KeyCode::Char('u') if app.in_staged_section() => return app.apply(Action::UnstageHunk(i)),
-            KeyCode::Char('s') if !app.in_staged_section() => return app.apply(Action::StageHunk(i)),
-            KeyCode::Char('x') => request_hunk_discard(app, i),
-            _ => {}
+        if app.preview.diff_mode && let Some(i) = app.current_hunk_index() {
+            match key.code {
+                KeyCode::Char('u') if app.in_staged_section() => return app.apply(Action::UnstageHunk(i)),
+                KeyCode::Char('s') if !app.in_staged_section() => return app.apply(Action::StageHunk(i)),
+                KeyCode::Char('x') => request_hunk_discard(app, i),
+                _ => {}
+            }
         }
     }
     if key.code == KeyCode::Char(' ') {

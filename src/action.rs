@@ -18,6 +18,7 @@ pub enum Action {
     PrevHunk,
     EditFile,
     OpenDir,
+    CopyPath { absolute: bool },
     StageHunk(usize),
     DiscardHunk(usize),
     UnstageHunk(usize),
@@ -42,6 +43,9 @@ pub fn key_to_action(code: KeyCode, modifiers: event::KeyModifiers) -> Option<Ac
         KeyCode::Char('t') => Some(Action::QuitCd),
         KeyCode::Char('e') => Some(Action::EditFile),
         KeyCode::Char('o') => Some(Action::OpenDir),
+        KeyCode::Char('y' | 'Y') if modifiers.is_empty() || modifiers == event::KeyModifiers::SHIFT => {
+            Some(Action::CopyPath { absolute: shift || code == KeyCode::Char('Y') })
+        }
         KeyCode::Char('d') => Some(Action::ToggleDiff),
         KeyCode::Char('N') => Some(Action::PrevHunk),
         KeyCode::Char('n') if shift => Some(Action::PrevHunk),

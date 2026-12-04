@@ -438,16 +438,21 @@ pub(crate) struct SelectionState {
     pub(crate) selection: Option<Selection>,
     pub(crate) text: SelectableText,
     pub(crate) dragging: bool,
-    pub(crate) copy_requested: bool,
+    pub(crate) copy_requested: Option<CopyRequest>,
     /// Button currently held down (for press visual effect).
     pub(crate) pressed_button: Option<PressedButton>,
+}
+
+pub(crate) enum CopyRequest {
+    Selection(Selection),
+    Path(PathBuf),
 }
 
 impl SelectionState {
     pub(crate) fn clear_selection(&mut self) {
         self.selection = None;
         self.dragging = false;
-        self.copy_requested = false;
+        self.copy_requested = None;
     }
 
     pub(crate) fn invalidate_text(&mut self) {
@@ -2158,10 +2163,11 @@ impl App {
 
     // ── Action dispatch ─────────────────────────────────────────
     pub(crate) fn apply(&mut self, action: Action) -> bool {
-        // Any non-navigation action may read preview state (hunks, diff mode,
-        // scroll bounds) — bring it up to date first. Up/Down stay deferred
-        // so key-repeat bursts coalesce into one rebuild per frame.
-        if !matches!(action, Action::Up | Action::Down | Action::Quit | Action::QuitCd) {
+        // Actions that may read hunks, diff mode, or scroll bounds need a
+        // current preview. Leave Up/Down deferred to coalesce key repeats.
+        if !matches!(action,
+            Action::Up | Action::Down | Action::Quit | Action::QuitCd | Action::CopyPath { .. }
+        ) {
             self.flush_nav_preview();
         }
         match action {
@@ -2262,6 +2268,17 @@ impl App {
             }
             Action::OpenDir => {
                 self.exit.open_path = Some((self.cwd.clone(), true));
+            }
+            Action::CopyPath { absolute } => {
+                if let Some(entry) = self.selected_entry() {
+                    let base = if absolute {
+                        self.cwd.as_path()
+                    } else {
+                        let root = self.git.repo_root.as_deref().unwrap_or(&self.cwd);
+                        self.cwd.strip_prefix(root).unwrap_or_else(|_| Path::new(""))
+                    };
+                    self.sel.copy_requested = Some(CopyRequest::Path(base.join(&entry.path)));
+                }
             }
             Action::StageHunk(_) | Action::UnstageHunk(_) | Action::DiscardHunk(_) => {
                 let on_correct_side = match action {

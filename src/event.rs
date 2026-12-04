@@ -11,7 +11,7 @@ use crate::git::{run_git_switch, SyncMode, SyncResult};
 use crate::img::terminal::PickerProbe;
 use crate::ui::file_list_columns;
 use crate::watcher::{FsRefresh, Watchers};
-use crate::{advance_hl, draw, input, platform_opener, spawn_detached, App};
+use crate::{advance_hl, draw, input, platform_opener, spawn_detached, App, CopyRequest};
 
 /// DEC 2026 synchronized-update markers (Begin/End). Raw CSI, in the style
 /// of `EnableMouse`: terminals without the mode ignore both words, so the
@@ -441,6 +441,7 @@ pub(crate) fn run(
                 match graphics.read()? {
                     Event::Key(key) => {
                         let search_was_active = app.search.active;
+                        let text_was_selected = app.sel.selection.is_some();
                         quit |= input::process_key(app, key);
                         if !search_was_active && app.search.active
                             && !app.search.pending && !app.search.query.is_empty()
@@ -450,30 +451,38 @@ pub(crate) fn run(
                             watchers.drain_events();
                             app.search.check_watch_coverage(watchers.can_index_search(&app.cwd));
                         }
-                        if std::mem::take(&mut app.sel.copy_requested) {
-                            if let Some(selection) = app.sel.selection
-                                && let Some(text) = app.sel.text.copy(frame.buffer, selection)
-                            {
+                        if let Some(request) = app.sel.copy_requested.take() {
+                            let (bytes, target) = match request {
+                                CopyRequest::Selection(selection) => (
+                                    app.sel.text.copy(frame.buffer, selection).map(String::into_bytes),
+                                    "selection",
+                                ),
+                                CopyRequest::Path(path) => (Some(path.into_os_string().into_encoded_bytes()), "path"),
+                            };
+                            if let Some(bytes) = bytes {
                                 let sequence = crate::clipboard::osc52_sequence(
-                                    text.as_bytes(), env::var_os("TMUX").is_some(),
+                                    &bytes, env::var_os("TMUX").is_some(),
                                 );
                                 let mut out = io::stdout().lock();
                                 if let Err(error) = out.write_all(&sequence).and_then(|()| out.flush()) {
-                                    app.dialog.error = Some(format!("Could not copy selection: {error}"));
+                                    app.dialog.error = Some(format!("Could not copy {target}: {error}"));
                                     break;
                                 }
                             }
+                            // Copy from the current state without drawing a frame per key.
+                            // Keep redraws already scheduled or needed to clear a selection.
+                            immediate_redraw |= text_was_selected && app.sel.selection.is_none();
                             if !immediate_redraw && mouse_redraw_due.is_none() && !resize_debounce.pending() {
                                 continue;
                             }
+                        } else {
+                            // Navigation repeats and queued search edits coalesce. Flush other
+                            // actions before subsequent input can change their target context.
+                            let navigation = key.modifiers.is_empty()
+                                && matches!(key.code, event::KeyCode::Up | event::KeyCode::Down);
+                            if !navigation && !app.search.pending { break; }
+                            immediate_redraw = true;
                         }
-                        // Navigation repeats and queued search edits coalesce. Flush other actions
-                        // now so pending checkout/editor work starts before any
-                        // subsequent input can change its target context.
-                        let navigation = key.modifiers.is_empty()
-                            && matches!(key.code, event::KeyCode::Up | event::KeyCode::Down);
-                        if !navigation && !app.search.pending { break; }
-                        immediate_redraw = true;
                         coalesced_keys += 1;
                         if coalesced_keys >= 256 { break; }
                     }

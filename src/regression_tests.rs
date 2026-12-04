@@ -22,6 +22,7 @@ fn auto_fetch_requires_confirmation_for_each_repository() {
     assert!(AutoFetchRepo::approved(&first.0, &settings).is_none());
     key(&mut app, KeyCode::Char('f'));
     key(&mut app, KeyCode::Char('y'));
+    assert!(app.sel.copy_requested.is_none());
     assert!(AutoFetchRepo::approved(&first.0, &settings).is_some(), "{:?}", app.dialog.error);
     assert!(AutoFetchRepo::approved(&second.0, &settings).is_none());
     key(&mut app, KeyCode::Char('f'));
@@ -1157,6 +1158,71 @@ fn narrow_preview_does_not_panic() {
 }
 
 #[test]
+fn browser_copies_paths_from_a_repository_subdirectory() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    let repo = TestDir::git();
+    let browser_root = repo.join("src");
+    let folder = Path::new("my folder");
+    let file = folder.join("draft [1].txt");
+    fs::create_dir_all(browser_root.join(folder)).unwrap();
+    fs::write(browser_root.join(&file), "draft\n").unwrap();
+    let mut app = App::new(browser_root.clone());
+
+    let relative = KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE);
+    input::process_key(&mut app, relative);
+    assert!(matches!(app.sel.copy_requested.take(), Some(CopyRequest::Path(path))
+        if path == Path::new("src").join(folder)));
+
+    for code in [KeyCode::Right, KeyCode::Down] {
+        input::process_key(&mut app, KeyEvent::new(code, KeyModifiers::NONE));
+    }
+    assert!(app.preview.nav_dirty);
+    input::process_key(&mut app, relative);
+    assert!(matches!(app.sel.copy_requested.take(), Some(CopyRequest::Path(path))
+        if path == Path::new("src").join(&file)));
+    assert!(app.preview.nav_dirty, "path copy leaves the preview rebuild deferred");
+
+    let absolute = KeyEvent::new(KeyCode::Char('Y'), KeyModifiers::SHIFT);
+    input::process_key(&mut app, absolute);
+    assert!(matches!(app.sel.copy_requested.take(), Some(CopyRequest::Path(path))
+        if path == browser_root.join(&file)));
+}
+
+#[test]
+fn browser_copies_paths_for_deleted_files_in_both_lists() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    let repo = TestDir::git();
+    let browser_root = repo.join("src");
+    let file = browser_root.join("removed.txt");
+    fs::create_dir(&browser_root).unwrap();
+    fs::write(&file, "base\n").unwrap();
+    git_cmd(&repo, &["add", "--", "src/removed.txt"]);
+    git_cmd(&repo, &["commit", "-qm", "base"]);
+    let mut app = App::new(browser_root);
+    fs::remove_file(&file).unwrap();
+    let relative = KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE);
+
+    for staged in [false, true] {
+        if staged {
+            git_cmd(&repo, &["add", "-u", "--", "src/removed.txt"]);
+        }
+        app.load_git_status();
+        app.state.select(app.find_unified_index(Path::new("removed.txt"), staged));
+        assert_eq!(app.in_staged_section(), staged);
+        assert_eq!(app.selected_entry().unwrap().git_status, GitFileStatus::Deleted);
+        input::process_key(&mut app, relative);
+        assert!(matches!(app.sel.copy_requested.take(), Some(CopyRequest::Path(path))
+            if path == Path::new("src/removed.txt")));
+    }
+
+    app.state.select(Some(0)); // Staged header.
+    input::process_key(&mut app, relative);
+    assert!(app.sel.copy_requested.is_none());
+}
+
+#[test]
 fn preview_does_not_emit_osc52_from_file() {
     let f = TestDir::git();
     let payload = b"\x1b]52;c;UkVWSUVX\x07";
@@ -1392,6 +1458,7 @@ fn switch_option_like_ref_preserves_dirty_worktree() {
 #[cfg(unix)]
 #[test]
 fn raw_filename_identity_survives_selection_and_status_application() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use std::os::unix::ffi::OsStringExt;
     let f = TestDir::git();
     let raw = PathBuf::from(std::ffi::OsString::from_vec(b"a\xff.txt".to_vec()));
@@ -1417,6 +1484,9 @@ fn raw_filename_identity_survives_selection_and_status_application() {
     assert_eq!(app.selected_path().unwrap().0, f.0.join(&raw));
     assert_eq!(app.entries[0].git_status, GitFileStatus::Clean);
     assert_eq!(app.entries[1].git_status, GitFileStatus::Modified);
+    input::process_key(&mut app, KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+    assert!(matches!(app.sel.copy_requested, Some(CopyRequest::Path(path))
+        if path.as_os_str().as_encoded_bytes() == b"a\xff.txt"));
 }
 
 #[cfg(unix)]
@@ -1555,7 +1625,7 @@ fn selection_uses_release_position_and_copies_wrapped_unicode_text() {
     mouse(&mut app, MouseEventKind::Up(left), x + 2, 0);
     mouse(&mut app, MouseEventKind::Drag(left), x + 1, 0); // no button press in progress
     input::process_key(&mut app, KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
-    assert!(app.sel.copy_requested);
+    assert!(matches!(app.sel.copy_requested, Some(CopyRequest::Selection(_))));
     assert_eq!(
         app.sel.text.copy(frame.buffer, app.sel.selection.unwrap()).as_deref(),
         Some("字e\u{301}👩‍💻  Z  \n\nla"),
@@ -1643,7 +1713,7 @@ fn browser_and_log_selection_exclude_diff_controls_and_images() {
         mouse(&mut app, MouseEventKind::Down(left), x, 0);
         mouse(&mut app, MouseEventKind::Up(left), 100, 100);
         input::process_key(&mut app, KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
-        assert!(app.sel.copy_requested);
+        assert!(matches!(app.sel.copy_requested, Some(CopyRequest::Selection(_))));
         assert_eq!(app.sel.text.copy(frame.buffer, app.sel.selection.unwrap()).as_deref(), Some("old  \ne\u{301}new"));
         input::process_key(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert!(app.sel.selection.is_none());

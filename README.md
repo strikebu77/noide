@@ -34,6 +34,7 @@ Run `noide` in the directory you want to explore. The preview follows your selec
 | `←` / `Backspace` | Collapse the parent or go up a directory |
 | `Shift+↑` / `Shift+↓` | Scroll the preview |
 | `e` | Open the selected file in your editor |
+| `y` / `Shift+Y` | Copy the relative or absolute path of the selected file or directory. Relative paths start at the Git worktree root, or at the current browser directory outside Git |
 | `G` | Browse the Git log |
 | `b` | Switch branches |
 | `q` | Quit |

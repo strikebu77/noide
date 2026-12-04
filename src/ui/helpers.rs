@@ -478,6 +478,9 @@ pub(crate) fn footer_hints(app: &App) -> Vec<(&'static str, &'static str)> {
     if app.sel.selection.is_some() {
         hints.push(("Ctrl+C", "copy"));
     }
+    if selected.is_some() {
+        hints.push(("y/Y", "copy path"));
+    }
     if app.git.branch.is_some() {
         hints.push(("b", "branch"));
     }
