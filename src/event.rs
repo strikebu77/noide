@@ -198,9 +198,11 @@ pub(crate) fn run(
             app.sync.running = true;
             app.sync.spinner_frame = 0;
             let tx = sync_done_tx.clone();
+            let wake = app.wake.clone();
             std::thread::spawn(move || {
                 let result = request.run(SyncMode::Background);
                 let _ = tx.send((request, result));
+                wake.notify();
             });
             continue; // redraw to show spinner immediately
         }
@@ -213,8 +215,10 @@ pub(crate) fn run(
             app.switch.running = true;
             app.switch.spinner_frame = 0;
             let tx = switch_done_tx.clone();
+            let wake = app.wake.clone();
             std::thread::spawn(move || {
                 let _ = tx.send(run_git_switch(&root, &branch));
+                wake.notify();
             });
             continue; // redraw to show spinner immediately
         }
@@ -271,6 +275,9 @@ pub(crate) fn run(
             let needs_file_page = app.preview.stream.as_ref().is_some_and(|stream| stream.pending());
 
             watchers.drain_events();
+            if watchers.take_git_layout_change() {
+                app.invalidate_repository();
+            }
             let mut poll_timeout = if app.spinner_active() {
                 Duration::from_millis(100)
             } else if needs_highlight || needs_image {
@@ -300,7 +307,9 @@ pub(crate) fn run(
                 poll_timeout = poll_timeout.min(due);
             }
 
-            match watchers.take_fs_refresh() {
+            let fs_refresh = watchers.take_fs_refresh();
+            let reloaded = !matches!(fs_refresh, FsRefresh::None);
+            match fs_refresh {
                 FsRefresh::None => {}
                 FsRefresh::Full => {
                     // While the commit browser is open, the background status scan
@@ -308,13 +317,11 @@ pub(crate) fn run(
                     // "uncommitted changes" nodes (include_working), so no
                     // index/workdir walk runs on the UI thread here.
                     app.reload_dir_bg();
-                    break;
                 }
                 scoped @ FsRefresh::Scoped { .. } => {
                     // The watcher's change scope is usable: re-read only the
                     // changed directories; untouched expanded subtrees survive.
                     app.reload_dir_bg_scoped(scoped);
-                    break;
                 }
             }
             if watchers.take_git_debounced() {
@@ -330,6 +337,7 @@ pub(crate) fn run(
                 }
                 break;
             }
+            if reloaded { break; }
 
             // Auto-fetch: completion check + kick-off.
             if watchers.take_fetch_completed() {
@@ -362,11 +370,8 @@ pub(crate) fn run(
                     } else {
                         app.dialog.error = result.error;
                     }
-                    // Both paths refresh git mode's uncommitted nodes too:
-                    // reload_dir's synchronous scan and the background scan
-                    // each carry them while the commit browser is open.
                     if result.pulled {
-                        app.reload_dir();
+                        app.reload_after_checkout();
                     } else {
                         app.request_git_status();
                     }
@@ -386,10 +391,7 @@ pub(crate) fn run(
                     // HEAD and the worktree changed (or a failed switch may
                     // have partially touched neither) — reload immediately
                     // rather than waiting for the .git watch debounce.
-                    app.reload_dir();
-                    if app.git_mode.active {
-                        app.git_mode.request_refresh();
-                    }
+                    app.reload_after_checkout();
                     break;
                 }
             }
@@ -577,9 +579,11 @@ pub(crate) fn run(
                 }
             }
         }
-        // Re-watch if directory changed
-        if watchers.watched_dir_differs(&app.cwd) {
-            watchers.on_dir_changed(&app.cwd);
+        // The log shows changes from the entire worktree, even when opened
+        // from a subdirectory of it.
+        let watch_root = app.git.repo_root.as_deref().filter(|_| app.git_mode.active).unwrap_or(&app.cwd);
+        if watchers.watched_dir_differs(watch_root) {
+            watchers.on_dir_changed(watch_root);
         }
         if let Some((path, is_dir)) = app.exit.open_path.take() {
             let editor = ["VISUAL", "EDITOR"].iter()
@@ -624,7 +628,7 @@ pub(crate) fn run(
                 app.dialog.error = Some(err);
             }
             if res.pulled {
-                app.reload_dir();
+                app.reload_after_checkout();
             } else {
                 app.request_git_status();
             }

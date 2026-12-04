@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock, mpsc};
 use std::time::{Duration, Instant};
 
-const SMALL_FS_BURST: usize = 4;
+const SMALL_BURST: usize = 4;
 
 /// Filesystem + git + auto-fetch watcher state, extracted from event::run.
 ///
@@ -23,7 +23,7 @@ pub(crate) struct Watchers {
     /// (`MACOS_RECURSIVE_WATCH`) it holds just the cwd root — a single
     /// recursive FSEvents stream covers the subtree, with pruning done at
     /// event time instead. The `.git` watches live outside this set (see
-    /// `watched_git_dir`).
+    /// `git_watches`).
     watched_dirs: HashSet<PathBuf>,
     tree_watch_complete: bool,
 
@@ -37,7 +37,9 @@ pub(crate) struct Watchers {
     fs_debounce: Duration,
 
     watched_dir: PathBuf,
-    watched_git_dir: Option<PathBuf>,
+    git_dirs: Option<GitDirs>,
+    git_watches: Vec<PathBuf>,
+    git_layout_dirty: bool,
     git_dirty: bool,
     index_only: bool,
     last_git_event: Instant,
@@ -60,8 +62,8 @@ pub(crate) struct Watchers {
     /// Exact paths for incremental Git status, or None when this batch could
     /// change a whole subtree or exceeds the bounded path count.
     fs_paths: Option<Vec<PathBuf>>,
-    recent_fs_deliveries: [Option<Instant>; SMALL_FS_BURST],
-    last_git_delivery: Option<Instant>,
+    recent_fs_deliveries: [Option<Instant>; SMALL_BURST],
+    recent_git_deliveries: [Option<Instant>; SMALL_BURST],
     wake: crate::wake::Wake,
     fetch_failures: u32,
 }
@@ -71,47 +73,100 @@ struct WatchSetup {
     watcher: Option<notify::RecommendedWatcher>,
     dirs: HashSet<PathBuf>,
     tree_watch_complete: bool,
-    git_dir: Option<PathBuf>,
+    git_dirs: Option<GitDirs>,
+    git_watches: Vec<PathBuf>,
     filter: Arc<RwLock<WatchFilter>>,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct GitDirs {
+    local: PathBuf,
+    common: PathBuf,
+}
+
+impl GitDirs {
+    fn discover(root: &Path) -> Option<Self> {
+        if let Ok(repo) = git2::Repository::discover(root) {
+            return Some(Self { local: repo.path().into(), common: repo.commondir().into() });
+        }
+        // Watch a newly created .git even if git init has yet to write HEAD.
+        let marker = root.join(".git");
+        marker.is_dir().then(|| Self { local: marker.clone(), common: marker })
+    }
+
+    fn relative<'a>(&self, path: &'a Path) -> Option<&'a Path> {
+        path.strip_prefix(&self.local).or_else(|_| path.strip_prefix(&self.common)).ok()
+    }
+
+    fn update_watches(&self, watcher: &mut notify::RecommendedWatcher, root: &Path, watched: &mut Vec<PathBuf>) {
+        let mut paths = vec![(self.common.clone(), RecursiveMode::NonRecursive),
+            (self.common.join("refs"), RecursiveMode::Recursive),
+            (self.common.join("info"), RecursiveMode::Recursive),
+            (self.common.join("logs/refs"), RecursiveMode::NonRecursive),
+            (self.local.join("rebase-merge"), RecursiveMode::NonRecursive),
+            (self.local.join("rebase-apply"), RecursiveMode::NonRecursive)];
+        if self.local != self.common {
+            paths.push((self.local.clone(), RecursiveMode::NonRecursive));
+        }
+        // The recursive macOS worktree watch already covers its own .git.
+        paths.retain(|(path, _)| !(MACOS_RECURSIVE_WATCH && path.starts_with(root)) && path.is_dir());
+        watched.retain(|path| {
+            let keep = paths.iter().any(|(p, _)| p == path);
+            if !keep { let _ = watcher.unwatch(path); }
+            keep
+        });
+        for (path, mode) in paths {
+            if !watched.contains(&path) && watcher.watch(&path, mode).is_ok() {
+                watched.push(path);
+            }
+        }
+    }
+}
+
 /// Filter recursive backend noise at the source, before queueing or waking
-/// the terminal. The bindings change only when the browser changes root.
+/// the terminal. The bindings follow the watched root and Git directories.
 struct WatchFilter {
     root: PathBuf,
-    git: Option<PathBuf>,
+    git: Option<GitDirs>,
 }
 
 impl WatchFilter {
-    fn new(root: &Path, git: Option<&Path>) -> Self {
-        Self { root: root.into(), git: git.map(Path::to_owned) }
+    fn new(root: &Path, git: Option<GitDirs>) -> Self {
+        Self { root: root.into(), git }
     }
 
-    fn includes(root: &Path, git: Option<&Path>, event: &notify::Event) -> bool {
+    fn includes(root: &Path, git: Option<&GitDirs>, event: &notify::Event) -> bool {
         if event.need_rescan() { return true; }
         if !matches!(event.kind, notify::EventKind::Create(_) | notify::EventKind::Remove(_)
             | notify::EventKind::Modify(_) | notify::EventKind::Any) { return false; }
         event.paths.is_empty() || event.paths.iter().any(|p| {
-            if let Some(rel) = git.and_then(|g| p.strip_prefix(g).ok()) {
+            if is_git_marker(root, p) {
+                true
+            } else if let Some(rel) = git.and_then(|g| g.relative(p)) {
                 // Git publishes a new index by renaming index.lock to index.
                 // Starting a scan on the lock alone races the transaction.
                 !rel.starts_with("objects") && rel != Path::new("index.lock")
             } else {
-                !in_pruned_subtree(root, p)
+                p.starts_with(root) && !in_pruned_subtree(root, p)
             }
         })
     }
+}
+
+fn is_git_marker(root: &Path, path: &Path) -> bool {
+    path.parent() == Some(root) && path.file_name().is_some_and(|name| name == ".git")
 }
 
 impl WatchSetup {
     fn open(cwd: PathBuf, tx: mpsc::Sender<notify::Event>, wake: crate::wake::Wake) -> Self {
         let mut dirs = HashSet::new();
         let mut tree_watch_complete = true;
-        let git_dir = git2::Repository::discover(&cwd).ok().map(|repo| repo.path().to_owned());
-        let filter = Arc::new(RwLock::new(WatchFilter::new(&cwd, git_dir.as_deref())));
+        let git_dirs = GitDirs::discover(&cwd);
+        let mut git_watches = Vec::new();
+        let filter = Arc::new(RwLock::new(WatchFilter::new(&cwd, git_dirs.clone())));
         let events = filter.clone();
         let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
-            if let Ok(event) = res && events.read().map_or(true, |f| WatchFilter::includes(&f.root, f.git.as_deref(), &event)) {
+            if let Ok(event) = res && events.read().map_or(true, |f| WatchFilter::includes(&f.root, f.git.as_ref(), &event)) {
                 let _ = tx.send(event);
                 wake.notify();
             }
@@ -123,12 +178,10 @@ impl WatchSetup {
         }
         // The worktree watch prunes .git on inotify. Watch the index, HEAD,
         // and refs explicitly, including when the Git directory is elsewhere.
-        let git_dir = watcher.as_mut().and_then(|w| {
-            let git_dir = git_dir?;
-            watch_git_dir(w, &git_dir);
-            Some(git_dir)
-        });
-        Self { cwd, watcher, dirs, tree_watch_complete, git_dir, filter }
+        if let (Some(w), Some(git)) = (&mut watcher, &git_dirs) {
+            git.update_watches(w, &cwd, &mut git_watches);
+        }
+        Self { cwd, watcher, dirs, tree_watch_complete, git_dirs, git_watches, filter }
     }
 }
 
@@ -225,11 +278,13 @@ impl Watchers {
             fs_debounce: Duration::from_millis(250),
             fs_scope: Some(Vec::new()),
             fs_paths: Some(Vec::new()),
-            recent_fs_deliveries: [None; SMALL_FS_BURST],
-            last_git_delivery: None,
+            recent_fs_deliveries: [None; SMALL_BURST],
+            recent_git_deliveries: [None; SMALL_BURST],
             wake: Default::default(),
             watched_dir: cwd.to_path_buf(),
-            watched_git_dir: None,
+            git_dirs: None,
+            git_watches: Vec::new(),
+            git_layout_dirty: false,
             git_dirty: false,
             index_only: true,
             last_git_event: now,
@@ -265,7 +320,8 @@ impl Watchers {
         self.watcher = setup.watcher;
         self.watched_dirs = setup.dirs;
         self.tree_watch_complete = setup.tree_watch_complete;
-        self.watched_git_dir = setup.git_dir;
+        self.git_dirs = setup.git_dirs;
+        self.git_watches = setup.git_watches;
     }
 
     fn finish_setup(&mut self) {
@@ -316,9 +372,17 @@ impl Watchers {
                 continue;
             }
             // A queued event can outlive a directory change.
-            if !WatchFilter::includes(&self.watched_dir, self.watched_git_dir.as_deref(), &event) { continue; }
-            let is_git_event = self.watched_git_dir.as_ref().is_some_and(|gd| {
-                event.paths.iter().any(|p| p.starts_with(gd))
+            if !WatchFilter::includes(&self.watched_dir, self.git_dirs.as_ref(), &event) { continue; }
+            if event.paths.iter().any(|p| is_git_marker(&self.watched_dir, p)) {
+                self.git_layout_dirty = true;
+                self.fs_scope = None;
+                self.mark_fs_dirty();
+                self.index_only = false;
+                self.mark_git_dirty();
+                continue;
+            }
+            let is_git_event = self.git_dirs.as_ref().is_some_and(|git| {
+                event.paths.iter().any(|p| git.relative(p).is_some())
             });
             // Keep the manual recursion current: a newly-created directory needs
             // its own watch (notify won't auto-cover it the way a blanket
@@ -334,8 +398,8 @@ impl Watchers {
                 | notify::EventKind::Modify(_)
                 | notify::EventKind::Any => {
                     if is_git_event {
-                        let git = self.watched_git_dir.as_ref().unwrap();
-                        let is_index = |p: &PathBuf| p.parent() == Some(git.as_path())
+                        let git = self.git_dirs.as_ref().unwrap();
+                        let is_index = |p: &PathBuf| p.parent() == Some(git.local.as_path())
                             && matches!(p.file_name().and_then(|n| n.to_str()), Some("index" | "index.lock"));
                         self.index_only &= event.paths.iter().all(is_index);
                         self.mark_git_dirty();
@@ -454,13 +518,16 @@ impl Watchers {
         // four small batches per quiet window before using the storm policy.
         // Directory rescans and large batches keep the single leading refresh.
         let small = self.fs_scope.is_some() && self.fs_paths.as_ref()
-            .is_some_and(|p| (1..=SMALL_FS_BURST).contains(&p.len()));
-        let previous = self.recent_fs_deliveries[if small { SMALL_FS_BURST - 1 } else { 0 }];
+            .is_some_and(|p| (1..=SMALL_BURST).contains(&p.len()));
+        let previous = self.recent_fs_deliveries[if small { SMALL_BURST - 1 } else { 0 }];
         Self::remaining(previous, self.last_fs_event, self.first_fs_event, self.fs_debounce)
     }
 
     fn git_wait(&self) -> Duration {
-        Self::remaining(self.last_git_delivery, self.last_git_event, self.first_git_event, self.git_debounce)
+        // A short sequence of Git commands should stay responsive. Continuous
+        // metadata writes still share the trailing debounce and storm cap.
+        Self::remaining(self.recent_git_deliveries[SMALL_BURST - 1],
+            self.last_git_event, self.first_git_event, self.git_debounce)
     }
 
     pub fn take_fs_refresh(&mut self) -> FsRefresh {
@@ -540,10 +607,34 @@ impl Watchers {
     pub fn take_git_debounced(&mut self) -> bool {
         if self.git_dirty && self.git_wait().is_zero() {
             self.git_dirty = false;
-            self.last_git_delivery = Some(Instant::now());
+            self.recent_git_deliveries.rotate_right(1);
+            self.recent_git_deliveries[0] = Some(Instant::now());
+            if !self.index_only {
+                self.update_git_watches();
+            }
             true
         } else {
             false
+        }
+    }
+
+    pub fn take_git_layout_change(&mut self) -> bool {
+        if !std::mem::take(&mut self.git_layout_dirty) { return false; }
+        self.git_dirs = GitDirs::discover(&self.watched_dir);
+        self.update_git_watches();
+        true
+    }
+
+    fn update_git_watches(&mut self) {
+        if let Some(filter) = &self.filter && let Ok(mut filter) = filter.write() {
+            *filter = WatchFilter::new(&self.watched_dir, self.git_dirs.clone());
+        }
+        if let Some(w) = &mut self.watcher {
+            if let Some(git) = &self.git_dirs {
+                git.update_watches(w, &self.watched_dir, &mut self.git_watches);
+            } else {
+                for path in self.git_watches.drain(..) { let _ = w.unwatch(&path); }
+            }
         }
     }
 
@@ -618,37 +709,24 @@ impl Watchers {
                 let _ = w.unwatch(&p);
             }
             self.tree_watch_complete = true;
-            if add_watch_tree(w, &mut self.watched_dirs, new_cwd, &mut self.tree_watch_complete) {
-                let new_git_dir = git2::Repository::discover(new_cwd)
-                    .ok()
-                    .map(|repo| repo.path().to_path_buf());
-                if new_git_dir != self.watched_git_dir {
-                    if let Some(ref old_gd) = self.watched_git_dir {
-                        unwatch_git_dir(w, old_gd);
-                    }
-                    if let Some(ref new_gd) = new_git_dir {
-                        watch_git_dir(w, new_gd);
-                    }
-                    self.watched_git_dir = new_git_dir;
-                }
-            } else {
+            if !add_watch_tree(w, &mut self.watched_dirs, new_cwd, &mut self.tree_watch_complete) {
                 self.watcher = None;
                 self.watched_dirs.clear();
-                self.watched_git_dir = None;
+                self.git_watches.clear();
             }
         }
         self.watched_dir = new_cwd.to_path_buf();
-        if let Some(filter) = &self.filter && let Ok(mut filter) = filter.write() {
-            *filter = WatchFilter::new(new_cwd, self.watched_git_dir.as_deref());
-        }
+        self.git_dirs = GitDirs::discover(new_cwd);
+        self.update_git_watches();
         // Scope entries reference the previous cwd — meaningless now. Also
         // clears any pending dirty flags (their source directory is gone).
         self.fs_scope = Some(Vec::new());
         self.fs_paths = Some(Vec::new());
         self.recent_fs_deliveries.fill(None);
-        self.last_git_delivery = None;
+        self.recent_git_deliveries.fill(None);
         self.fs_dirty = false;
         self.git_dirty = false;
+        self.git_layout_dirty = false;
         self.index_only = true;
     }
 
@@ -729,7 +807,7 @@ impl Watchers {
     /// classification is purely prefix-based, the directory need not exist.
     #[cfg(test)]
     pub fn test_set_git_dir(&mut self, git_dir: PathBuf) {
-        self.watched_git_dir = Some(git_dir);
+        self.git_dirs = Some(GitDirs { local: git_dir.clone(), common: git_dir });
     }
 
     #[cfg(test)]
@@ -836,18 +914,4 @@ fn watch_one(w: &mut notify::RecommendedWatcher, watched: &mut HashSet<PathBuf>,
     } else {
         false
     }
-}
-
-fn watch_git_dir(watcher: &mut notify::RecommendedWatcher, git_dir: &Path) {
-    let _ = watcher.watch(git_dir, RecursiveMode::NonRecursive);
-    let refs_dir = git_dir.join("refs");
-    if refs_dir.exists() {
-        let _ = watcher.watch(&refs_dir, RecursiveMode::Recursive);
-    }
-}
-
-fn unwatch_git_dir(watcher: &mut notify::RecommendedWatcher, git_dir: &Path) {
-    let _ = watcher.unwatch(git_dir);
-    let refs_dir = git_dir.join("refs");
-    let _ = watcher.unwatch(&refs_dir);
 }

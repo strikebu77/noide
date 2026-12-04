@@ -9,6 +9,7 @@
 - To measure diff performance, use `cargo test --release diff_refresh_measurement -- --ignored --nocapture` for refreshes or substitute `diff_navigation_measurement` for navigation. `python3 tests/search_latency.py target/release/noide` measures search latency.
 - `python3 tests/history_latency.py target/release/noide` measures time to the latest commit's diff and the full log page on linear and merged histories. Add `--changed-files 3000` to include staged and unstaged file counts. Pass two release binaries to compare them on the same repository.
 - `python3 tests/status_latency.py target/release/noide --changed 3` measures saves, directory expansion, working diffs and ignore rule edits in completed terminal frames. It creates 100,003 committed files by default. Pass two release binaries for a comparison on the same worktree.
+- `python3 tests/git_refresh.py target/release/noide` checks live Git refreshes in a Unix pseudo-terminal, including linked worktrees and files with both staged and unstaged changes.
 - After a release build, `python3 tests/image_terminal.py` checks graphics negotiation and keyboard input in a Unix pseudo-terminal.
 - Pull requests to `main` run `cargo test --locked` and the installer tests on macOS. A passing build from `main` in the upstream repository can update the rolling `nightly` prerelease. The release archive includes the project license and third-party notices.
 
@@ -16,8 +17,8 @@
 
 - **Browse and preview.** Expand a directory in place or enter it as the new root. The live preview shows syntax-highlighted text or inline images. Large text files stream on demand. Below 90 columns, the list sits above the preview. Filesystem refreshes preserve selection and reading position.
 - **Review and edit changes.** Saving a tracked file updates its Git badge, line counts and ancestor summaries. Expanding a folder shows its known badges immediately, including ignored files inside untracked folders. Visible ignore badges follow edits to `.gitignore` while the rest of the tree refreshes. The browser lists staged changes separately and shows tracked deletions in their parent’s sorted file list. Changed files open in a full-file diff with word highlights and hunk navigation. Comparisons ignore whitespace-only changes. Stage, unstage, or discard a file or hunk. File deletion moves the selected item to the system Trash.
-- **Explore history.** The Git log opens at the latest commit. You can browse the first rows while the rest of the 500-commit page loads in topological order. Staged and unstaged rows use the latest complete file list for their combined diff and refresh in the background. An open unstaged file or small combined diff follows saves during a status scan. Expand a row to browse its files. Select a commit for a combined hunk view or a file for its full read-only diff.
-- **Switch and sync.** The header shows the branch, repository operation, stashes, and upstream counts when applicable. Click the branch to switch or the sync button to pull then push. Auto-fetch requires opt-in per worktree.
+- **Explore history.** The Git log opens at the latest commit. You can browse the first rows while the rest of the 500-commit page loads in topological order. Staged and unstaged rows refresh across the whole worktree, including when you open the log from a subdirectory. Combined diffs use the latest complete file list. An open unstaged file or small combined diff follows saves during a status scan. Expand a row to browse its files. Select a commit for a combined hunk view or a file for its full read-only diff.
+- **Switch and sync.** The header shows the branch, repository operation, stashes, and upstream counts when applicable. It updates when you initialize Git in the open directory or when shared refs change in a linked worktree. Click the branch to switch or the sync button to pull then push. Auto-fetch requires opt-in per worktree.
 - **Search.** Recursive search streams matching file and directory names before matching lines. Opening a line reveals its location in the preview. Keeping the query preserves highlights within the search root.
 - **Use the mouse.** Click a folder or commit to expand it. The wheel moves the browser or log selection over the list and scrolls the preview over the pane. Drag across preview text to select it for clipboard copy.
 
@@ -32,7 +33,7 @@ Uppercase letters mean Shift plus the letter. Shortcuts depend on the active vie
 | Browser | `e`, `o`, `t` | Edit the selected file, open the current directory in the system file manager, or quit and cd here with shell integration |
 | Browser | `q` / `Esc` | Quit. `Esc` clears an active text selection first |
 | Browser | `Ctrl+C`, `Ctrl+L` | Copy selected text via OSC 52, or force a redraw (`Ctrl+L` also works in search and the log) |
-| Browser | `F`, `G` | Open search or browse the Git log as it loads, starting at the latest commit |
+| Browser | `F`, `G` | Open search or browse the worktree’s Git log as it loads, starting at the latest commit |
 | Browser or log | `b`, `f` | Open the branch picker or confirm toggling auto-fetch for this worktree |
 | Browser or log | `Shift+↑` / `Shift+↓`, `n` / `N` | Scroll the preview by line, or jump to the next / previous diff hunk |
 | Browser or log | `PgUp` / `PgDn` | Page the preview. On a log header, page the list |
@@ -69,7 +70,7 @@ Keep `App` in `main.rs` with concrete state structs, direct methods, and `mpsc` 
 ### Refresh and background work
 
 - Draw the list first, then load the preview and register watches. Coalesce navigation before rebuilding the preview. Flush pending navigation before applying an action that reads it.
-- Route background status scans through the persistent `StatusWorker`. Scope scans to the current directory, retain existing badges during a refresh, and drop results for a previous root. Represent each wholly untracked directory once and derive badges for visible descendants.
+- Route background status scans through the persistent `StatusWorker`. Scope browser scans to the current directory and collect both working groups across the worktree when the log is open. Retain existing badges during a refresh and retry scans when HEAD or the index changes mid-scan. Drop results for a previous root. Represent each wholly untracked directory once and derive badges for visible descendants.
 - On macOS, use one recursive filesystem watch and filter pruned paths. On platforms using per-directory watches, prune during traversal and update watches on create, remove, and rename. Keep explicit Git watches, bounded event draining, and scoped refreshes with a full-reload fallback.
 - Track commits by OID across reloads. Keep a worker's slot until it finishes, even after cancellation. Check identity or generation before applying results. Restore previews at the latest source line and wrapped position, including scrolls made during a load.
 - Stream search results within count and byte limits. Share `SKIP_DIRS` with the watcher. Reuse a search index only with valid watch coverage, invalidate it on filesystem changes, and verify candidate files against the actual query.

@@ -213,6 +213,7 @@ fn delta_to_status(status: git2::Delta) -> GitFileStatus {
         git2::Delta::Added | git2::Delta::Copied => GitFileStatus::Added,
         git2::Delta::Untracked => GitFileStatus::Untracked,
         git2::Delta::Deleted => GitFileStatus::Deleted,
+        git2::Delta::Conflicted => GitFileStatus::Conflicted,
         _ => GitFileStatus::Modified,
     }
 }
@@ -527,7 +528,13 @@ pub fn load_working_files(repo: &Repository, side: WorkingSide) -> Vec<CommitFil
         opts.include_untracked(true).recurse_untracked_dirs(true);
     }
     match working_diff(repo, side, opts) {
-        Ok(d) => collect_diff_files(&d),
+        Ok(d) => {
+            let mut files = collect_diff_files(&d);
+            if side == WorkingSide::Staged {
+                files.retain(|file| file.status != GitFileStatus::Conflicted);
+            }
+            files
+        }
         Err(_) => Vec::new(),
     }
 }

@@ -28,10 +28,12 @@ pub struct StatusRequest {
 pub enum StatusReply {
     Full(GitStatusResult),
     Files { cwd: PathBuf, files: Vec<paths::FileChange>, index_changed: bool },
+    Retry,
 }
 
 /// Long-lived status scanner. The spawned thread owns its repository handle
-/// exclusively and reuses it until the discovery cwd changes.
+/// exclusively. Path scans reuse it, while full scans rediscover the repository
+/// to pick up initialization, removal, or a replaced gitfile.
 pub struct StatusWorker {
     pub requests: mpsc::Sender<StatusRequest>,
     pub replies: mpsc::Receiver<StatusReply>,
@@ -44,18 +46,20 @@ impl StatusWorker {
         std::thread::spawn(move || {
             let mut cached: Option<(PathBuf, git2::Repository)> = None;
             for mut request in rx {
-                if cached.as_ref().is_none_or(|(cwd, _)| *cwd != request.cwd) {
+                if request.paths.is_none() || cached.as_ref().is_none_or(|(cwd, _)| *cwd != request.cwd) {
                     cached = git2::Repository::discover(&request.cwd).ok()
                         .map(|repo| (request.cwd.clone(), repo));
                 }
                 let result = match &cached {
-                    Some((_, repo)) => match request.paths.as_mut().and_then(|p| {
-                        if request.index_changed { paths::add_staged_paths(repo, p)?; }
-                        paths::read(repo, p, request.clean_revision)
-                    }) {
-                        Some(files) => StatusReply::Files { cwd: request.cwd, files, index_changed: request.index_changed },
-                        None => StatusReply::Full(scan_status_with_repo(repo, request.cwd, request.include_working)),
-                    },
+                    Some((_, repo)) => read_consistent_status(repo, || {
+                        match request.paths.as_mut().and_then(|p| {
+                            if request.index_changed { paths::add_staged_paths(repo, p)?; }
+                            paths::read(repo, p, request.clean_revision)
+                        }) {
+                            Some(files) => StatusReply::Files { cwd: request.cwd, files, index_changed: request.index_changed },
+                            None => StatusReply::Full(scan_status_with_repo(repo, request.cwd, request.include_working)),
+                        }
+                    }),
                     None => StatusReply::Full(GitStatusResult::empty(request.cwd)),
                 };
                 if tx.send(result).is_err() { break; }
@@ -64,6 +68,14 @@ impl StatusWorker {
         });
         Self { requests, replies }
     }
+}
+
+fn read_consistent_status(repo: &git2::Repository, scan: impl FnOnce() -> StatusReply) -> StatusReply {
+    let before = paths::ScanRevision::read(repo);
+    let reply = scan();
+    // A file moved between index and worktree comparisons can disappear
+    // from both sides of a mixed snapshot.
+    if before == paths::ScanRevision::read(repo) { reply } else { StatusReply::Retry }
 }
 
 #[derive(Clone, Default)]
@@ -460,6 +472,26 @@ mod tests {
     use crate::test_support::{TestDir, git};
 
     #[test]
+    fn a_file_staged_between_working_side_reads_does_not_publish_empty_groups() {
+        let root = TestDir::git();
+        write(&root, "probe.txt", "before\n");
+        commit_all(&root, "base");
+        write(&root, "probe.txt", "after\n");
+        let repo = git2::Repository::open(&root).unwrap();
+        let result = read_consistent_status(&repo, || {
+            let staged = load_working_files(&repo, WorkingSide::Staged);
+            git(&root, &["add", "probe.txt"]);
+            let unstaged = load_working_files(&repo, WorkingSide::Unstaged);
+            assert!(staged.is_empty() && unstaged.is_empty());
+            let mut mixed = GitStatusResult::empty(root.to_path_buf());
+            mixed.working = Some((staged, unstaged));
+            StatusReply::Full(mixed)
+        });
+        assert!(matches!(result, StatusReply::Retry));
+        assert_eq!(load_working_files(&repo, WorkingSide::Staged).len(), 1);
+    }
+
+    #[test]
     fn unborn_branch_shows_its_name_before_the_first_commit() {
         let root = TestDir::with_initial_commit();
         git(&root, &["symbolic-ref", "HEAD", "refs/heads/new-project"]);
@@ -509,7 +541,7 @@ mod tests {
         worker.requests.send(StatusRequest { cwd, include_working, paths: None, index_changed: false, clean_revision: None }).unwrap();
         match worker.replies.recv_timeout(std::time::Duration::from_secs(5)).expect("status worker did not reply") {
             StatusReply::Full(result) => result,
-            StatusReply::Files { .. } => panic!("expected full status"),
+            _ => panic!("expected full status"),
         }
     }
 

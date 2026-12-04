@@ -23,6 +23,26 @@ impl IndexRevision {
     }
 }
 
+/// Identity of the inputs shared by both sides of a status scan. Include
+/// metadata for repositories that omit the optional index checksum.
+#[derive(PartialEq, Eq)]
+pub(super) struct ScanRevision {
+    head: Option<git2::Oid>,
+    index: Option<(std::time::SystemTime, u64, Option<[u8; 20]>)>,
+}
+
+impl ScanRevision {
+    pub fn read(repo: &Repository) -> Self {
+        let index = || {
+            let index = repo.index().ok()?;
+            let file = std::fs::File::open(index.path()?).ok()?;
+            let metadata = file.metadata().ok()?;
+            Some((metadata.modified().ok()?, metadata.len(), WorkingIndex::checksum(file)))
+        };
+        Self { head: repo.refname_to_id("HEAD").ok(), index: index() }
+    }
+}
+
 /// Changes to the index replace its trailing content checksum. Git may omit
 /// the checksum (all zeroes); in that case previews open the current index.
 #[derive(Clone)]
@@ -35,8 +55,11 @@ pub(crate) struct WorkingIndex {
 
 impl WorkingIndex {
     fn version(path: &Path) -> Option<[u8; 20]> {
+        Self::checksum(std::fs::File::open(path).ok()?)
+    }
+
+    fn checksum(mut file: std::fs::File) -> Option<[u8; 20]> {
         use std::io::{Read, Seek, SeekFrom};
-        let mut file = std::fs::File::open(path).ok()?;
         file.seek(SeekFrom::End(-20)).ok()?;
         let mut bytes = [0; 20];
         file.read_exact(&mut bytes).ok()?;

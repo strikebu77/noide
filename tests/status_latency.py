@@ -70,8 +70,8 @@ class Terminal:
         os.close(self.fd)
         os.waitpid(self.pid, 0)
 
-    def wait(self, name, predicate):
-        deadline = time.monotonic() + 90
+    def wait(self, name, predicate, timeout=90):
+        deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             if FRAME_END not in self.pending:
                 if select.select([self.fd], [], [], 0.5)[0]:

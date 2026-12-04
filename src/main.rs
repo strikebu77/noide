@@ -945,12 +945,25 @@ impl App {
         self.reload_dir_inner(true, watcher::FsRefresh::Full);
     }
 
+    pub(crate) fn reload_after_checkout(&mut self) {
+        self.reload_dir();
+        if self.git_mode.active {
+            self.git_mode.request_refresh();
+        }
+    }
+
+    pub(crate) fn invalidate_repository(&mut self) {
+        self.repo_cache = None;
+        self.discard_status_reply |= self.git_status_loading;
+        self.request_git_status();
+    }
+
     /// Refresh the preview and Git status after a write. If the watcher also
     /// reports listing changes, rebuild those directories and preserve the
     /// untouched expanded subtrees. A stale scope triggers a full reload.
     pub(crate) fn reload_dir_bg_scoped(&mut self, refresh: watcher::FsRefresh) {
         if let watcher::FsRefresh::Scoped { root, dirs, .. } = &refresh
-            && *root == self.cwd && dirs.is_empty()
+            && self.cwd.starts_with(root) && !dirs.iter().any(|d| d.starts_with(&self.cwd))
         {
             self.search.invalidate_index();
             self.request_fs_status(&refresh);
@@ -1027,7 +1040,7 @@ impl App {
 
     fn full_or_scoped_reload(&mut self, async_status: bool, refresh: &watcher::FsRefresh) {
         let scoped = matches!(refresh, watcher::FsRefresh::Scoped { root, dirs, .. }
-            if *root == self.cwd && self.scoped_rebuild_entries(dirs).is_ok());
+            if self.cwd.starts_with(root) && self.scoped_rebuild_entries(dirs).is_ok());
         if !scoped {
             let mut previous: HashMap<_, _> = std::mem::take(&mut self.entries).into_iter()
                 .map(|e| (e.path, (e.expanded, e.git_status, e.diff_stat, e.git_dir_summary)))
@@ -1215,18 +1228,20 @@ impl App {
         let watcher::FsRefresh::Scoped { root, paths: Some(paths), .. } = refresh else {
             return self.request_git_status();
         };
-        if root != &self.cwd || paths.is_empty() {
-            return self.request_git_status();
-        }
         // A full repository scan can still be running when the user opens a
         // working diff. A save to a file already on screen has fresh content
         // available immediately, even before the reconciled counts arrive.
-        if self.git_status_loading && self.git_mode.active && self.working_list_complete
+        if (self.git_status_loading || root != &self.cwd) && self.git_mode.active && self.working_list_complete
             && let Some(root) = self.git.repo_root.as_deref()
             && paths.iter().filter_map(|p| git::status::git_path(p.strip_prefix(root).ok()?))
                 .any(|p| self.git_mode.can_refresh_unstaged_path(&p))
         {
             self.git_mode.preview_dirty = true;
+        }
+        if !self.cwd.starts_with(root) || paths.is_empty()
+            || paths.iter().any(|p| !p.starts_with(&self.cwd))
+        {
+            return self.request_git_status();
         }
         if paths.iter().any(|p| p.file_name().is_some_and(|n| n == ".gitignore")) {
             self.ignore_rules_dirty = true;
@@ -1380,6 +1395,7 @@ impl App {
                 // on a previously clean path with no HEAD-to-index delta.
                 if index_changed { self.request_git_status(); }
             }
+            Ok(git::status::StatusReply::Retry) if !self.discard_status_reply => self.request_git_status(),
             Ok(_) => {} // Superseded by navigation or a synchronous operation.
         }
         self.git_status_loading = false;
@@ -1487,6 +1503,9 @@ impl App {
         let selected_rel = self.selected_entry().map(|e| e.path.clone());
         self.git = std::mem::take(&mut result.git);
         self.git_mode.set_worktree(self.git.repo_root.as_deref());
+        if self.git.repo_root.is_some() && self.repo_cache.is_none() {
+            self.ensure_repo();
+        }
 
         // Keep a complete working listing ready for the next log open, even
         // when the browser is currently displaying only the file tree.
