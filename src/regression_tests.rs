@@ -135,14 +135,7 @@ fn search_reveal_loads_git_status_for_newly_expanded_files() {
     );
     input::process_key(&mut app, enter);
     assert_eq!(app.selected_entry().unwrap().path, Path::new(path));
-    assert!(app.git_status_spawn, "revealing new rows must request Git status");
-
-    app.spawn_git_status();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !app.try_finish_git_status() {
-        assert!(Instant::now() < deadline, "Git status worker did not reply");
-        std::thread::sleep(Duration::from_millis(1));
-    }
+    assert!(!app.git_status_spawn, "the current snapshot already covers the revealed file");
     assert_eq!(app.selected_entry().unwrap().git_status, GitFileStatus::Modified);
     assert_eq!(app.preview.diff.hunk_starts.len(), 1);
 }
@@ -207,6 +200,16 @@ fn tracked_files_inside_ignored_directory_keep_their_status() {
     }
     assert_eq!(app.staged_files.len(), 1);
     assert_eq!(app.staged_files[0].0, "staged");
+
+    fs::write(f.0.join("generated/modified"), "base\n").unwrap();
+    let mut root = f.app_with_status();
+    let parent = root.entries.iter().position(|e| e.name == "generated").unwrap();
+    root.expand_with_status(parent);
+    for (name, status) in [("clean", GitFileStatus::Clean), ("staged", GitFileStatus::Clean),
+                           ("ignored", GitFileStatus::Ignored)] {
+        assert_eq!(root.entries.iter().find(|e| e.name == name).unwrap().git_status, status,
+                   "{name}: {:?}", root.browser_status.as_ref().unwrap().status_map);
+    }
 }
 
 fn refresh_fixture() -> (TestDir, App, String) {
@@ -252,7 +255,7 @@ fn diff_refresh_measurement() {
         let mut frame_times = Vec::new();
         for edit in 0..21 {
             fs::write(f.0.join("other.txt"), edit.to_string()).unwrap();
-            let refresh = watcher::FsRefresh::Scoped { root: f.0.clone(), dirs: vec![f.0.clone()] };
+            let refresh = watcher::FsRefresh::Scoped { paths: None, root: f.0.clone(), dirs: vec![f.0.clone()] };
             let start = Instant::now();
             app.reload_dir_bg_scoped(refresh);
             let refreshed = start.elapsed();
@@ -733,7 +736,7 @@ fn indexed_search_sees_edits_renames_and_changes_of_directory() {
     search(&mut app, "first");
     fs::write(f.0.join("first"), "absent").unwrap();
     fs::write(f.0.join("second"), "needle").unwrap();
-    app.reload_dir_bg_scoped(watcher::FsRefresh::Scoped { root: f.0.clone(), dirs: vec![] });
+    app.reload_dir_bg_scoped(watcher::FsRefresh::Scoped { paths: None, root: f.0.clone(), dirs: vec![] });
     assert!(app.search.pending);
     search(&mut app, "second");
     app.search.close();
@@ -754,7 +757,7 @@ fn refresh_unchanged_preview_keeps_every_visible_cell() {
         highlight_viewport(&mut app);
         let before = preview_cells(&mut app);
         fs::write(f.0.join("unrelated.txt"), "new file").unwrap();
-        app.reload_dir_bg_scoped(watcher::FsRefresh::Scoped { root: f.0.clone(), dirs: vec![f.0.clone()] });
+        app.reload_dir_bg_scoped(watcher::FsRefresh::Scoped { paths: None, root: f.0.clone(), dirs: vec![f.0.clone()] });
         assert_eq!(preview_cells(&mut app), before, "refresh flashed text/colors in file_view={file_view}");
         app.spawn_git_status();
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -861,7 +864,7 @@ fn refresh_deleted_file_diff_stays_selected_during_background_scan() {
         app.preview.scroll = 70;
         let rows = app.preview.diff.view.len();
         if scoped {
-            app.reload_dir_bg_scoped(watcher::FsRefresh::Scoped { root: f.0.clone(), dirs: vec![f.0.clone()] });
+            app.reload_dir_bg_scoped(watcher::FsRefresh::Scoped { paths: None, root: f.0.clone(), dirs: vec![f.0.clone()] });
         } else { app.reload_dir_bg(); }
         assert_eq!(app.selected_entry().unwrap().path, Path::new("a.rs"));
         assert_eq!(app.preview.scroll, 70);
@@ -1137,6 +1140,7 @@ fn untracked_decoration_scaling() {
             unstaged_stats: HashMap::new(),
             staged_files: Vec::new(),
             working: None,
+            working_index: None,
         };
         let t = Instant::now();
         app.apply_git_status(result);

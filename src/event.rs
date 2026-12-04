@@ -96,6 +96,7 @@ pub(crate) fn run(
     let mut last_size = (size.width, size.height);
     let mut watches: Option<Watchers> = None;
     let mut graphics = PickerProbe::default();
+    app.wake = crate::wake::Wake::new();
     let mut first_frame = true;
     let (sync_done_tx, sync_done_rx) = mpsc::channel::<(crate::SyncRequest, SyncResult)>();
     let (switch_done_tx, switch_done_rx) = mpsc::channel::<Result<(), String>>();
@@ -180,7 +181,7 @@ pub(crate) fn run(
             app.preview.nav_dirty = app.selected_entry().is_some_and(|entry| !entry.is_dir);
             app.load_repo_context();
         }
-        let watchers = watches.get_or_insert_with(|| Watchers::start(&app.cwd));
+        let watchers = watches.get_or_insert_with(|| Watchers::start(&app.cwd, app.wake.clone()));
 
         // Image blocks in a single-file diff are sized to the pane, and the
         // draw above is what establishes the real geometry (first frame,
@@ -242,7 +243,7 @@ pub(crate) fn run(
 
 
         // Background git-status scan: spawn after a draw, like the other workers.
-        if app.git_status_spawn && !app.git_status_loading {
+        if app.ready_for_git_status() {
             app.spawn_git_status();
             if !app.git_mode.active && !app.preview.nav_dirty {
                 continue; // redraw (the header shows the scan spinner)
@@ -269,14 +270,13 @@ pub(crate) fn run(
             let needs_image = !app.search.active && app.preview.image_pending_for(hl_target);
             let needs_file_page = app.preview.stream.as_ref().is_some_and(|stream| stream.pending());
 
+            watchers.drain_events();
             let mut poll_timeout = if app.spinner_active() {
                 Duration::from_millis(100)
             } else if needs_highlight || needs_image {
                 Duration::from_millis(1)
             } else {
-                watchers
-                    .pending_debounce_timeout()
-                    .unwrap_or_else(|| Duration::from_millis(250))
+                Duration::from_millis(250)
             };
             if needs_file_page {
                 poll_timeout = poll_timeout.min(Duration::from_millis(8));
@@ -296,7 +296,9 @@ pub(crate) fn run(
                 poll_timeout = poll_timeout.min(b);
             }
 
-            watchers.drain_events();
+            if let Some(due) = watchers.pending_debounce_timeout() {
+                poll_timeout = poll_timeout.min(due);
+            }
 
             match watchers.take_fs_refresh() {
                 FsRefresh::None => {}
@@ -316,13 +318,14 @@ pub(crate) fn run(
                 }
             }
             if watchers.take_git_debounced() {
-                app.request_git_status();
+                let index_only = watchers.take_index_only();
+                if index_only { app.request_index_status(); } else { app.request_git_status(); }
                 app.refresh_diff_if_changed();
                 // External commit / ref change while the commit browser is
                 // open: reload its list in the background (state survives —
                 // see GitModeState::remap_after_reload). The uncommitted
                 // nodes refresh via the status scan's include_working payload.
-                if app.git_mode.active {
+                if app.git_mode.active && !index_only {
                     app.git_mode.request_refresh();
                 }
                 break;
@@ -400,6 +403,7 @@ pub(crate) fn run(
             if app.git_status_loading && app.try_finish_git_status() {
                 break;
             }
+            if app.ready_for_git_status() { break; }
             if app.preview.stream.as_mut().is_some_and(|stream| stream.poll()) {
                 break;
             }
@@ -420,7 +424,7 @@ pub(crate) fn run(
             if app.git_mode.finish_load(log_wait) {
                 break;
             }
-            if graphics.poll(poll_timeout, &mut app.img.picker)? {
+            if app.wake.poll(&mut graphics, &mut app.img.picker, poll_timeout)? {
                 match graphics.read()? {
                     Event::Key(key) => {
                         quit |= input::process_key(app, key);

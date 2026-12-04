@@ -8,14 +8,15 @@
 - `make install` and `make uninstall` manage the local Cargo installation. `make build` builds the Docker dev image. Use `make run`, `make dev`, or `make shell` to work in it.
 - To measure diff performance, use `cargo test --release diff_refresh_measurement -- --ignored --nocapture` for refreshes or substitute `diff_navigation_measurement` for navigation. `python3 tests/search_latency.py target/release/noide` measures search latency.
 - `python3 tests/history_latency.py target/release/noide` measures time to the latest commit's diff and the full log page on linear and merged histories. Add `--changed-files 3000` to include staged and unstaged file counts. Pass two release binaries to compare them on the same repository.
+- `python3 tests/status_latency.py target/release/noide --changed 3` measures saves, directory expansion, working diffs and ignore rule edits in completed terminal frames. It creates 100,003 committed files by default. Pass two release binaries for a comparison on the same worktree.
 - After a release build, `python3 tests/image_terminal.py` checks graphics negotiation and keyboard input in a Unix pseudo-terminal.
 - Pull requests to `main` run `cargo test --locked` and the installer tests on macOS. A passing build from `main` in the upstream repository can update the rolling `nightly` prerelease. The release archive includes the project license and third-party notices.
 
 ## What it does
 
 - **Browse and preview.** Expand a directory in place or enter it as the new root. The live preview shows syntax-highlighted text or inline images. Large text files stream on demand. Below 90 columns, the list sits above the preview. Filesystem refreshes preserve selection and reading position.
-- **Review and edit changes.** The browser shows Git status, line counts, tracked deletions, and a separate staged tree. Deleted files appear in their parent’s sorted file list. Changed files open in a full-file diff with word highlights and hunk navigation. Comparisons ignore whitespace-only changes. Stage, unstage, or discard a file or hunk. File deletion moves the selected item to the system Trash.
-- **Explore history.** The Git log opens at the latest commit. You can browse the first rows while the rest of the 500-commit page loads in topological order. Staged and unstaged rows use the latest complete browser scan when available and refresh in the background. Expand a row to browse its files. Select a commit for a combined hunk view or a file for its full read-only diff.
+- **Review and edit changes.** Saving a tracked file updates its Git badge, line counts and ancestor summaries. Expanding a folder shows its known badges immediately, including ignored files inside untracked folders. Visible ignore badges follow edits to `.gitignore` while the rest of the tree refreshes. The browser lists staged changes separately and shows tracked deletions in their parent’s sorted file list. Changed files open in a full-file diff with word highlights and hunk navigation. Comparisons ignore whitespace-only changes. Stage, unstage, or discard a file or hunk. File deletion moves the selected item to the system Trash.
+- **Explore history.** The Git log opens at the latest commit. You can browse the first rows while the rest of the 500-commit page loads in topological order. Staged and unstaged rows use the latest complete file list for their combined diff and refresh in the background. An open unstaged file or small combined diff follows saves during a status scan. Expand a row to browse its files. Select a commit for a combined hunk view or a file for its full read-only diff.
 - **Switch and sync.** The header shows the branch, repository operation, stashes, and upstream counts when applicable. Click the branch to switch or the sync button to pull then push. Auto-fetch requires opt-in per worktree.
 - **Search.** Recursive search streams matching file and directory names before matching lines. Opening a line reveals its location in the preview. Keeping the query preserves highlights within the search root.
 - **Use the mouse.** Click a folder or commit to expand it. The wheel moves the browser or log selection over the list and scrolls the preview over the pane. Drag across preview text to select it for clipboard copy.
@@ -26,7 +27,7 @@ Uppercase letters mean Shift plus the letter. Shortcuts depend on the active vie
 
 | View | Keys | Action |
 | --- | --- | --- |
-| Browser | `↑` / `↓`, `Right`, `Enter` | Move selection, toggle a directory, or enter it as the root. In the staged tree, either key toggles a directory |
+| Browser | `↑` / `↓`, `Right`, `Enter` | Move selection, expand or collapse a directory with its Git badges, or enter it as the root. In the staged tree, either key toggles a directory |
 | Browser | `Left` / `Backspace` | Collapse the parent of a nested entry, including a tracked deletion, or go up a directory from a top-level filesystem entry |
 | Browser | `e`, `o`, `t` | Edit the selected file, open the current directory in the system file manager, or quit and cd here with shell integration |
 | Browser | `q` / `Esc` | Quit. `Esc` clears an active text selection first |

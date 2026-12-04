@@ -78,7 +78,7 @@ impl GitRow {
 /// commit it is mutable.
 #[derive(Default)]
 pub(crate) struct WorkingNode {
-    pub(crate) files: Vec<CommitFile>,
+    pub(crate) files: std::sync::Arc<Vec<CommitFile>>,
     pub(crate) expanded: bool,
     /// Directories start expanded inside both working and committed trees.
     pub(crate) collapsed_dirs: HashSet<String>,
@@ -95,7 +95,7 @@ impl WorkingNode {
         }
         let added = files.iter().map(|f| f.added).sum();
         let removed = files.iter().map(|f| f.removed).sum();
-        Some(Self { files, added, removed, ..prev.unwrap_or_default() })
+        Some(Self { files: std::sync::Arc::new(files), added, removed, ..prev.unwrap_or_default() })
     }
 }
 
@@ -167,6 +167,19 @@ pub(crate) struct GitModeState {
 }
 
 impl GitModeState {
+    pub(crate) fn can_refresh_unstaged_path(&self, path: &str) -> bool {
+        match self.current_row() {
+            Some(GitRow::WorkingFile { staged: false, entry, .. }) => !entry.is_dir && entry.rel_path == path,
+            Some(GitRow::Working { staged: false }) => self.unstaged.as_ref().is_some_and(|node| {
+                // Large combined diffs share the pending reconciliation so a
+                // burst of writes doesn't build the entire preview twice.
+                node.files.len() <= crate::git::status::paths::PATH_LIMIT
+                    && node.files.binary_search_by(|f| f.rel_path.as_str().cmp(path)).is_ok()
+            }),
+            _ => false,
+        }
+    }
+
     pub(crate) fn set_worktree(&mut self, root: Option<&Path>) {
         if self.worktree.as_deref() == root { return; }
         self.worktree = root.map(Path::to_owned);

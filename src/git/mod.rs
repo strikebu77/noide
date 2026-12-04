@@ -137,8 +137,10 @@ pub use branches::{BranchInfo, list_branches, run_git_switch};
 pub use diff::{DiffLineKind, DiffViewLine, HunkPatch};
 pub use log::{
     Commit, WorkingSide, load_commit_file_diff, load_commit_files, load_commit_full_diff,
-    load_working_full_diff,
+
 };
+#[cfg(test)]
+pub use log::load_working_full_diff;
 pub use status::{GitState, GitStatusResult, scan_status_with_repo};
 pub use sync::{SyncMode, SyncResult};
 

@@ -1077,6 +1077,7 @@ dependencies = [
  "rustix 1.1.6",
  "same-file",
  "shlex",
+ "signal-hook",
  "similar",
  "syntect",
  "trash",

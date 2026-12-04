@@ -38,6 +38,7 @@ mod tree;
 mod ui;
 mod util;
 mod watcher;
+mod wake;
 use action::Action;
 use clipboard::{osc52_sequence, Selection};
 use util::{platform_opener, spawn_detached, visual_row_count};
@@ -557,6 +558,15 @@ pub(crate) struct App {
     pub(crate) git_status_spawn: bool,
     pub(crate) git_status_rescan: bool,
     status_worker: Option<git::status::StatusWorker>,
+    /// Keep the path maps after projecting a scan. The working and staged
+    /// lists move into their UI owners and are reused on the next file update.
+    browser_status: Option<git::GitStatusResult>,
+    wake: wake::Wake,
+    pending_status_paths: Option<Vec<String>>,
+    discard_status_reply: bool,
+    pending_index_change: bool,
+    working_list_complete: bool,
+    ignore_rules_dirty: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -815,10 +825,7 @@ impl App {
             let partial = segments[..=depth].join("/");
             let idx = self.entries.iter().position(|e| e.is_dir && e.path == Path::new(&partial))?;
             if !self.entries[idx].expanded {
-                self.expand_dir(idx);
-                if self.entries[idx].expanded {
-                    self.request_git_status();
-                }
+                self.expand_with_status(idx);
             }
         }
         let leaf_idx = self.entries.iter().position(|e| e.path == Path::new(rel_path))?;
@@ -942,11 +949,11 @@ impl App {
     /// reports listing changes, rebuild those directories and preserve the
     /// untouched expanded subtrees. A stale scope triggers a full reload.
     pub(crate) fn reload_dir_bg_scoped(&mut self, refresh: watcher::FsRefresh) {
-        if let watcher::FsRefresh::Scoped { root, dirs } = &refresh
+        if let watcher::FsRefresh::Scoped { root, dirs, .. } = &refresh
             && *root == self.cwd && dirs.is_empty()
         {
             self.search.invalidate_index();
-            self.request_git_status();
+            self.request_fs_status(&refresh);
             if !self.git_mode.active {
                 self.update_preview_auto();
             }
@@ -1019,7 +1026,7 @@ impl App {
     }
 
     fn full_or_scoped_reload(&mut self, async_status: bool, refresh: &watcher::FsRefresh) {
-        let scoped = matches!(refresh, watcher::FsRefresh::Scoped { root, dirs }
+        let scoped = matches!(refresh, watcher::FsRefresh::Scoped { root, dirs, .. }
             if *root == self.cwd && self.scoped_rebuild_entries(dirs).is_ok());
         if !scoped {
             let mut previous: HashMap<_, _> = std::mem::take(&mut self.entries).into_iter()
@@ -1041,7 +1048,7 @@ impl App {
                 i += 1;
             }
         }
-        if async_status { self.request_git_status(); } else { self.load_git_status(); }
+        if async_status { self.request_fs_status(refresh); } else { self.load_git_status(); }
     }
 
     /// Refresh the root first so later scopes see the current directory rows.
@@ -1129,6 +1136,33 @@ impl App {
         self.entries.splice(insert_pos..insert_pos, children);
     }
 
+    fn expand_with_status(&mut self, idx: usize) {
+        self.expand_dir(idx);
+        if !self.entries[idx].expanded { return; }
+        let Some(status) = self.browser_status.take() else {
+            self.request_git_status();
+            return;
+        };
+        let parent = &self.entries[idx];
+        let depth = parent.depth;
+        let repo = self.repo_cache.as_ref().map(|(_, r)| r);
+        let ignored = status.ignore_children(parent, repo);
+        if git::status::git_path(&parent.path).and_then(|p| status.dir_counts.get(p.as_ref()))
+            .is_some_and(|c| c.contains_key(&GitFileStatus::Deleted)) {
+            let prefix = status.path_prefix();
+            let parent_path = parent.path.clone();
+            self.inject_deleted_entries(status.status_map.iter().filter_map(|(path, &kind)| {
+                let rel = path.strip_prefix(&prefix)?;
+                (kind == GitFileStatus::Deleted && Path::new(rel).parent() == Some(&parent_path)).then_some(rel)
+            }));
+        }
+        let children = &mut self.entries[idx + 1..];
+        let n = children.iter().take_while(|e| e.depth > depth).count();
+        status.decorate(&mut children[..n], ignored, self.repo_cache.as_ref().map(|(_, r)| r), None);
+        self.browser_status = Some(status);
+        if self.ignore_rules_dirty { self.refresh_visible_ignore_rules(); }
+    }
+
     fn expand_staged_dir(&mut self, idx: usize) {
         if !self.staged_entries[idx].is_dir || self.staged_entries[idx].expanded {
             return;
@@ -1158,6 +1192,8 @@ impl App {
 
     // ── Git status loading ──────────────────────────────────────
     pub(crate) fn load_git_status(&mut self) {
+        self.discard_status_reply |= self.git_status_loading;
+        self.ignore_rules_dirty = false;
         if self.ensure_repo() {
             let include_working = self.git_mode.active;
             let result = {
@@ -1173,17 +1209,130 @@ impl App {
         }
     }
 
-    /// Arm the async status scan (large-repo offload): the high-frequency
-    /// watch / fetch / poll / focus refresh paths call this instead of the
-    /// synchronous `load_git_status`, so a status walk on a huge repo runs off
-    /// the UI thread. Coalesces — a request that arrives mid-scan re-runs once
-    /// the in-flight scan lands instead of piling up threads.
+    /// Path notifications can update an existing snapshot. Rules and directory
+    /// replacements can change paths beyond the ones reported by the watcher.
+    fn request_fs_status(&mut self, refresh: &watcher::FsRefresh) {
+        let watcher::FsRefresh::Scoped { root, paths: Some(paths), .. } = refresh else {
+            return self.request_git_status();
+        };
+        if root != &self.cwd || paths.is_empty() {
+            return self.request_git_status();
+        }
+        // A full repository scan can still be running when the user opens a
+        // working diff. A save to a file already on screen has fresh content
+        // available immediately, even before the reconciled counts arrive.
+        if self.git_status_loading && self.git_mode.active && self.working_list_complete
+            && let Some(root) = self.git.repo_root.as_deref()
+            && paths.iter().filter_map(|p| git::status::git_path(p.strip_prefix(root).ok()?))
+                .any(|p| self.git_mode.can_refresh_unstaged_path(&p))
+        {
+            self.git_mode.preview_dirty = true;
+        }
+        if paths.iter().any(|p| p.file_name().is_some_and(|n| n == ".gitignore")) {
+            self.ignore_rules_dirty = true;
+            self.refresh_visible_ignore_rules();
+            self.discard_status_reply |= self.git_status_loading;
+            return self.request_git_status();
+        }
+        match paths.iter().map(|p| self.status_file_key(p)).collect() {
+            Some(keys) => self.request_status_paths(keys),
+            None => self.request_git_status(),
+        }
+    }
+
+    fn status_file_key(&self, path: &Path) -> Option<String> {
+        let snapshot = self.browser_status.as_ref()?;
+        if snapshot.cwd != self.cwd || snapshot.cwd_ignored || self.ignore_rules_dirty
+            || matches!(path.file_name()?.to_str()?, ".gitignore" | ".gitattributes" | ".gitmodules")
+        { return None; }
+        let rel = git::status::git_path(path.strip_prefix(&self.cwd).ok()?)?;
+        let key = git::status::git_path(path.strip_prefix(self.git.repo_root.as_ref()?).ok()?)?;
+        if snapshot.dir_counts.contains_key(rel.as_ref()) || has_untracked_ancestor(&key, &snapshot.untracked_dirs)
+            || snapshot.status_map.contains_key(&format!("{key}/"))
+        { return None; }
+        Some(key.into_owned())
+    }
+
+    /// A mutation needs its new row immediately for selection and the preview.
+    /// Preserve any unrelated pending watch updates if a scan was in flight.
+    fn refresh_after_git_edit(&mut self, rel: Option<&Path>) {
+        let changes = rel.and_then(|p| self.status_file_key(&self.cwd.join(p)))
+            .and_then(|key| git::status::paths::read(&self.repo_cache.as_ref()?.1, &[key], self.clean_index_revision()));
+        if let Some(changes) = changes {
+            if self.git_status_loading {
+                self.discard_status_reply = true;
+                self.request_git_status();
+            }
+            self.apply_file_changes(changes);
+        } else {
+            self.load_git_status();
+        }
+    }
+
+    pub(crate) fn request_index_status(&mut self) {
+        let Some(snapshot) = &self.browser_status else { return self.request_git_status() };
+        if !snapshot.untracked_dirs.is_empty() || snapshot.cwd_ignored || !snapshot.rel_prefix.is_empty()
+            || self.staged_files.len() > git::status::paths::PATH_LIMIT {
+            return self.request_git_status();
+        }
+        let paths = self.staged_files.iter().map(|(p, _, _)| p.clone()).collect();
+        self.pending_index_change = true;
+        self.request_status_paths(paths);
+    }
+
+    fn clean_index_revision(&self) -> Option<git::status::paths::IndexRevision> {
+        self.browser_status.as_ref()?.working_index.as_ref()?.clean_revision
+    }
+
+    fn request_status_paths(&mut self, keys: Vec<String>) {
+        if !self.git_status_spawn && !self.git_status_rescan {
+            self.pending_status_paths = Some(keys);
+        } else if let Some(pending) = &mut self.pending_status_paths {
+            for path in keys {
+                if !pending.contains(&path) { pending.push(path); }
+            }
+            if pending.len() > git::status::paths::PATH_LIMIT { self.pending_status_paths = None; }
+        }
+        self.arm_git_status();
+    }
+
+    /// A rule edit can reclassify whole subtrees. Show the authoritative rule
+    /// on the displayed untracked files while the worker reconciles the tree.
+    fn refresh_visible_ignore_rules(&mut self) {
+        let Some((_, repo)) = &self.repo_cache else { return };
+        let Some(root) = repo.workdir() else { return };
+        let Ok(prefix) = self.cwd.strip_prefix(root) else { return };
+        let start = self.state.offset().saturating_sub(self.staged_visual_len());
+        for entry in self.entries.iter_mut().skip(start).take(usize::from(self.list_rect.height) + 1) {
+            if !entry.is_dir && matches!(entry.git_status, GitFileStatus::Untracked | GitFileStatus::Ignored)
+                && let Ok(ignored) = repo.status_should_ignore(&prefix.join(&entry.path))
+            {
+                entry.git_status = if ignored { GitFileStatus::Ignored } else { GitFileStatus::Untracked };
+            }
+        }
+    }
+
     pub(crate) fn request_git_status(&mut self) {
+        self.pending_status_paths = None;
+        self.pending_index_change = false;
+        self.arm_git_status();
+    }
+
+    fn arm_git_status(&mut self) {
         if self.git_status_loading {
             self.git_status_rescan = true;
         } else {
             self.git_status_spawn = true;
         }
+    }
+
+    pub(crate) fn ready_for_git_status(&self) -> bool {
+        // The log already has its working rows. Give its initial history page
+        // the same short head start it gets over syntax highlighting before
+        // starting a redundant full worktree walk on another thread.
+        self.git_status_spawn && !self.git_status_loading
+            && !(self.working_list_complete && self.pending_status_paths.is_none()
+                && self.git_mode.prioritize_history())
     }
 
     /// Send a request to the persistent background status worker. Called from
@@ -1193,10 +1342,16 @@ impl App {
     /// thread too.
     pub(crate) fn spawn_git_status(&mut self) {
         self.git_status_spawn = false;
-        let request =
-            git::status::StatusRequest { cwd: self.cwd.clone(), include_working: self.git_mode.active };
+        let request = git::status::StatusRequest {
+            cwd: self.cwd.clone(),
+            include_working: self.git_mode.active,
+            clean_revision: self.clean_index_revision(),
+            paths: self.pending_status_paths.take(),
+            index_changed: std::mem::take(&mut self.pending_index_change),
+        };
+        self.discard_status_reply = false;
 
-        let worker = self.status_worker.get_or_insert_with(git::status::StatusWorker::start);
+        let worker = self.status_worker.get_or_insert_with(|| git::status::StatusWorker::start(self.wake.clone()));
         self.git_status_loading = worker.requests.send(request).is_ok();
         if !self.git_status_loading {
             self.status_worker = None;
@@ -1211,13 +1366,21 @@ impl App {
         match worker.replies.try_recv() {
             Err(std::sync::mpsc::TryRecvError::Empty) => return false,
             Err(std::sync::mpsc::TryRecvError::Disconnected) => self.status_worker = None,
-            Ok(result) if result.cwd == self.cwd => {
+            Ok(git::status::StatusReply::Full(result)) if !self.discard_status_reply && result.cwd == self.cwd => {
+                self.ignore_rules_dirty = false;
                 self.apply_git_status(result);
                 if !self.git_mode.active {
                     self.update_preview_auto();
                 }
             }
-            Ok(_) => {} // A scan for the previous root can finish after navigation.
+            Ok(git::status::StatusReply::Files { cwd, files, index_changed }) if !self.discard_status_reply && cwd == self.cwd => {
+                self.apply_file_changes(files);
+                if !self.git_mode.active { self.update_preview_auto(); }
+                // An index write may also clear assume-unchanged or skip-worktree
+                // on a previously clean path with no HEAD-to-index delta.
+                if index_changed { self.request_git_status(); }
+            }
+            Ok(_) => {} // Superseded by navigation or a synchronous operation.
         }
         self.git_status_loading = false;
         self.git_status_spawn |= std::mem::take(&mut self.git_status_rescan);
@@ -1226,6 +1389,10 @@ impl App {
 
     /// Clear all git decoration (cwd is not in a repository).
     fn clear_git_status(&mut self) {
+        self.browser_status = None;
+        self.working_list_complete = false;
+        self.ignore_rules_dirty = false;
+        self.discard_status_reply |= self.git_status_loading;
         self.git = GitState::default();
         self.staged_entries.clear();
         self.staged_files.clear();
@@ -1236,34 +1403,95 @@ impl App {
         }
     }
 
+    fn apply_file_changes(&mut self, changes: Vec<git::status::paths::FileChange>) {
+        if changes.is_empty() { return; }
+        let Some(mut status) = self.browser_status.take() else { return self.request_git_status() };
+        let prefix = status.path_prefix();
+        let touched: HashSet<_> = changes.iter().filter_map(|f| f.path.strip_prefix(&prefix)).collect();
+        let mut rows = HashSet::new();
+        status.git = std::mem::take(&mut self.git);
+        status.staged_files = std::mem::take(&mut self.staged_files);
+        status.staged_files.retain(|(p, _, _)| !touched.contains(p.as_str()));
+        if self.working_list_complete {
+            let keep = |node: &mut Option<git_mode::WorkingNode>| {
+                let Some(node) = node else { return Vec::new() };
+                let mut files = Arc::unwrap_or_clone(std::mem::take(&mut node.files));
+                files.retain(|f| !f.rel_path.strip_prefix(&prefix).is_some_and(|p| touched.contains(p)));
+                files
+            };
+            status.working = Some((keep(&mut self.git_mode.staged), keep(&mut self.git_mode.unstaged)));
+        }
+        if status.working_index.as_ref().is_some_and(|idx| !idx.current()) {
+            status.working_index = None;
+        }
+        for f in changes {
+            if let Some(idx) = &mut status.working_index {
+                let blobs = &mut Arc::make_mut(idx).blobs;
+                if let Some(id) = f.index_id.filter(|_| f.unstaged.is_some() || f.staged.is_some()) {
+                    blobs.insert(f.path.clone(), id);
+                } else {
+                    blobs.remove(&f.path);
+                }
+            }
+            let Some(rel) = f.path.strip_prefix(&prefix) else { continue };
+            rows.insert(rel.to_owned());
+            let old = status.status_map.remove(&f.path);
+            if let Some(kind) = f.unstaged { status.status_map.insert(f.path.clone(), kind); }
+            for (i, _) in rel.match_indices('/') {
+                let dir = &rel[..i];
+                rows.insert(dir.to_owned());
+                if old != f.unstaged {
+                    let counts = status.dir_counts.entry(dir.to_owned()).or_default();
+                    if let Some(kind) = old && let Some(n) = counts.get_mut(&kind) {
+                        *n -= 1;
+                        if *n == 0 { counts.remove(&kind); }
+                    }
+                    if let Some(kind) = f.unstaged { *counts.entry(kind).or_default() += 1; }
+                    if counts.is_empty() { status.dir_counts.remove(dir); }
+                }
+            }
+            if let Some(n) = f.counts { status.unstaged_stats.insert(rel.to_owned(), n); }
+            else { status.unstaged_stats.remove(rel); }
+            if let Some((kind, counts)) = f.staged { status.staged_files.push((rel.to_owned(), kind, counts)); }
+            if let Some((staged, unstaged)) = &mut status.working {
+                if let Some((kind, counts)) = f.staged {
+                    staged.push(git::log::CommitFile::new(f.path.clone(), kind, counts));
+                }
+                if let Some(kind) = f.unstaged.filter(|s| *s != GitFileStatus::Ignored) {
+                    unstaged.push(git::log::CommitFile::new(f.path, kind, f.counts));
+                }
+            }
+        }
+        if let Some((s, u)) = &mut status.working {
+            for list in [s, u] { list.sort_by(|a, b| a.rel_path.cmp(&b.rel_path)); }
+        } else if self.git_mode.active {
+            self.request_git_status();
+        }
+        if status.working_index.as_ref().is_some_and(|i| i.blobs.len() > git::status::paths::BLOB_LIMIT) {
+            status.working_index = None;
+        }
+        self.project_git_status(status, Some(&rows));
+    }
+
     /// Apply a finished status scan onto the file list: per-entry badges,
     /// git-deleted row injection, staged-section rebuild. Cheap (O(visible
     /// entries)) — the expensive walk already ran in `scan_status*`. Everything
     /// is matched by rel_path, so a scan that completed after the list changed
     /// applies safely (paths no longer present are simply skipped).
     fn apply_git_status(&mut self, result: git::GitStatusResult) {
+        self.project_git_status(result, None);
+    }
+
+    fn project_git_status(&mut self, mut result: git::GitStatusResult, rows: Option<&HashSet<String>>) {
         let was_staged = self.in_staged_section();
         let selected_rel = self.selected_entry().map(|e| e.path.clone());
-        let git::GitStatusResult {
-            cwd: _,
-            git,
-            rel_prefix,
-            cwd_ignored,
-            status_map,
-            dir_counts,
-            ignored_dirs,
-            untracked_dirs,
-            unstaged_stats,
-            staged_files,
-            working,
-        } = result;
-
-        self.git = git;
+        self.git = std::mem::take(&mut result.git);
         self.git_mode.set_worktree(self.git.repo_root.as_deref());
 
         // Keep a complete working listing ready for the next log open, even
         // when the browser is currently displaying only the file tree.
-        if let Some((staged_wf, unstaged_wf)) = working {
+        self.working_list_complete = result.working.is_some();
+        if let Some((staged_wf, unstaged_wf)) = result.working.take() {
             self.git_mode_apply_working(staged_wf, unstaged_wf);
         }
 
@@ -1277,79 +1505,26 @@ impl App {
         // Preserve the selected entry across the staged-section rebuild below:
         // an async scan may have changed the staged section's size since it was
         // requested, which shifts every unified-list index.
-        let prefix_with_slash = if rel_prefix.is_empty() {
-            String::new()
-        } else {
-            format!("{}/", rel_prefix)
-        };
+        let prefix_with_slash = result.path_prefix();
         // A deletion that was committed/staged away is no longer an unstaged
         // synthetic row. Keep restored files, which now have real contents.
         self.entries.retain(|entry| {
             entry.git_status != GitFileStatus::Deleted
-                || status_map.get(&format!("{prefix_with_slash}{}", entry.rel_path)) == Some(&GitFileStatus::Deleted)
-                || self.cwd.join(&entry.path).exists()
+                || result.status_map.get(&format!("{prefix_with_slash}{}", entry.rel_path)) == Some(&GitFileStatus::Deleted)
+                || self.cwd.join(&entry.path).symlink_metadata().is_ok()
         });
-        for entry in &mut self.entries {
-            entry.git_status = GitFileStatus::Clean;
-            entry.git_dir_summary = None;
-            entry.diff_stat = None;
-            // A lossy path could decorate an unrelated non-UTF-8 filename.
-            let Some(rel) = entry.path.to_str() else { continue };
-            let full_path;
-            let key = if prefix_with_slash.is_empty() {
-                rel
-            } else {
-                full_path = format!("{prefix_with_slash}{rel}");
-                &full_path
-            };
-            let untracked = !untracked_dirs.is_empty() && has_untracked_ancestor(key, &untracked_dirs);
-            let counts = dir_counts.get(rel);
-            let status = status_map.get(key);
-            if entry.is_dir && entry.name == ".git" {
-                entry.git_status = GitFileStatus::Ignored;
-            } else if cwd_ignored && counts.is_none() && status.is_none() {
-                entry.git_status = GitFileStatus::Ignored;
-            } else if !entry.is_dir {
-                entry.git_status = status.copied().unwrap_or_default();
-            } else if let Some(counts) = counts {
-                use GitFileStatus::{Modified, Added, Deleted, Untracked, Conflicted, Ignored};
-                if counts.len() == 1 && counts.contains_key(&Ignored) {
-                    if ignored_dirs.contains(rel) {
-                        entry.git_status = Ignored;
-                    }
-                } else {
-                    entry.summarize(counts, &[Modified, Added, Deleted, Untracked, Conflicted],
-                        &[Conflicted, Modified, Added, Untracked]);
-                }
-            }
-            if untracked && !(entry.is_dir && entry.name == ".git") {
-                entry.git_status = GitFileStatus::Untracked;
-            }
-        }
-
-        self.inject_deleted_entries(status_map.iter().filter_map(|(path, status)| {
+        self.inject_deleted_entries(result.status_map.iter().filter_map(|(path, status)| {
             (*status == GitFileStatus::Deleted)
                 .then(|| path.strip_prefix(&prefix_with_slash))
                 .flatten()
         }));
 
-        let mut ignored_depth = None;
-        for entry in &mut self.entries {
-            if ignored_depth.is_some_and(|depth| entry.depth > depth) {
-                entry.git_status = GitFileStatus::Ignored;
-            } else {
-                ignored_depth = (entry.expanded && entry.git_status == GitFileStatus::Ignored)
-                    .then_some(entry.depth);
-            }
-            if !entry.is_dir {
-                entry.diff_stat = entry.path.to_str().and_then(|path| unstaged_stats.get(path))
-                    .map(|&(a, b)| (tree::clamp_u32(a), tree::clamp_u32(b)));
-            }
-        }
+        result.decorate(&mut self.entries, None, self.repo_cache.as_ref().map(|(_, repo)| repo), rows);
 
         // Rebuild the staged tree (HEAD→index stats already merged by the
         // worker), preserving any dirs the user had collapsed.
-        self.staged_files = staged_files;
+        self.staged_files = std::mem::take(&mut result.staged_files);
+        self.browser_status = Some(result);
         let collapsed: HashSet<_> = self.staged_entries.iter()
             .filter(|e| e.is_dir && !e.expanded).map(|e| e.rel_path.as_str()).collect();
         self.staged_entries = staged_tree(&self.staged_files, "", 0, |dir| !collapsed.contains(dir));
@@ -1941,9 +2116,7 @@ impl App {
                     } else if expanded {
                         collapse_tree(&mut self.entries, i);
                     } else {
-                        self.expand_dir(i);
-                        // The status worker decorates newly exposed rows after the next draw.
-                        self.request_git_status();
+                        self.expand_with_status(i);
                     }
                 } else {
                     let i = self.state.selected().unwrap() - 1;
@@ -2261,16 +2434,22 @@ impl App {
             self.git_mode.cancel_working_preview();
             return false;
         };
+        let index = self.browser_status.as_ref().and_then(|s| s.working_index.clone());
+        let files = self.git_mode.working_node(staged).filter(|_| self.working_list_complete)
+            .map(|node| node.files.clone());
+        let wake = self.wake.clone();
         std::thread::spawn(move || {
             let side = if staged {
                 crate::git::WorkingSide::Staged
             } else {
                 crate::git::WorkingSide::Unstaged
             };
-            let result = git2::Repository::open(&root)
-                .ok()
-                .and_then(|repo| crate::git::load_working_full_diff(&repo, side));
+            let result = git2::Repository::open(&root).ok().and_then(|repo| {
+                let files = files.unwrap_or_else(|| crate::git::log::load_working_files(&repo, side).into());
+                crate::git::log::load_working_diff_files(&repo, side, &files, index.as_deref())
+            });
             let _ = tx.send((generation, staged, result));
+            wake.notify();
         });
         true
     }
@@ -2362,6 +2541,97 @@ impl App {
         Some(idx)
     }
 
+}
+
+#[derive(Clone, Copy)]
+enum IgnoreChildren { All, ExceptTracked }
+
+impl git::GitStatusResult {
+    fn path_prefix(&self) -> String {
+        if self.rel_prefix.is_empty() { String::new() } else { format!("{}/", self.rel_prefix) }
+    }
+
+    fn ignore_children(&self, parent: &Entry, repo: Option<&git2::Repository>) -> Option<IgnoreChildren> {
+        if parent.git_status == GitFileStatus::Ignored { return Some(IgnoreChildren::All); }
+        let path = Path::new(&self.rel_prefix).join(&parent.path);
+        repo?.status_should_ignore(&path).ok()?.then_some(IgnoreChildren::ExceptTracked)
+    }
+
+    fn decorate(&self, entries: &mut [Entry], parent: Option<IgnoreChildren>, repo: Option<&git2::Repository>,
+                changed: Option<&HashSet<String>>) {
+        let prefix_with_slash = self.path_prefix();
+        let mut subtree = None;
+        let mut index = None;
+        for entry in entries {
+            if subtree.is_some_and(|(depth, _)| entry.depth <= depth) { subtree = None; }
+            let relative = git::status::git_path(&entry.path);
+            if changed.is_some_and(|paths| relative.as_ref().is_none_or(|p| !paths.contains(p.as_ref()))) {
+                continue;
+            }
+            entry.git_status = GitFileStatus::Clean;
+            entry.git_dir_summary = None;
+            entry.diff_stat = None;
+            // A lossy path could decorate an unrelated non-UTF-8 filename.
+            let inherited = parent.or_else(|| subtree.map(|(_, rule)| rule));
+            if matches!(inherited, Some(IgnoreChildren::All)) {
+                entry.git_status = GitFileStatus::Ignored;
+                continue;
+            }
+            let Some(relative) = relative else { continue };
+            let rel = relative.as_ref();
+            let full_path;
+            let key = if prefix_with_slash.is_empty() {
+                rel
+            } else {
+                full_path = format!("{prefix_with_slash}{rel}");
+                &full_path
+            };
+            let untracked = !self.untracked_dirs.is_empty() && has_untracked_ancestor(key, &self.untracked_dirs);
+            let ignored_untracked = untracked && !self.untracked_dirs.contains(key)
+                && repo.is_some_and(|r| r.status_should_ignore(Path::new(key)).unwrap_or(false));
+            let counts = self.dir_counts.get(rel);
+            let status = self.status_map.get(key);
+            // libgit2 can omit ignored children of an ignored directory
+            // that also contains tracked files, even with INCLUDE_IGNORED.
+            let ignored_by_parent = matches!(inherited, Some(IgnoreChildren::ExceptTracked))
+                && !self.cwd_ignored && status.is_none() && counts.is_none()
+                && index.get_or_insert_with(|| repo.and_then(|r| r.index().ok())).as_ref().is_some_and(|idx| {
+                    if entry.is_dir { idx.find_prefix(format!("{key}/")).is_err() }
+                    else { idx.get_path(Path::new(key), 0).is_none() }
+                });
+            if !entry.is_dir {
+                entry.diff_stat = self.unstaged_stats.get(rel)
+                    .map(|&(a, b)| (tree::clamp_u32(a), tree::clamp_u32(b)));
+            }
+            if entry.is_dir && entry.name == ".git" {
+                entry.git_status = GitFileStatus::Ignored;
+            } else if ignored_by_parent || (self.cwd_ignored && counts.is_none() && status.is_none()) {
+                entry.git_status = GitFileStatus::Ignored;
+            } else if !entry.is_dir {
+                entry.git_status = status.copied().unwrap_or_default();
+            } else if let Some(counts) = counts {
+                use GitFileStatus::{Modified, Added, Deleted, Untracked, Conflicted, Ignored};
+                if counts.len() == 1 && counts.contains_key(&Ignored) {
+                    if self.ignored_dirs.contains(rel) {
+                        entry.git_status = Ignored;
+                    }
+                } else {
+                    entry.summarize(counts, &[Modified, Added, Deleted, Untracked, Conflicted],
+                        &[Conflicted, Modified, Added, Untracked]);
+                }
+            }
+            if untracked {
+                entry.git_status = if ignored_untracked {
+                    GitFileStatus::Ignored
+                } else {
+                    GitFileStatus::Untracked
+                };
+            }
+            if entry.expanded && inherited.is_none() {
+                subtree = self.ignore_children(entry, repo).map(|rule| (entry.depth, rule));
+            }
+        }
+    }
 }
 
 fn has_untracked_ancestor(mut path: &str, roots: &HashSet<String>) -> bool {
@@ -4418,6 +4688,125 @@ mod tests {
     }
 
     #[test]
+    fn file_refresh_matches_a_full_scan_through_edit_stage_delete_and_restore() {
+        let dir = TestDir::with_initial_commit();
+        fs::create_dir(dir.join("src")).unwrap();
+        let rel = "src/[a].txt";
+        let path = dir.join(rel);
+        fs::write(&path, "original\n").unwrap();
+        fs::write(dir.join("src/a.txt"), "unrelated\n").unwrap();
+        git_run(&dir, &["add", "src"]);
+        git_run(&dir, &["commit", "-qm", "base"]);
+        let mut app = dir.app();
+        app.spawn_git_status();
+        wait_for_status_scan(&mut app, 3);
+        let repo = git2::Repository::open(&dir).unwrap();
+        for step in 0..5 {
+            match step {
+                0 => fs::write(&path, "one\ntwo\n").unwrap(),
+                1 => { git_run(&dir, &["--literal-pathspecs", "add", "--", rel]); }
+                2 => fs::remove_file(&path).unwrap(),
+                3 => { git_run(&dir, &["--literal-pathspecs", "reset", "-q", "HEAD", "--", rel]); }
+                _ => fs::write(&path, "original\n").unwrap(),
+            }
+            if matches!(step, 1 | 3) {
+                app.request_index_status();
+            } else {
+                app.request_fs_status(&watcher::FsRefresh::Scoped {
+                    root: dir.to_path_buf(), dirs: vec![], paths: Some(vec![path.clone()]),
+                });
+            }
+            app.spawn_git_status();
+            wait_for_status_scan(&mut app, 3);
+            let expected = git::scan_status_with_repo(&repo, dir.to_path_buf(), false);
+            let got = app.browser_status.as_ref().unwrap();
+            assert_eq!(got.status_map, expected.status_map, "step {step}");
+            assert_eq!(got.dir_counts, expected.dir_counts, "step {step}");
+            assert_eq!(got.unstaged_stats, expected.unstaged_stats, "step {step}");
+            assert_eq!(app.staged_files, expected.staged_files, "step {step}");
+            for (staged, files) in [(true, expected.working.as_ref().unwrap().0.as_slice()),
+                                    (false, expected.working.as_ref().unwrap().1.as_slice())] {
+                let got = app.git_mode.working_node(staged).map_or(&[][..], |n| n.files.as_slice());
+                assert_eq!(got.len(), files.len(), "step {step}");
+                for (a, b) in got.iter().zip(files) {
+                    assert_eq!((&a.rel_path, a.status, a.added, a.removed),
+                               (&b.rel_path, b.status, b.added, b.removed), "step {step}");
+                }
+            }
+            if app.git_status_spawn {
+                app.spawn_git_status();
+                wait_for_status_scan(&mut app, 3);
+            }
+        }
+    }
+
+    #[test]
+    fn edits_to_the_open_working_diff_do_not_wait_for_an_in_flight_status_scan() {
+        let dir = TestDir::with_initial_commit();
+        git_commit_file(&dir, "file.txt", "original\n");
+        fs::write(dir.join("file.txt"), "first edit\n").unwrap();
+        let mut app = dir.app_with_status();
+        app.enter_git_mode();
+        app.git_mode.state.select(Some(0));
+        app.git_mode.preview_dirty = false;
+        app.git_status_loading = true;
+        let notify = |app: &mut App, path: &str| app.request_fs_status(&watcher::FsRefresh::Scoped {
+            root: dir.to_path_buf(), dirs: vec![], paths: Some(vec![dir.join(path)]),
+        });
+        notify(&mut app, "other.txt");
+        assert!(!app.git_mode.preview_dirty);
+        fs::write(dir.join("file.txt"), "second edit\n").unwrap();
+        notify(&mut app, "file.txt");
+        assert!(app.git_mode.preview_dirty);
+        assert!(app.git_status_rescan);
+    }
+
+    #[test]
+    fn expanded_untracked_directory_obeys_ignore_rules_before_and_after_a_rule_edit() {
+        let dir = TestDir::with_initial_commit();
+        fs::create_dir(dir.join("newdir")).unwrap();
+        fs::write(dir.join(".gitignore"), "*.scratch\n").unwrap();
+        fs::write(dir.join("newdir/draft.scratch"), "draft").unwrap();
+        fs::write(dir.join("newdir/work.txt"), "work").unwrap();
+        let mut app = dir.app_with_status();
+        app.list_rect.height = 12;
+        app.git_status_spawn = false;
+        let parent = app.entries.iter().position(|e| e.name == "newdir").unwrap();
+        app.expand_with_status(parent);
+        let badge = |app: &App, name: &str| app.entries.iter().find(|e| e.name == name).unwrap().git_status;
+        assert_eq!(badge(&app, "draft.scratch"), GitFileStatus::Ignored);
+        assert_eq!(badge(&app, "work.txt"), GitFileStatus::Untracked);
+        assert!(!app.git_status_spawn);
+
+        fs::write(dir.join(".gitignore"), "*.txt\n").unwrap();
+        app.request_fs_status(&watcher::FsRefresh::Scoped {
+            root: dir.to_path_buf(), dirs: vec![], paths: Some(vec![dir.join(".gitignore")]),
+        });
+        assert_eq!(badge(&app, "draft.scratch"), GitFileStatus::Untracked);
+        assert_eq!(badge(&app, "work.txt"), GitFileStatus::Ignored);
+        app.spawn_git_status();
+        wait_for_status_scan(&mut app, 3);
+        assert_eq!(badge(&app, "draft.scratch"), GitFileStatus::Untracked);
+        assert_eq!(badge(&app, "work.txt"), GitFileStatus::Ignored);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restored_dangling_symlink_keeps_its_browser_row() {
+        let dir = TestDir::with_initial_commit();
+        let link = dir.join("link");
+        std::os::unix::fs::symlink("missing", &link).unwrap();
+        git_run(&dir, &["add", "link"]);
+        git_run(&dir, &["commit", "-qm", "link"]);
+        fs::remove_file(&link).unwrap();
+        let mut app = dir.app_with_status();
+        assert!(app.entries.iter().any(|e| e.name == "link" && e.git_status == GitFileStatus::Deleted));
+        std::os::unix::fs::symlink("missing", &link).unwrap();
+        app.refresh_after_git_edit(Some(Path::new("link")));
+        assert!(app.entries.iter().any(|e| e.name == "link" && e.git_status == GitFileStatus::Clean));
+    }
+
+    #[test]
     fn async_scan_refreshes_git_mode_working_nodes() {
         // While the commit browser is open, the background status scan carries
         // the staged/unstaged pseudo-node file lists (include_working) so the
@@ -5199,7 +5588,7 @@ mod tests {
                     added: 1,
                     removed: 0,
                 })
-                .collect(),
+                .collect::<Vec<_>>().into(),
             expanded: false,
             collapsed_dirs: HashSet::new(),
             added: files.len(),
@@ -5350,7 +5739,7 @@ mod tests {
         app.git_mode.staged = Some(working_node(&files));
         app.git_mode.unstaged = Some(working_node(&files));
         app.git_mode.commits.push(commit);
-        app.git_mode.views.entry(app.git_mode.commits[0].oid).or_default().files = Some(working_node(&files).files);
+        app.git_mode.views.entry(app.git_mode.commits[0].oid).or_default().files = Some(Arc::unwrap_or_clone(working_node(&files).files));
         app.git_mode.rebuild_rows();
 
         let press = |app: &mut App, code| input::process_key(app, KeyEvent::new(code, NONE));
@@ -5676,13 +6065,32 @@ mod tests {
     // ── M12: watcher debounce guardrails ───────────────────────────
 
     #[test]
-    fn watcher_drain_fs_event_within_debounce_returns_false() {
+    fn watcher_delivers_an_isolated_save_then_coalesces_followup_writes() {
         let dir = TestDir::new();
         let mut w = crate::watcher::Watchers::new(&dir);
+        w.test_mark_fs_dirty_at(Instant::now() - Duration::from_millis(10));
+        assert!(matches!(w.take_fs_refresh(), watcher::FsRefresh::Full));
         w.test_mark_fs_dirty_now();
-        // Immediately ask: debounce (250ms) not yet elapsed, must return false.
         assert!(matches!(w.take_fs_refresh(), watcher::FsRefresh::None),
-            "fs debounce must NOT fire instantly");
+            "a further write in the same burst uses the regular debounce");
+    }
+
+    #[test]
+    fn watcher_delivers_back_to_back_file_edits_but_bounds_a_sustained_burst() {
+        let dir = TestDir::new();
+        let path = dir.join("edited");
+        fs::write(&path, "x").unwrap();
+        let mut watcher = watcher::Watchers::new(&dir);
+        let (tx, rx) = std::sync::mpsc::channel();
+        watcher.test_install_rx(rx);
+        for i in 0..5 {
+            tx.send(notify::Event::new(notify::EventKind::Modify(notify::event::ModifyKind::Data(
+                notify::event::DataChange::Content))).add_path(path.clone())).unwrap();
+            watcher.drain_events();
+            let at = Instant::now() - Duration::from_millis(5);
+            watcher.test_mark_fs_dirty_span(at, at);
+            assert_eq!(matches!(watcher.take_fs_refresh(), watcher::FsRefresh::Scoped { .. }), i < 4);
+        }
     }
 
     #[test]
@@ -5876,6 +6284,7 @@ mod tests {
             unstaged_stats: Default::default(),
             staged_files: Vec::new(),
             working: None,
+            working_index: None,
         };
 
         let t = std::time::Instant::now();
@@ -6027,7 +6436,7 @@ mod tests {
         let past = std::time::Instant::now() - std::time::Duration::from_secs(1);
         w.test_mark_fs_dirty_span(past, past); // expire the debounce
         match w.take_fs_refresh() {
-            crate::watcher::FsRefresh::Scoped { root, dirs } => {
+            crate::watcher::FsRefresh::Scoped { root, dirs, .. } => {
                 assert_eq!(root, *dir, "scope root is the watched cwd");
                 assert_eq!(dirs, vec![dir.join("a"), dir.join("b")],
                     "scope holds deduped changed parents, pruned and git paths excluded");
@@ -6085,7 +6494,7 @@ mod tests {
         // A new file lands in src/ on disk; nothing else changes.
         fs::write(dir.join("src/new.rs"), "x\n").unwrap();
         app.reload_dir_bg_scoped(crate::watcher::FsRefresh::Scoped {
-            root: dir.to_path_buf(),
+            paths: None, root: dir.to_path_buf(),
             dirs: vec![dir.join("src")],
         });
 
@@ -6119,7 +6528,7 @@ mod tests {
         app.apply(Action::ToggleTree);
         fs::remove_dir_all(dir.join("src")).unwrap();
         app.reload_dir_bg_scoped(crate::watcher::FsRefresh::Scoped {
-            root: dir.to_path_buf(),
+            paths: None, root: dir.to_path_buf(),
             dirs: vec![dir.join("src")],
         });
         assert!(!app.entries.iter().any(|e| e.rel_path == "src"),
@@ -6134,7 +6543,7 @@ mod tests {
         let dir_b = TestDir::new();
         let mut app = App::new(dir_a.to_path_buf());
         app.reload_dir_bg_scoped(crate::watcher::FsRefresh::Scoped {
-            root: dir_b.to_path_buf(),
+            paths: None, root: dir_b.to_path_buf(),
             dirs: vec![dir_b.join("somewhere")],
         });
         assert!(app.entries.iter().any(|e| e.rel_path == "in_a.rs"),
@@ -6159,6 +6568,10 @@ mod tests {
             notify::Event::new(notify::EventKind::Modify(ModifyKind::Data(DataChange::Any)))
                 .add_path(p)
         };
+        tx.send(fs_event(dir.join(".git/index.lock"))).unwrap();
+        w.drain_events();
+        assert!(!w.test_git_dirty(), "the index is still being written");
+        tx.send(fs_event(dir.join(".git/index"))).unwrap();
         tx.send(fs_event(dir.join("a.rs"))).unwrap(); // arms fs_dirty
         tx.send(notify::Event::new(notify::EventKind::Modify(ModifyKind::Any))
             .add_path(dir.join(".git/HEAD"))).unwrap(); // arms git_dirty
@@ -6175,6 +6588,7 @@ mod tests {
         assert!(matches!(w.take_fs_refresh(), watcher::FsRefresh::Scoped { .. }));
         w.test_mark_git_dirty_at(past);
         assert!(w.take_git_debounced());
+        assert!(!w.take_index_only(), "the same batch also changed HEAD");
         assert!(!w.test_fs_dirty() && !w.test_git_dirty());
 
         w.drain_events();

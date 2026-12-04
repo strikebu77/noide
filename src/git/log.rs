@@ -32,7 +32,7 @@ pub struct CommitFile {
 }
 
 impl CommitFile {
-    pub(super) fn new(rel_path: String, status: GitFileStatus, counts: Option<(usize, usize)>) -> Self {
+    pub(crate) fn new(rel_path: String, status: GitFileStatus, counts: Option<(usize, usize)>) -> Self {
         let (added, removed) = counts.unwrap_or_default();
         Self { rel_path, status, added, removed }
     }
@@ -315,7 +315,7 @@ pub fn load_commit_full_diff(repo: &Repository, commit_oid: Oid) -> Option<DiffL
     files.sort_by(|a, b| a.0.cmp(&b.0));
     files.dedup_by(|a, b| a.0 == b.0);
 
-    build_combined_diff(&files, |rel_path| {
+    build_combined_diff(files.iter().map(|(p, s)| (p.as_str(), *s)), |rel_path| {
         let path = Path::new(rel_path);
         (
             blob_content(repo, parent_tree.as_ref(), path),
@@ -339,8 +339,8 @@ const COMBINED_DIFF_DEADLINE: std::time::Duration = std::time::Duration::from_mi
 /// what's shown — no separate libgit2 counting pass. Each file also yields a
 /// [`DiffSegment`] over the rows it owns so the viewer can syntax-highlight it
 /// in its own language, lazily, when it scrolls on screen.
-fn build_combined_diff(
-    files: &[(String, GitFileStatus)],
+fn build_combined_diff<'a>(
+    files: impl ExactSizeIterator<Item = (&'a str, GitFileStatus)>,
     mut sides: impl FnMut(&str) -> (DiffBytes, DiffBytes),
 ) -> Option<DiffLoadResult> {
     build_combined_diff_deadline(
@@ -352,12 +352,12 @@ fn build_combined_diff(
 
 /// [`build_combined_diff`] with an injectable deadline — tests pass an early
 /// one to exercise the truncation path without slow content.
-fn build_combined_diff_deadline(
-    files: &[(String, GitFileStatus)],
+fn build_combined_diff_deadline<'a>(
+    files: impl ExactSizeIterator<Item = (&'a str, GitFileStatus)>,
     sides: &mut impl FnMut(&str) -> (DiffBytes, DiffBytes),
     deadline: std::time::Instant,
 ) -> Option<DiffLoadResult> {
-    if files.is_empty() {
+    if files.len() == 0 {
         return None;
     }
     let mut view: Vec<DiffViewLine> = Vec::new();
@@ -393,7 +393,7 @@ fn build_combined_diff_deadline(
             // header instead of a "Binary file" notice (no line stats).
             // No layout: combined blocks keep the fixed IMG_DIFF_ROWS so a
             // stack of files stays scannable past big images.
-            view.push(make_file_header(rel_path, *status, 0, 0));
+            view.push(make_file_header(rel_path, status, 0, 0));
             push_image_block(
                 &mut view,
                 &mut images,
@@ -404,7 +404,7 @@ fn build_combined_diff_deadline(
             continue;
         }
         if let Some(line) = old_content.placeholder(&new_content, DIFF_TOO_LARGE) {
-            view.push(make_file_header(rel_path, *status, 0, 0));
+            view.push(make_file_header(rel_path, status, 0, 0));
             view.push(line);
             continue;
         }
@@ -429,7 +429,7 @@ fn build_combined_diff_deadline(
                 }
                 retained += bytes;
                 let (added, removed) = count_changes(&rows.view);
-                view.push(make_file_header(rel_path, *status, added, removed));
+                view.push(make_file_header(rel_path, status, added, removed));
                 // This file's content rows occupy [seg_start, seg_end). Its own
                 // full text becomes a highlight segment over that range, so each
                 // file in the combined view is highlighted in its own language —
@@ -443,7 +443,7 @@ fn build_combined_diff_deadline(
                 view.extend(rows.view);
                 let seg_end = view.len();
                 segments.push(DiffSegment::new(
-                    rel_path.clone(),
+                    rel_path.to_owned(),
                     &old,
                     &new,
                     seg_start,
@@ -451,7 +451,7 @@ fn build_combined_diff_deadline(
                 ));
             }
             // No textual change (e.g. mode-only) — still show the header.
-            None => view.push(make_file_header(rel_path, *status, 0, 0)),
+            None => view.push(make_file_header(rel_path, status, 0, 0)),
         }
     }
 
@@ -534,38 +534,30 @@ pub fn load_working_files(repo: &Repository, side: WorkingSide) -> Vec<CommitFil
 
 /// Combined read-only diff of one side's changes, one `FileHeader`-banner
 /// block per file. The analogue of [`load_commit_full_diff`].
+#[cfg(test)]
 pub fn load_working_full_diff(repo: &Repository, side: WorkingSide) -> Option<DiffLoadResult> {
-    let files: Vec<(String, GitFileStatus)> = load_working_files(repo, side)
-        .into_iter()
-        .map(|f| (f.rel_path, f.status))
-        .collect();
-    let head = head_tree(repo);
-    build_combined_diff(&files, |rel_path| working_sides(repo, side, head.as_ref(), rel_path))
+    load_working_diff_files(repo, side, &load_working_files(repo, side), None)
 }
 
-/// The (old, new) blob contents a file's diff compares on the given side:
-/// staged is HEAD → index, unstaged is index → working tree.
-fn working_sides(
-    repo: &Repository,
-    side: WorkingSide,
-    head: Option<&git2::Tree>,
-    rel_path: &str,
-) -> (DiffBytes, DiffBytes) {
-    match side {
-        WorkingSide::Staged => (
-            blob_content(repo, head, Path::new(rel_path)),
-            index_content(repo, rel_path),
-        ),
-        WorkingSide::Unstaged => (
-            index_content(repo, rel_path),
-            workdir_content(repo, rel_path),
-        ),
-    }
-}
-
-fn index_content(repo: &Repository, path: &str) -> DiffBytes {
-    let oid = repo.index().ok().and_then(|index| index.get_path(Path::new(path), 0)).map(|e| e.id);
-    super::diff::read_optional_blob(repo, oid, crate::img::is_image_name(path))
+/// The working node already has a complete list. Reuse blob IDs only while
+/// the on-disk index matches, and read the worktree side afresh on every load.
+pub(crate) fn load_working_diff_files(
+    repo: &Repository, side: WorkingSide, files: &[CommitFile], cached: Option<&super::status::paths::WorkingIndex>,
+) -> Option<DiffLoadResult> {
+    let head = if side == WorkingSide::Staged { head_tree(repo) } else { None };
+    let cached = cached.filter(|i| i.current());
+    let index = if cached.is_none() { Some(repo.index().ok()?) } else { None };
+    build_combined_diff(files.iter().map(|f| (f.rel_path.as_str(), f.status)), |path| {
+        let oid = match cached {
+            Some(i) => i.blobs.get(path).copied(),
+            None => index.as_ref().and_then(|i| i.get_path(Path::new(path), 0)).map(|e| e.id),
+        };
+        let indexed = super::diff::read_optional_blob(repo, oid, crate::img::is_image_name(path));
+        match side {
+            WorkingSide::Staged => (blob_content(repo, head.as_ref(), Path::new(path)), indexed),
+            WorkingSide::Unstaged => (indexed, workdir_content(repo, path)),
+        }
+    })
 }
 
 fn workdir_content(repo: &Repository, path: &str) -> DiffBytes {
@@ -761,7 +753,7 @@ mod tests {
     #[test]
     fn combined_diff_memory_budget_stops_between_files() {
         let files: Vec<_> = (0..20).map(|i| (format!("{i}.png"), GitFileStatus::Added)).collect();
-        let result = build_combined_diff_deadline(&files, &mut |_| (
+        let result = build_combined_diff_deadline(files.iter().map(|(p, s)| (p.as_str(), *s)), &mut |_| (
             DiffBytes::Absent, DiffBytes::Bytes(vec![1; 4 * 1024 * 1024])
         ), std::time::Instant::now() + std::time::Duration::from_secs(10)).unwrap();
         assert!(result.retained_bytes() <= 32 * 1024 * 1024);
@@ -775,7 +767,7 @@ mod tests {
         let files = many_files(200);
         let start = std::time::Instant::now();
         let result = build_combined_diff_deadline(
-            &files,
+            files.iter().map(|(p, s)| (p.as_str(), *s)),
             &mut |_| {
                 (
                     DiffBytes::Bytes("a\nb\nc\n".into()),
@@ -801,7 +793,7 @@ mod tests {
     fn combined_diff_truncation_row_is_last_and_completed_files_stay_consistent() {
         let files = many_files(200);
         let result = build_combined_diff_deadline(
-            &files,
+            files.iter().map(|(p, s)| (p.as_str(), *s)),
             &mut |p: &str| {
                 // File 1 completes essentially instantly. File 2 deliberately
                 // crosses the deadline, so the next loop-head check truncates

@@ -36,10 +36,11 @@ two-face = { version = "0.5", default-features = false, features = ["syntect-fan
 # Bounded, nonblocking terminal capability queries; already used transitively
 # by crossterm / ratatui-image. No detached reader can consume later keystrokes.
 rustix = { version = "1", features = ["fs", "event"] }
+signal-hook = "0.3"
 
 [target.'cfg(windows)'.dependencies]
 same-file = "1"
-windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_System_Threading", "Win32_Security"] }
 
 [dev-dependencies]
 vt100 = "0.15"

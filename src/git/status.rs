@@ -1,3 +1,4 @@
+pub(crate) mod paths;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
@@ -5,35 +6,60 @@ use std::sync::mpsc;
 use crate::git::log::{load_working_files, working_diff, CommitFile, WorkingSide};
 use crate::git::GitFileStatus;
 
+/// Git paths use forward slashes even when filesystem events use Windows separators.
+pub(crate) fn git_path(path: &Path) -> Option<std::borrow::Cow<'_, str>> {
+    let text = path.to_str()?;
+    #[cfg(windows)]
+    if text.contains('\\') { return Some(text.replace('\\', "/").into()); }
+    Some(text.into())
+}
+
 /// A request for the persistent background status worker.
 pub struct StatusRequest {
     pub cwd: PathBuf,
     pub include_working: bool,
+    /// Literal worktree-relative paths. None requests a full scoped scan.
+    pub paths: Option<Vec<String>>,
+    /// Include current HEAD-to-index deltas in addition to the known paths.
+    pub index_changed: bool,
+    pub clean_revision: Option<paths::IndexRevision>,
+}
+
+pub enum StatusReply {
+    Full(GitStatusResult),
+    Files { cwd: PathBuf, files: Vec<paths::FileChange>, index_changed: bool },
 }
 
 /// Long-lived status scanner. The spawned thread owns its repository handle
 /// exclusively and reuses it until the discovery cwd changes.
 pub struct StatusWorker {
     pub requests: mpsc::Sender<StatusRequest>,
-    pub replies: mpsc::Receiver<GitStatusResult>,
+    pub replies: mpsc::Receiver<StatusReply>,
 }
 
 impl StatusWorker {
-    pub fn start() -> Self {
+    pub fn start(wake: crate::wake::Wake) -> Self {
         let (requests, rx) = mpsc::channel::<StatusRequest>();
         let (tx, replies) = mpsc::channel();
         std::thread::spawn(move || {
             let mut cached: Option<(PathBuf, git2::Repository)> = None;
-            for request in rx {
+            for mut request in rx {
                 if cached.as_ref().is_none_or(|(cwd, _)| *cwd != request.cwd) {
                     cached = git2::Repository::discover(&request.cwd).ok()
                         .map(|repo| (request.cwd.clone(), repo));
                 }
                 let result = match &cached {
-                    Some((_, repo)) => scan_status_with_repo(repo, request.cwd, request.include_working),
-                    None => GitStatusResult::empty(request.cwd),
+                    Some((_, repo)) => match request.paths.as_mut().and_then(|p| {
+                        if request.index_changed { paths::add_staged_paths(repo, p)?; }
+                        paths::read(repo, p, request.clean_revision)
+                    }) {
+                        Some(files) => StatusReply::Files { cwd: request.cwd, files, index_changed: request.index_changed },
+                        None => StatusReply::Full(scan_status_with_repo(repo, request.cwd, request.include_working)),
+                    },
+                    None => StatusReply::Full(GitStatusResult::empty(request.cwd)),
                 };
                 if tx.send(result).is_err() { break; }
+                wake.notify();
             }
         });
         Self { requests, replies }
@@ -172,9 +198,8 @@ pub struct GitStatusResult {
     pub cwd_ignored: bool,
     pub status_map: HashMap<String, GitFileStatus>,
     pub dir_counts: HashMap<String, HashMap<GitFileStatus, usize>>,
-    /// cwd-relative dirs whose whole status histogram is `Ignored` AND which are
-    /// themselves gitignored — precomputed here (needs the repo) so the apply
-    /// step is a pure map lookup with no repo handle.
+    /// Cwd-relative ignored directories with no tracked descendants. Their
+    /// children can inherit the badge without an index lookup.
     pub ignored_dirs: HashSet<String>,
     /// Repo-relative paths reported by libgit2 as collapsed wholly-untracked
     /// directories. Paths are normalized without the trailing slash.
@@ -185,6 +210,7 @@ pub struct GitStatusResult {
     /// worktree root can supply these from its existing stats walks when all
     /// untracked files were reported individually.
     pub working: Option<(Vec<CommitFile>, Vec<CommitFile>)>,
+    pub working_index: Option<std::sync::Arc<paths::WorkingIndex>>,
 }
 
 impl GitStatusResult {
@@ -245,6 +271,7 @@ pub fn scan_status_with_repo(
     };
     let mut result = GitStatusResult::empty(cwd);
     result.git = git;
+    let before = paths::IndexRevision::read(repo);
     if include_working {
         result.working = Some((
             load_working_files(repo, WorkingSide::Staged),
@@ -253,9 +280,10 @@ pub fn scan_status_with_repo(
     }
     // The browser's Git maps use UTF-8 keys. Never scope them to a lossy
     // alias, or fall back to the entire repository for a different worktree.
-    let Some(rel_prefix) = result.cwd.strip_prefix(&repo_root).ok().and_then(Path::to_str) else {
+    let Some(relative) = result.cwd.strip_prefix(&repo_root).ok().and_then(git_path) else {
         return result;
     };
+    let rel_prefix = relative.as_ref();
     result.rel_prefix = rel_prefix.to_owned();
 
     // An ignore rule can match a directory that already has tracked files.
@@ -307,37 +335,10 @@ pub fn scan_status_with_repo(
 
         // Staged (index-vs-HEAD) statuses. A typechange (file ↔ symlink) is
         // content-wise a modification.
-        let index_gs = if s.contains(git2::Status::INDEX_NEW) {
-            Some(GitFileStatus::Added)
-        } else if s.contains(git2::Status::INDEX_MODIFIED)
-            || s.contains(git2::Status::INDEX_TYPECHANGE)
-        {
-            Some(GitFileStatus::Modified)
-        } else if s.contains(git2::Status::INDEX_DELETED) {
-            Some(GitFileStatus::Deleted)
-        } else {
-            None
-        };
-        if let Some(igs) = index_gs {
+        if let Some(igs) = paths::index_status(s) {
             staged_map.insert(path.clone(), igs);
         }
-
-        // Unstaged (workdir-vs-index) statuses.
-        let gs = if s.contains(git2::Status::CONFLICTED) {
-            GitFileStatus::Conflicted
-        } else if s.contains(git2::Status::WT_DELETED) {
-            GitFileStatus::Deleted
-        } else if s.contains(git2::Status::WT_MODIFIED)
-            || s.contains(git2::Status::WT_TYPECHANGE)
-        {
-            GitFileStatus::Modified
-        } else if s.contains(git2::Status::WT_NEW) {
-            GitFileStatus::Untracked
-        } else if s.contains(git2::Status::IGNORED) {
-            GitFileStatus::Ignored
-        } else if result.cwd_ignored {
-            GitFileStatus::Clean
-        } else {
+        let Some(gs) = paths::workdir_status(s).or(result.cwd_ignored.then_some(GitFileStatus::Clean)) else {
             continue;
         };
         let status_path = if gs == GitFileStatus::Untracked && path.ends_with('/') {
@@ -393,9 +394,10 @@ pub fn scan_status_with_repo(
             } else {
                 format!("{}/{}", rel_prefix, dir_rel)
             };
-            if repo
-                .status_should_ignore(Path::new(&ignore_path))
-                .unwrap_or(false)
+            // A matching directory can contain tracked clean files. Only a
+            // wholly ignored directory may pass its badge to every child.
+            if repo.status_should_ignore(Path::new(&ignore_path)).unwrap_or(false)
+                && repo.index().is_ok_and(|idx| idx.find_prefix(format!("{ignore_path}/")).is_err())
             {
                 ignored_dirs.insert(dir_rel.clone());
             }
@@ -447,6 +449,8 @@ pub fn scan_status_with_repo(
     result.ignored_dirs = ignored_dirs;
     result.untracked_dirs = untracked_dirs;
     result.staged_files = staged_files;
+    result.working_index = result.working.as_ref().and_then(|(s,u)| paths::WorkingIndex::capture(repo, s, u, before))
+        .map(std::sync::Arc::new);
     result
 }
 
@@ -502,9 +506,11 @@ mod tests {
         cwd: PathBuf,
         include_working: bool,
     ) -> GitStatusResult {
-        worker.requests.send(StatusRequest { cwd, include_working }).unwrap();
-        worker.replies.recv_timeout(std::time::Duration::from_secs(5))
-            .expect("status worker did not reply")
+        worker.requests.send(StatusRequest { cwd, include_working, paths: None, index_changed: false, clean_revision: None }).unwrap();
+        match worker.replies.recv_timeout(std::time::Duration::from_secs(5)).expect("status worker did not reply") {
+            StatusReply::Full(result) => result,
+            StatusReply::Files { .. } => panic!("expected full status"),
+        }
     }
 
     #[test]
@@ -515,7 +521,7 @@ mod tests {
         write(&root, "tracked.txt", "new\n");
         write(&root, "fresh.txt", "fresh\n");
 
-        let worker = StatusWorker::start();
+        let worker = StatusWorker::start(Default::default());
         let result = worker_scan(&worker, root.to_path_buf(), true);
 
         assert_eq!(result.cwd, *root);
@@ -541,7 +547,7 @@ mod tests {
         commit_all(&second, "base");
         write(&second, "second.txt", "new\n");
 
-        let worker = StatusWorker::start();
+        let worker = StatusWorker::start(Default::default());
         let first_result = worker_scan(&worker, first.to_path_buf(), false);
         let second_result = worker_scan(&worker, second.to_path_buf(), false);
 
@@ -562,7 +568,7 @@ mod tests {
         commit_all(&valid, "base");
         write(&valid, "changed.txt", "new\n");
 
-        let worker = StatusWorker::start();
+        let worker = StatusWorker::start(Default::default());
         let empty = worker_scan(&worker, non_repo.to_path_buf(), false);
         assert_eq!(empty.cwd, *non_repo);
         assert!(empty.git.repo_root.is_none());

@@ -136,6 +136,8 @@ fn picker_with_font(font: FontSize) -> Picker {
 #[derive(Default)]
 pub(crate) struct PickerProbe {
     #[cfg(unix)]
+    pub(crate) last_input_probe: Option<std::time::Instant>,
+    #[cfg(unix)]
     query: Option<unix::Query>,
     #[cfg(unix)]
     kitty_replies: Option<unix::KittyReplies>,
@@ -187,6 +189,12 @@ impl PickerProbe {
         picker: &mut Option<Picker>,
     ) -> io::Result<bool> {
         #[cfg(unix)]
+        { self.last_input_probe = Some(std::time::Instant::now()); }
+        self.poll_input(timeout, picker)
+    }
+
+    pub(crate) fn poll_input(&mut self, timeout: Duration, picker: &mut Option<Picker>) -> io::Result<bool> {
+        #[cfg(unix)]
         {
             if self.event.is_some() {
                 return Ok(true);
@@ -218,10 +226,16 @@ impl PickerProbe {
         event::poll(timeout)
     }
 
+    #[cfg(unix)]
+    pub(crate) fn has_input_deadline(&self) -> bool {
+        self.query.is_some() || self.kitty_replies.as_ref().is_some_and(|r| r.has_deadline())
+    }
+
     pub(crate) fn read(&mut self) -> io::Result<Event> {
         #[cfg(unix)]
-        if let Some(event) = self.event.take() {
-            return Ok(event);
+        {
+            self.last_input_probe = Some(std::time::Instant::now());
+            if let Some(event) = self.event.take() { return Ok(event); }
         }
         event::read()
     }
@@ -413,6 +427,8 @@ mod unix {
     }
 
     impl KittyReplies {
+        pub(super) fn has_deadline(&self) -> bool { self.deadline.is_some() }
+
         pub(super) fn poll(
             &mut self,
             timeout: Duration,

@@ -2,8 +2,10 @@ use notify::{RecursiveMode, Watcher as _};
 use notify::event::ModifyKind;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::{Arc, RwLock, mpsc};
 use std::time::{Duration, Instant};
+
+const SMALL_FS_BURST: usize = 4;
 
 /// Filesystem + git + auto-fetch watcher state, extracted from event::run.
 ///
@@ -13,6 +15,7 @@ pub(crate) struct Watchers {
     fs_rx: mpsc::Receiver<notify::Event>,
     watcher: Option<notify::RecommendedWatcher>,
     setup: Option<mpsc::Receiver<WatchSetup>>,
+    filter: Option<Arc<RwLock<WatchFilter>>>,
     /// Every directory we hold a (non-recursive) inotify watch on: the cwd
     /// subtree minus pruned dirs (`is_pruned` — node_modules/.pnpm-store/…/.git).
     /// Tracked so `on_dir_changed` can drop the whole tree, newly-created dirs
@@ -36,6 +39,7 @@ pub(crate) struct Watchers {
     watched_dir: PathBuf,
     watched_git_dir: Option<PathBuf>,
     git_dirty: bool,
+    index_only: bool,
     last_git_event: Instant,
     first_git_event: Instant,
     git_debounce: Duration,
@@ -53,6 +57,12 @@ pub(crate) struct Watchers {
     /// An empty scope covers file-only edits. None requests a full reload
     /// after a rescan signal, an unscoped event, or too many directories.
     fs_scope: Option<Vec<PathBuf>>,
+    /// Exact paths for incremental Git status, or None when this batch could
+    /// change a whole subtree or exceeds the bounded path count.
+    fs_paths: Option<Vec<PathBuf>>,
+    recent_fs_deliveries: [Option<Instant>; SMALL_FS_BURST],
+    last_git_delivery: Option<Instant>,
+    wake: crate::wake::Wake,
     fetch_failures: u32,
 }
 
@@ -62,15 +72,48 @@ struct WatchSetup {
     dirs: HashSet<PathBuf>,
     tree_watch_complete: bool,
     git_dir: Option<PathBuf>,
+    filter: Arc<RwLock<WatchFilter>>,
+}
+
+/// Filter recursive backend noise at the source, before queueing or waking
+/// the terminal. The bindings change only when the browser changes root.
+struct WatchFilter {
+    root: PathBuf,
+    git: Option<PathBuf>,
+}
+
+impl WatchFilter {
+    fn new(root: &Path, git: Option<&Path>) -> Self {
+        Self { root: root.into(), git: git.map(Path::to_owned) }
+    }
+
+    fn includes(root: &Path, git: Option<&Path>, event: &notify::Event) -> bool {
+        if event.need_rescan() { return true; }
+        if !matches!(event.kind, notify::EventKind::Create(_) | notify::EventKind::Remove(_)
+            | notify::EventKind::Modify(_) | notify::EventKind::Any) { return false; }
+        event.paths.is_empty() || event.paths.iter().any(|p| {
+            if let Some(rel) = git.and_then(|g| p.strip_prefix(g).ok()) {
+                // Git publishes a new index by renaming index.lock to index.
+                // Starting a scan on the lock alone races the transaction.
+                !rel.starts_with("objects") && rel != Path::new("index.lock")
+            } else {
+                !in_pruned_subtree(root, p)
+            }
+        })
+    }
 }
 
 impl WatchSetup {
-    fn open(cwd: PathBuf, tx: mpsc::Sender<notify::Event>) -> Self {
+    fn open(cwd: PathBuf, tx: mpsc::Sender<notify::Event>, wake: crate::wake::Wake) -> Self {
         let mut dirs = HashSet::new();
         let mut tree_watch_complete = true;
+        let git_dir = git2::Repository::discover(&cwd).ok().map(|repo| repo.path().to_owned());
+        let filter = Arc::new(RwLock::new(WatchFilter::new(&cwd, git_dir.as_deref())));
+        let events = filter.clone();
         let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
-            if let Ok(event) = res {
+            if let Ok(event) = res && events.read().map_or(true, |f| WatchFilter::includes(&f.root, f.git.as_deref(), &event)) {
                 let _ = tx.send(event);
+                wake.notify();
             }
         })
         .ok();
@@ -81,12 +124,11 @@ impl WatchSetup {
         // The worktree watch prunes .git on inotify. Watch the index, HEAD,
         // and refs explicitly, including when the Git directory is elsewhere.
         let git_dir = watcher.as_mut().and_then(|w| {
-            let repo = git2::Repository::discover(&cwd).ok()?;
-            let git_dir = repo.path().to_path_buf();
+            let git_dir = git_dir?;
             watch_git_dir(w, &git_dir);
             Some(git_dir)
         });
-        Self { cwd, watcher, dirs, tree_watch_complete, git_dir }
+        Self { cwd, watcher, dirs, tree_watch_complete, git_dir, filter }
     }
 }
 
@@ -143,27 +185,27 @@ pub(crate) enum FsRefresh {
     /// Re-read only the changed directories (and the cwd itself when it is
     /// among them), preserving untouched expanded subtrees. When `dirs` is
     /// empty, refresh the selected preview and Git status only.
-    Scoped { root: PathBuf, dirs: Vec<PathBuf> },
+    Scoped { root: PathBuf, dirs: Vec<PathBuf>, paths: Option<Vec<PathBuf>> },
 }
 
 impl Watchers {
+    #[cfg(test)]
     pub fn new(cwd: &Path) -> Self {
-        let (fs_tx, fs_rx) = mpsc::channel();
-        let mut watches = Self::unbound(cwd, fs_rx);
-        watches.install(WatchSetup::open(cwd.to_path_buf(), fs_tx));
+        let (tx, rx) = mpsc::channel();
+        let mut watches = Self::unbound(cwd, rx);
+        watches.install(WatchSetup::open(cwd.to_owned(), tx, Default::default()));
         watches
     }
 
-    pub fn start(cwd: &Path) -> Self {
+    pub fn start(cwd: &Path, wake: crate::wake::Wake) -> Self {
+        let (tx, rx) = mpsc::channel();
+        let mut watches = Self::unbound(cwd, rx);
+        watches.wake = wake.clone();
         if MACOS_RECURSIVE_WATCH {
-            // The caller has already painted the first frame. Set up the
-            // native recursive stream here so quitting cannot race startup
-            // inside FSEvents.
-            return Self::new(cwd);
+            watches.install(WatchSetup::open(cwd.to_owned(), tx, wake));
+        } else {
+            watches.start_setup(tx);
         }
-        let (fs_tx, fs_rx) = mpsc::channel();
-        let mut watches = Self::unbound(cwd, fs_rx);
-        watches.start_setup(fs_tx);
         watches
     }
 
@@ -174,6 +216,7 @@ impl Watchers {
             fs_rx,
             watcher: None,
             setup: None,
+            filter: None,
             watched_dirs: HashSet::new(),
             tree_watch_complete: false,
             fs_dirty: false,
@@ -181,9 +224,14 @@ impl Watchers {
             first_fs_event: now,
             fs_debounce: Duration::from_millis(250),
             fs_scope: Some(Vec::new()),
+            fs_paths: Some(Vec::new()),
+            recent_fs_deliveries: [None; SMALL_FS_BURST],
+            last_git_delivery: None,
+            wake: Default::default(),
             watched_dir: cwd.to_path_buf(),
             watched_git_dir: None,
             git_dirty: false,
+            index_only: true,
             last_git_event: now,
             first_git_event: now,
             git_debounce: Duration::from_millis(300),
@@ -201,16 +249,19 @@ impl Watchers {
     fn start_setup(&mut self, fs_tx: mpsc::Sender<notify::Event>) {
         let (tx, rx) = mpsc::channel();
         let cwd = self.watched_dir.clone();
+        let wake = self.wake.clone();
         self.setup = std::thread::Builder::new()
             .name("noide-watch-setup".into())
             .spawn(move || {
-                let _ = tx.send(WatchSetup::open(cwd, fs_tx));
+                let _ = tx.send(WatchSetup::open(cwd, fs_tx, wake.clone()));
+                wake.notify();
             })
             .ok()
             .map(|_| rx);
     }
 
     fn install(&mut self, setup: WatchSetup) {
+        self.filter = Some(setup.filter);
         self.watcher = setup.watcher;
         self.watched_dirs = setup.dirs;
         self.tree_watch_complete = setup.tree_watch_complete;
@@ -247,7 +298,6 @@ impl Watchers {
         if self.setup.is_some() {
             return;
         }
-        let git_objects_dir = self.watched_git_dir.as_ref().map(|gd| gd.join("objects"));
         // Drain independently of debounce state. A bounded batch keeps input
         // responsive while later ticks collect the rest of a large burst.
         const EVENT_DRAIN_CAP: usize = 4096;
@@ -261,37 +311,15 @@ impl Watchers {
                 // longer describes the change set — the refresh must be full.
                 self.fs_scope = None;
                 self.mark_fs_dirty();
+                self.index_only = false;
                 self.mark_git_dirty();
                 continue;
             }
-            // `.all()` is vacuously true on an empty path list, so a pathless
-            // event (some backends emit them) must not be classified as
-            // objects-noise and dropped — it falls through and marks fs_dirty.
-            let dominated_by_objects = !event.paths.is_empty()
-                && git_objects_dir
-                    .as_ref()
-                    .map_or(false, |od| event.paths.iter().all(|p| p.starts_with(od)));
-            if dominated_by_objects {
-                continue;
-            }
-            let is_git_event = self.watched_git_dir.as_ref().map_or(false, |gd| {
+            // A queued event can outlive a directory change.
+            if !WatchFilter::includes(&self.watched_dir, self.watched_git_dir.as_deref(), &event) { continue; }
+            let is_git_event = self.watched_git_dir.as_ref().is_some_and(|gd| {
                 event.paths.iter().any(|p| p.starts_with(gd))
             });
-            // Pruned-subtree churn (node_modules, target, …) never triggers a
-            // refresh. On inotify those dirs are simply not watched; on macOS
-            // the single recursive FSEvents stream can't exclude them at watch
-            // time, so their events are dropped here. Checked only for
-            // non-git events — `.git` is in SKIP_DIRS but its explicit watches
-            // must keep working.
-            if !is_git_event
-                && !event.paths.is_empty()
-                && event
-                    .paths
-                    .iter()
-                    .all(|p| in_pruned_subtree(&self.watched_dir, p))
-            {
-                continue;
-            }
             // Keep the manual recursion current: a newly-created directory needs
             // its own watch (notify won't auto-cover it the way a blanket
             // recursive watch would) and a removed one is dropped from the set
@@ -306,6 +334,10 @@ impl Watchers {
                 | notify::EventKind::Modify(_)
                 | notify::EventKind::Any => {
                     if is_git_event {
+                        let git = self.watched_git_dir.as_ref().unwrap();
+                        let is_index = |p: &PathBuf| p.parent() == Some(git.as_path())
+                            && matches!(p.file_name().and_then(|n| n.to_str()), Some("index" | "index.lock"));
+                        self.index_only &= event.paths.iter().all(is_index);
                         self.mark_git_dirty();
                     } else {
                         self.record_fs_scope(&event);
@@ -406,23 +438,62 @@ impl Watchers {
         }
     }
 
-    /// Consumed by the event loop's fs-debounce arm: returns the refresh the
-    /// debounce expired for. A known scope can be empty after file-only edits.
+    /// Gather the paths in an isolated (possibly atomic) save in one tick.
+    /// During a sustained burst, keep the normal quiet window and storm cap.
+    fn remaining(last_delivery: Option<Instant>, last: Instant, first: Instant, quiet: Duration) -> Duration {
+        let delay = if last_delivery.is_some_and(|t| first.duration_since(t) < quiet) {
+            quiet
+        } else {
+            Duration::from_millis(1)
+        };
+        delay.saturating_sub(last.elapsed()).min(DEBOUNCE_MAX_WAIT.saturating_sub(first.elapsed()))
+    }
+
+    fn fs_wait(&self) -> Duration {
+        // Back-to-back interactive saves should both reach the screen. Allow
+        // four small batches per quiet window before using the storm policy.
+        // Directory rescans and large batches keep the single leading refresh.
+        let small = self.fs_scope.is_some() && self.fs_paths.as_ref()
+            .is_some_and(|p| (1..=SMALL_FS_BURST).contains(&p.len()));
+        let previous = self.recent_fs_deliveries[if small { SMALL_FS_BURST - 1 } else { 0 }];
+        Self::remaining(previous, self.last_fs_event, self.first_fs_event, self.fs_debounce)
+    }
+
+    fn git_wait(&self) -> Duration {
+        Self::remaining(self.last_git_delivery, self.last_git_event, self.first_git_event, self.git_debounce)
+    }
+
     pub fn take_fs_refresh(&mut self) -> FsRefresh {
-        if !self.fs_dirty
-            || !(self.last_fs_event.elapsed() >= self.fs_debounce
-                || self.first_fs_event.elapsed() >= DEBOUNCE_MAX_WAIT)
-        {
-            return FsRefresh::None;
-        }
+        if !self.fs_dirty || !self.fs_wait().is_zero() { return FsRefresh::None; }
         self.fs_dirty = false;
+        self.recent_fs_deliveries.rotate_right(1);
+        self.recent_fs_deliveries[0] = Some(Instant::now());
+        let paths = self.fs_paths.replace(Vec::new());
         match self.fs_scope.replace(Vec::new()) {
-            Some(dirs) => FsRefresh::Scoped { root: self.watched_dir.clone(), dirs },
+            Some(dirs) => FsRefresh::Scoped { root: self.watched_dir.clone(), dirs, paths },
             None => FsRefresh::Full,
         }
     }
 
     fn record_fs_scope(&mut self, event: &notify::Event) {
+        if let Some(paths) = &mut self.fs_paths {
+            for path in &event.paths {
+                if !path.starts_with(&self.watched_dir) || path == &self.watched_dir
+                    || matches!(event.kind, notify::EventKind::Create(notify::event::CreateKind::Folder)
+                        | notify::EventKind::Remove(notify::event::RemoveKind::Folder))
+                {
+                    self.fs_paths = None;
+                    break;
+                }
+                if !paths.contains(path) {
+                    if paths.len() == crate::git::status::paths::PATH_LIMIT {
+                        self.fs_paths = None;
+                        break;
+                    }
+                    paths.push(path.clone());
+                }
+            }
+        }
         let Some(dirs) = &mut self.fs_scope else { return };
         if event.paths.is_empty() {
             self.fs_scope = None;
@@ -460,15 +531,16 @@ impl Watchers {
         }
     }
 
+    /// Consume the classification only after this Git burst is delivered.
+    pub fn take_index_only(&mut self) -> bool { std::mem::replace(&mut self.index_only, true) }
+
     /// Returns true and clears the flag if the git debounce interval has expired
     /// (with the same `DEBOUNCE_MAX_WAIT` storm cap as the FS debounce).
-    /// Caller should `load_git_status()` + `refresh_diff_if_changed()` when this fires.
+    /// Once delivered, `take_index_only` tells the log whether its history needs reloading.
     pub fn take_git_debounced(&mut self) -> bool {
-        if self.git_dirty
-            && (self.last_git_event.elapsed() >= self.git_debounce
-                || self.first_git_event.elapsed() >= DEBOUNCE_MAX_WAIT)
-        {
+        if self.git_dirty && self.git_wait().is_zero() {
             self.git_dirty = false;
+            self.last_git_delivery = Some(Instant::now());
             true
         } else {
             false
@@ -533,17 +605,8 @@ impl Watchers {
     /// (caller uses its own default, e.g. 250ms). Accounts for the storm cap so
     /// a `DEBOUNCE_MAX_WAIT`-forced refresh isn't discovered a poll cycle late.
     pub fn pending_debounce_timeout(&self) -> Option<Duration> {
-        if self.fs_dirty {
-            let quiet = self.fs_debounce.saturating_sub(self.last_fs_event.elapsed());
-            let cap = DEBOUNCE_MAX_WAIT.saturating_sub(self.first_fs_event.elapsed());
-            Some(quiet.min(cap).max(Duration::from_millis(1)))
-        } else if self.git_dirty {
-            let quiet = self.git_debounce.saturating_sub(self.last_git_event.elapsed());
-            let cap = DEBOUNCE_MAX_WAIT.saturating_sub(self.first_git_event.elapsed());
-            Some(quiet.min(cap).max(Duration::from_millis(1)))
-        } else {
-            None
-        }
+        [self.fs_dirty.then(|| self.fs_wait()), self.git_dirty.then(|| self.git_wait())]
+            .into_iter().flatten().min()
     }
 
     /// Re-bind notify watches when `app.cwd` changed. Clears any pending dirty flags
@@ -575,11 +638,18 @@ impl Watchers {
             }
         }
         self.watched_dir = new_cwd.to_path_buf();
+        if let Some(filter) = &self.filter && let Ok(mut filter) = filter.write() {
+            *filter = WatchFilter::new(new_cwd, self.watched_git_dir.as_deref());
+        }
         // Scope entries reference the previous cwd — meaningless now. Also
         // clears any pending dirty flags (their source directory is gone).
         self.fs_scope = Some(Vec::new());
+        self.fs_paths = Some(Vec::new());
+        self.recent_fs_deliveries.fill(None);
+        self.last_git_delivery = None;
         self.fs_dirty = false;
         self.git_dirty = false;
+        self.index_only = true;
     }
 
     /// True if the currently-watched dir no longer matches the caller's cwd.

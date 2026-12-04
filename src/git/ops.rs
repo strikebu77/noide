@@ -61,7 +61,7 @@ pub fn apply_hunk_action(app: &mut App, action: Action) {
         // to what's actually on disk / in the index.
         app.dialog.error = Some("git apply failed — the file may have changed on disk".into());
     }
-    app.load_git_status();
+    app.refresh_after_git_edit(rel_path.as_deref());
 
     if let Some(ref rel) = rel_path {
         app.reselect_after_git_op(rel, was_staged);
@@ -86,7 +86,7 @@ pub fn run_git_on_file(app: &mut App, args: &[&str], rel_path: &Path, reselect_t
         .output();
     let success = matches!(&output, Ok(o) if o.status.success());
     if success {
-        app.load_git_status();
+        app.refresh_after_git_edit(Some(rel_path));
         app.reselect_after_git_op(rel_path, reselect_to_staged);
         app.update_preview_auto();
     } else {
