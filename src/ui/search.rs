@@ -107,8 +107,8 @@ fn put_right(f: &mut Frame, text: &str, y: u16, right: u16, x_min: u16, style: S
 
 fn draw_footer(f: &mut Frame, footer: Rect) {
     super::helpers::render_footer(f, footer, [
-        ("↑↓", "navigate"), ("⏎", "open"), ("→", "open+keep"),
-        ("PgUp/PgDn", "page"), ("Tab", "match case"), ("Esc", "close"),
+        ("↑↓", "navigate"), ("⏎/→", "open"), ("PgUp/PgDn", "page"),
+        ("Tab", "match case"), ("Ctrl+U", "clear"), ("Esc", "close"),
     ]);
 }
 

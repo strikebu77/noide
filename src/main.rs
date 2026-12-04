@@ -862,37 +862,37 @@ impl App {
         Some(sv + leaf_idx)
     }
 
-    /// Close the search overlay and reveal the target in noide's own view:
-    /// folder → cd into it, file → select + preview, line-hit → select +
-    /// preview + scroll to the matched line.
-    pub(crate) fn open_search_hit(&mut self, hit: &search::SearchHit) {
+    /// Reveal the target if it still exists and matches the hit's kind.
+    pub(crate) fn open_search_hit(&mut self, hit: &search::SearchHit) -> bool {
         use search::SearchHit;
         match hit {
             SearchHit::Folder { rel_path, .. } => {
                 let target = self.cwd.join(rel_path.as_ref());
-                if target.is_dir() {
-                    self.cwd = target;
-                    self.load_dir();
-                }
+                if !target.is_dir() { return false; }
+                self.cwd = target;
+                self.load_dir();
             }
-            SearchHit::File { rel_path, .. } => {
-                if let Some(idx) = self.reveal_rel_path(rel_path) {
-                    self.state.select(Some(idx));
-                    self.update_preview_auto();
+            SearchHit::File { rel_path, .. } | SearchHit::Line { rel_path, .. } => {
+                let Ok(meta) = fs::metadata(self.cwd.join(rel_path.as_ref())) else { return false; };
+                if meta.is_dir() || matches!(hit, SearchHit::Line { .. }) && !meta.is_file() {
+                    return false;
                 }
-            }
-            SearchHit::Line { rel_path, line_no, .. } => {
-                if let Some(idx) = self.reveal_rel_path(rel_path) {
-                    self.state.select(Some(idx));
+                let Some(idx) = self.reveal_rel_path(rel_path) else { return false; };
+                if self.entry_at(idx).is_none_or(|entry| entry.is_dir) { return false; }
+                self.state.select(Some(idx));
+                if let SearchHit::Line { line_no, .. } = hit {
                     self.clear_preview_interaction();
                     // Force file view so line_no maps directly to scroll.
                     self.preview.diff_mode = false;
                     self.preview.manual_mode = true;
                     self.update_preview();
                     self.preview.jump_to_line(*line_no);
+                } else {
+                    self.update_preview_auto();
                 }
             }
         }
+        true
     }
 
     /// After a git operation, re-select the entry by rel_path or clamp.
@@ -942,6 +942,9 @@ impl App {
         // repo-relative path mapping: no diffs, wrong badges, missed events.
         if let Ok(canonical) = fs::canonicalize(&self.cwd) {
             self.cwd = canonical;
+        }
+        if self.search.cwd_at_spawn.as_ref().is_some_and(|root| root != &self.cwd) {
+            self.search.invalidate();
         }
         self.populate_entries();
         // These paths belonged to the previous cwd. Keeping them across cd
@@ -994,7 +997,7 @@ impl App {
         if let watcher::FsRefresh::Scoped { root, dirs, .. } = &refresh
             && self.cwd.starts_with(root) && !dirs.iter().any(|d| d.starts_with(&self.cwd))
         {
-            self.search.invalidate_index();
+            self.search.invalidate();
             self.request_fs_status(&refresh);
             if !self.git_mode.active {
                 self.update_preview_auto();
@@ -1005,7 +1008,7 @@ impl App {
     }
 
     fn reload_dir_inner(&mut self, async_status: bool, refresh: watcher::FsRefresh) {
-        self.search.invalidate_index();
+        self.search.invalidate();
         // Determine what was previously selected: staged or file entry
         let was_staged = self.in_staged_section();
         let selected_rel = self.selected_entry().map(|e| e.path.clone());
@@ -2080,7 +2083,7 @@ impl App {
     pub(crate) fn spinner_active(&self) -> bool {
         self.sync.running
             || self.switch.running
-            || self.search.running
+            || (self.search.active && self.search.running)
             || self.git_mode.loading()
             || self.git_status_loading
     }

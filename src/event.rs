@@ -430,7 +430,16 @@ pub(crate) fn run(
             if app.wake.poll(&mut graphics, &mut app.img.picker, poll_timeout)? {
                 match graphics.read()? {
                     Event::Key(key) => {
+                        let search_was_active = app.search.active;
                         quit |= input::process_key(app, key);
+                        if !search_was_active && app.search.active
+                            && !app.search.pending && !app.search.query.is_empty()
+                        {
+                            // A queued change can make the retained results stale
+                            // before the debounced filesystem refresh runs.
+                            watchers.drain_events();
+                            app.search.check_watch_coverage(watchers.can_index_search(&app.cwd));
+                        }
                         if std::mem::take(&mut app.sel.copy_requested) {
                             if let Some(selection) = app.sel.selection
                                 && let Some(text) = app.sel.text.copy(frame.buffer, selection)
@@ -613,6 +622,7 @@ pub(crate) fn run(
         // from a subdirectory of it.
         let watch_root = app.git.repo_root.as_deref().filter(|_| app.git_mode.active).unwrap_or(&app.cwd);
         if watchers.watched_dir_differs(watch_root) {
+            app.search.invalidate();
             watchers.on_dir_changed(watch_root);
         }
         if let Some((path, is_dir)) = app.exit.open_path.take() {

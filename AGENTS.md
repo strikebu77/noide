@@ -20,7 +20,7 @@
 - **Review and edit changes.** Saving a tracked file updates its Git badge, line counts and ancestor summaries. Expanding a folder shows its known badges immediately, including ignored files inside untracked folders. Visible ignore badges follow edits to `.gitignore` while the rest of the tree refreshes. The browser lists staged changes separately and shows tracked deletions in their parent’s sorted file list. Changed files open in a full-file diff with word highlights and hunk navigation. Comparisons ignore whitespace-only changes. Stage, unstage, or discard a file or hunk. The browser diff treats the addition or deletion of an empty file as one hunk. File deletion moves the selected item to the system Trash.
 - **Explore history.** The Git log opens at the latest commit. You can browse the first rows while the rest of the 500-commit page loads in topological order. Staged and unstaged rows refresh across the whole worktree, including when you open the log from a subdirectory. Combined diffs use the latest complete file list. An open unstaged file or small combined diff follows saves during a status scan. Expand a row to browse its files. Select a commit for a combined hunk view or a file for its full read-only diff.
 - **Switch and sync.** The header shows the branch, repository operation, stashes, and upstream counts when applicable. It updates when you initialize Git in the open directory or when shared refs change in a linked worktree. Click the branch to switch or the sync button to pull then push. Auto-fetch requires opt-in per worktree.
-- **Search.** Recursive search streams matching file and directory names before matching lines. Opening a line reveals its location in the preview. Keeping the query preserves highlights within the search root.
+- **Search.** Recursive search streams matching file and directory names before matching lines. Opening a result keeps the query and its highlights within the search root. Opening a line reveals its location in the preview. Reopen search to resume at the same result while the result list is current. Changing the browser root keeps the query and searches the new directory on reopening.
 - **Use the mouse.** Click a folder or commit to expand it. The wheel moves the browser or log selection over the list and scrolls the preview over the pane. Drag across file previews or diffs in the browser or Git log. Copy with `Ctrl+C`. Copy joins soft-wrapped rows, preserves blank lines and spaces, and copies tabs as displayed spaces.
 
 ## Key bindings
@@ -46,7 +46,7 @@ Uppercase letters mean Shift plus the letter. Shortcuts depend on the active vie
 | Git log | `Enter`, `Right` / `Tab`, `Left` / `Backspace` | `Enter` reveals a selected file in the browser or toggles a tree row. `Right` / `Tab` toggle a row. `Left` / `Backspace` collapse toward its parent |
 | Git log | `m`, `G` / `q` / `Esc` | Expand/collapse the commit message, or return to the browser |
 | Search or branch picker | Type, `↑` / `↓`, `PgUp` / `PgDn`, `Esc` | Edit the query, move by row or page, or close the overlay |
-| Search | `Tab`, `Enter`, `Right` | Toggle case sensitivity. `Enter` opens the hit and clears the query. `Right` at the end of the query opens it and keeps highlights |
+| Search | `Tab`, `Enter` / `Right`, `Ctrl+U` | Toggle case sensitivity, open the hit and keep the query, or clear the query. `Right` opens the hit when the cursor is at the end |
 | Branch picker | `Enter` | Switch to the selected branch. Clicking a row also accepts it. Clicking outside cancels |
 
 ## Where to make changes

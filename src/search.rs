@@ -108,7 +108,7 @@ struct PathHits {
 pub(crate) enum SearchMsg {
     Hit(SearchHit),
     Truncated,
-    Done,
+    Done { reusable: bool },
 }
 
 #[derive(Default)]
@@ -126,9 +126,10 @@ pub(crate) struct SearchState {
     pub(crate) truncated: bool,
     /// Edits already waiting in the input queue share one search.
     pub(crate) pending: bool,
-    // One slot per watched directory / overlay session. Detached workers
+    // One slot per watched directory. Detached workers
     // can only publish to their original slot after a filesystem change.
     index: Option<Arc<OnceLock<Index>>>,
+    reusable_results: bool,
     pub(crate) running: bool,
     pub(crate) spinner_frame: usize,
     pub(crate) done_rx: Option<mpsc::Receiver<SearchMsg>>,
@@ -145,12 +146,9 @@ pub(crate) struct SearchState {
 }
 
 impl SearchState {
-    pub(crate) fn open(&mut self) {
+    pub(crate) fn open(&mut self, cwd: &Path) {
         self.active = true;
-        self.cursor = self.query.len();
-        if !self.query.is_empty() {
-            // Closing cancels both the worker and pending edits. Re-run retained
-            // queries, which may also belong to a cwd we've since left.
+        if self.cwd_at_spawn.as_deref() != Some(cwd) || !(self.running || self.reusable_results) {
             self.touch();
         }
     }
@@ -161,16 +159,6 @@ impl SearchState {
         self.running = false;
         self.done_rx = None;
         self.pending = false;
-        self.index = None;
-    }
-
-    /// Fully drop query and results so persistent highlights disappear.
-    pub(crate) fn clear_query(&mut self) {
-        self.query.clear();
-        self.cursor = 0;
-        self.touch();
-        self.index = None;
-        self.cwd_at_spawn = None;
     }
 
     fn cancel_running(&mut self) {
@@ -179,9 +167,15 @@ impl SearchState {
         }
     }
 
-    pub(crate) fn invalidate_index(&mut self) {
-        if self.index.take().is_some() && self.active {
-            self.touch();
+    pub(crate) fn invalidate(&mut self) {
+        self.index = None;
+        self.cwd_at_spawn = None;
+        self.touch();
+    }
+
+    pub(crate) fn check_watch_coverage(&mut self, watched: bool) {
+        if !watched && self.index.is_some() {
+            self.invalidate();
         }
     }
 
@@ -199,7 +193,8 @@ impl SearchState {
         self.cancel_running();
         self.done_rx = None;
         self.running = false;
-        self.pending = !self.query.is_empty();
+        self.pending = self.active && !self.query.is_empty();
+        self.reusable_results = false;
         self.clear_results();
         self.truncated = false;
         self.selected = 0;
@@ -211,6 +206,7 @@ impl SearchState {
         self.running = false;
         self.done_rx = None;
         self.pending = false;
+        self.reusable_results = false;
         self.clear_results();
         self.truncated = false;
         self.selected = 0;
@@ -258,9 +254,10 @@ impl SearchState {
             match msg {
                 SearchMsg::Hit(hit) => self.push_result(hit),
                 SearchMsg::Truncated => self.truncated = true,
-                SearchMsg::Done => {
+                SearchMsg::Done { reusable } => {
                     self.running = false;
                     self.cancel = None;
+                    self.reusable_results = reusable;
                     return true;
                 }
             }
@@ -467,8 +464,8 @@ struct SearchShared<'a> {
     tx_closed: AtomicBool,
     queue: Mutex<WorkQueue>,
     listing: Mutex<Option<Index>>,
-    // The watcher does not follow symlinks. A listing that encountered one
-    // (even a dangling link) can only serve the current query.
+    // Reuse across queries requires a watched listing. Reuse across overlay
+    // visits also requires that the scan found no unwatched content.
     reusable: AtomicBool,
 }
 
@@ -620,15 +617,24 @@ impl<'a> Worker<'a> {
     /// stop (cancelled, or the result budget just ran out).
     fn scan_file(&mut self, path: &Path, rel_path: &str, filter: Option<&FileFilter>) -> bool {
         let Ok(file) = crate::util::open_nonblocking(path) else {
+            self.shared.reusable.store(false, Ordering::Relaxed);
             return true;
         };
         // Size cap via fstat on the already-open handle — saves the separate
         // stat the walker used to pay per file just to learn the length.
-        let Ok(meta) = file.metadata() else { return true };
+        let Ok(meta) = file.metadata() else {
+            self.shared.reusable.store(false, Ordering::Relaxed);
+            return true;
+        };
         if !meta.is_file() { return true; }
         // A write through another hard link can originate outside the watch.
         #[cfg(unix)]
-        let filter = filter.filter(|_| std::os::unix::fs::MetadataExt::nlink(&meta) == 1);
+        let filter = if std::os::unix::fs::MetadataExt::nlink(&meta) == 1 {
+            filter
+        } else {
+            self.shared.reusable.store(false, Ordering::Relaxed);
+            None
+        };
         if meta.len() > MAX_FILE_BYTES {
             if let Some(slot) = filter { let _ = slot.set(None); }
             return true;
@@ -639,6 +645,9 @@ impl<'a> Worker<'a> {
         let mut read_buf = std::mem::take(&mut self.read_buf);
         read_buf.clear();
         let read_ok = file.take(MAX_FILE_BYTES + 1).read_to_end(&mut read_buf).is_ok();
+        if !read_ok {
+            self.shared.reusable.store(false, Ordering::Relaxed);
+        }
         let filter = filter.filter(|_| read_buf.len() as u64 == meta.len());
         let keep = !read_ok || read_buf.len() > MAX_FILE_BYTES as usize || self.scan_bytes(&read_buf, rel_path, filter);
         self.read_buf = read_buf;
@@ -903,7 +912,7 @@ fn run_search(
 ) {
     let needle = query.as_bytes();
     if needle.is_empty() || cancel.load(Ordering::Relaxed) {
-        let _ = tx.send(SearchMsg::Done);
+        let _ = tx.send(SearchMsg::Done { reusable: false });
         return;
     }
     // Case-insensitive scans keep the haystack untouched and instead fold the
@@ -959,7 +968,8 @@ fn run_search(
             }
         }
     }
-    let _ = tx.send(SearchMsg::Done);
+    let reusable = shared.reusable.load(Ordering::Relaxed);
+    let _ = tx.send(SearchMsg::Done { reusable });
 }
 
 /// Up to MAX_LINE_MATCHES occurrences of the finder's needle, in order,
@@ -1046,13 +1056,14 @@ mod tests {
 
     #[test]
     fn reopening_search_restarts_an_interrupted_query() {
+        let cwd = Path::new("/project");
         let mut search = SearchState::default();
-        search.open();
+        search.open(cwd);
         search.query = "query".into();
         search.touch();
         search.close();
         assert!(!search.pending);
-        search.open();
+        search.open(cwd);
         assert!(search.pending, "reopening must schedule the retained query");
     }
 
@@ -1088,7 +1099,7 @@ mod tests {
         assert!(cancel.load(Ordering::Relaxed));
         assert!(!search.running);
         assert!(search.pending);
-        assert!(tx.send(SearchMsg::Done).is_err());
+        assert!(tx.send(SearchMsg::Done { reusable: true }).is_err());
     }
 
     /// ASCII-smart-case substring match returning `(start, end)` byte offsets.
@@ -1200,7 +1211,8 @@ mod tests {
             s.line_hits("a.txt").map(|(n, r)| (n, r.to_vec())).collect();
         assert_eq!(hits, vec![(3, vec![(0, 2)]), (2, vec![(1, 2)])]);
         assert!(s.line_hits("missing").next().is_none());
-        s.clear_query();
+        s.query.clear();
+        s.touch();
         assert!(s.line_hits("a.txt").next().is_none());
     }
 
@@ -1317,11 +1329,24 @@ mod tests {
         let target = outside.join("target");
         fs::write(&target, "before").unwrap();
         fs::hard_link(&target, tmp.join("alias")).unwrap();
-        let index = OnceLock::new();
-        assert!(indexed_hits(&tmp, "after", false, Some(&index)).is_empty());
-        assert!(index.get().is_some());
+        let mut search = SearchState::default();
+        search.open(&tmp);
+        search.query = "after".into();
+        let run = |search: &mut SearchState| {
+            search.spawn(tmp.to_path_buf(), true);
+            while search.running {
+                assert!(search.drain(Duration::from_secs(5)));
+            }
+        };
+        run(&mut search);
+        assert!(search.results().is_empty());
+        assert!(search.index.as_ref().unwrap().get().is_some());
+        search.close();
         fs::write(&target, "after").unwrap();
-        assert_eq!(indexed_hits(&tmp, "after", false, Some(&index)).len(), 1);
+        search.open(&tmp);
+        assert!(search.pending);
+        run(&mut search);
+        assert_eq!(search.results().len(), 1);
     }
 
     #[test]
@@ -1556,7 +1581,7 @@ mod tests {
             match msg {
                 SearchMsg::Hit(_) => hits += 1,
                 SearchMsg::Truncated => truncations += 1,
-                SearchMsg::Done => break,
+                SearchMsg::Done { .. } => break,
             }
         }
         t.join().unwrap();

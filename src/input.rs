@@ -286,7 +286,7 @@ pub fn process_key(app: &mut App, key: event::KeyEvent) -> bool {
     // Shift+F opens the search overlay.
     if key.code == KeyCode::Char('F') {
         app.sel.invalidate_text();
-        app.search.open();
+        app.search.open(&app.cwd);
         return false;
     }
 
@@ -391,8 +391,8 @@ fn process_search_key(app: &mut App, key: event::KeyEvent) -> bool {
     let ctrl = key.modifiers.contains(event::KeyModifiers::CONTROL);
     match key.code {
         KeyCode::Esc => search.close(),
-        KeyCode::Enter => open_search_selection(app, true),
-        KeyCode::Right if search.cursor == search.query.len() => open_search_selection(app, false),
+        KeyCode::Enter => open_search_selection(app),
+        KeyCode::Right if search.cursor == search.query.len() => open_search_selection(app),
         KeyCode::Up => search.move_selection(-1),
         KeyCode::Down => search.move_selection(1),
         KeyCode::PageUp => search.page(-1),
@@ -518,15 +518,14 @@ fn process_search_mouse(app: &mut App, me: MouseEvent) -> bool {
     }
 }
 
-/// Close the overlay and reveal the selected hit in noide's own view. When
-/// `clear` is true, also drops the query so persistent highlights disappear.
-fn open_search_selection(app: &mut App, clear: bool) {
+/// Reveal the selected hit while keeping the result stream for the browser.
+fn open_search_selection(app: &mut App) {
     let Some(hit) = app.search.results().get(app.search.selected).cloned() else {
         return;
     };
-    app.open_search_hit(&hit);
-    app.search.close();
-    if clear {
-        app.search.clear_query();
+    app.search.active = false;
+    if !app.open_search_hit(&hit) {
+        app.search.active = true;
+        app.search.invalidate();
     }
 }

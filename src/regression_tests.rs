@@ -124,7 +124,7 @@ fn search_reveal_loads_git_status_for_newly_expanded_files() {
     let mut app = f.app_with_status();
     app.git_status_spawn = false;
     assert!(app.find_unified_index(Path::new(path), false).is_none());
-    app.search.open();
+    app.search.open(&app.cwd);
     app.search.set_results(vec![search::SearchHit::File {
         rel_path: path.into(),
         match_range: (0, 1),
@@ -156,7 +156,7 @@ fn search_result_navigation_clears_the_previous_text_selection() {
     app.sel.selection = Some(selection);
     assert_eq!(app.sel.text.copy(frame.buffer, selection).as_deref(), Some("alpha"));
 
-    app.search.open();
+    app.search.open(&app.cwd);
     app.search.set_results(vec![search::SearchHit::Line {
         rel_path: "b.txt".into(),
         line_no: 1,
@@ -172,6 +172,112 @@ fn search_result_navigation_clears_the_previous_text_selection() {
     preview_cells(&mut app);
     assert_eq!(app.selected_entry().unwrap().path, Path::new("b.txt"));
     assert!(app.sel.selection.is_none());
+}
+
+#[test]
+fn opening_a_search_hit_keeps_the_stream_highlights_and_selection() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use search::{SearchHit, SearchMsg};
+
+    let f = TestDir::new();
+    let query = "éNeedle";
+    let path = "éNeedle.txt";
+    fs::write(f.0.join(path), format!("{}{query}\n", "line\n".repeat(49))).unwrap();
+    let mut app = f.app();
+    preview_cells(&mut app);
+    let key = |app: &mut App, code| input::process_key(app, KeyEvent::new(code, KeyModifiers::NONE));
+    key(&mut app, KeyCode::Char('F'));
+    app.search.query = query.into();
+    app.search.cursor = query.len();
+    app.search.match_case = true;
+    app.search.cwd_at_spawn = Some(app.cwd.clone());
+    app.search.set_results_rect(Rect::new(0, 0, 80, 1));
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.search.done_rx = Some(rx);
+    app.search.running = true;
+    let file_hit = SearchHit::File { rel_path: path.into(), match_range: (0, query.len()) };
+    tx.send(SearchMsg::Hit(file_hit)).unwrap();
+    tx.send(SearchMsg::Hit(SearchHit::Line {
+        rel_path: path.into(),
+        line_no: 50,
+        text: query.into(),
+        text_offset: 0,
+        match_ranges: vec![(0, query.len())],
+    })).unwrap();
+    assert!(app.search.drain(Duration::ZERO));
+    key(&mut app, KeyCode::Down);
+    key(&mut app, KeyCode::Left);
+    key(&mut app, KeyCode::Enter);
+
+    assert!(!app.search.active);
+    assert!(app.search.running);
+    assert_eq!(app.selected_entry().unwrap().path, Path::new(path));
+    let highlighted: String = preview_cells(&mut app).iter()
+        .filter(|cell| cell.bg == C_SEARCH_HL_BG)
+        .map(|cell| cell.symbol())
+        .collect();
+    assert_eq!(highlighted, query);
+
+    key(&mut app, KeyCode::Char('F'));
+    assert!(app.search.active && app.search.running && !app.search.pending);
+    assert_eq!(app.search.cursor, query.len() - 1);
+    assert_eq!((app.search.selected, app.search.scroll), (1, 1));
+    key(&mut app, KeyCode::Right);
+    assert!(app.search.active);
+    key(&mut app, KeyCode::Right);
+    assert!(!app.search.active);
+
+    tx.send(SearchMsg::Done { reusable: true }).unwrap();
+    assert!(app.search.drain(Duration::ZERO));
+    key(&mut app, KeyCode::Char('F'));
+    assert!(!app.search.running && !app.search.pending);
+    assert_eq!(app.search.query, query);
+    assert!(app.search.match_case);
+    assert_eq!((app.search.results().len(), app.search.selected, app.search.scroll), (2, 1, 1));
+    input::process_key(&mut app, KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+    key(&mut app, KeyCode::Enter);
+    assert!(app.search.active);
+    assert!(app.search.query.is_empty() && app.search.results().is_empty());
+}
+
+#[test]
+fn search_folder_navigation_keeps_the_query_and_refreshes_removed_hits() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use search::SearchHit;
+
+    let f = TestDir::new();
+    fs::create_dir(f.0.join("needle")).unwrap();
+    fs::write(f.0.join("needle/gone.txt"), "needle").unwrap();
+    let mut app = f.app();
+    let key = |app: &mut App, code| input::process_key(app, KeyEvent::new(code, KeyModifiers::NONE));
+    key(&mut app, KeyCode::Char('F'));
+    app.search.query = "needle".into();
+    app.search.cursor = app.search.query.len();
+    app.search.cwd_at_spawn = Some(app.cwd.clone());
+    app.search.set_results(vec![SearchHit::Folder {
+        rel_path: "needle".into(), match_range: (0, 6),
+    }]);
+    key(&mut app, KeyCode::Enter);
+    assert!(!app.search.active && !app.search.pending);
+    assert_eq!(app.cwd, f.0.join("needle"));
+    assert!(app.search.results().is_empty());
+
+    key(&mut app, KeyCode::Char('F'));
+    assert_eq!(app.search.query, "needle");
+    assert!(app.search.pending);
+    app.search.spawn(app.cwd.clone(), true);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while app.search.running {
+        app.search.drain(Duration::from_millis(10));
+        assert!(Instant::now() < deadline);
+    }
+    assert!(matches!(app.search.results(), [SearchHit::Line { rel_path, .. }] if &**rel_path == "gone.txt"));
+
+    fs::remove_file(app.cwd.join("gone.txt")).unwrap();
+    key(&mut app, KeyCode::Enter);
+    assert!(app.search.active && app.search.pending);
+    assert_eq!(app.search.query, "needle");
+    assert!(app.search.results().is_empty());
 }
 
 #[test]
@@ -720,7 +826,7 @@ fn indexed_search_sees_edits_renames_and_changes_of_directory() {
     fs::write(f.0.join("second"), "absent").unwrap();
     fs::write(other.0.join("third"), "needle").unwrap();
     let mut app = f.app();
-    app.search.open();
+    app.search.open(&app.cwd);
     app.search.query = "needle".into();
     app.search.touch();
     let search = |app: &mut App, expected: &str| {
@@ -740,7 +846,12 @@ fn indexed_search_sees_edits_renames_and_changes_of_directory() {
     search(&mut app, "second");
     app.search.close();
     fs::rename(f.0.join("second"), f.0.join("renamed")).unwrap();
-    app.search.open();
+    app.reload_dir_bg_scoped(watcher::FsRefresh::Scoped {
+        paths: None, root: f.0.clone(), dirs: vec![f.0.clone()],
+    });
+    assert!(!app.search.pending);
+    app.search.open(&app.cwd);
+    assert!(app.search.pending);
     search(&mut app, "renamed");
     app.cwd = other.0.clone();
     search(&mut app, "third");
@@ -1620,7 +1731,8 @@ fn wrapped_search_paths_keep_selection_visible_and_clickable() {
     assert_eq!(search.result_height(0), 1);
     search.set_results_rect(Rect::new(0, 0, 16, 6));
     assert!(search.result_height(0) > 1);
-    search.clear_query();
+    search.query.clear();
+    search.touch();
     search.set_results(vec![search::SearchHit::File {
         rel_path: "short.rs".into(), match_range: (0, 1),
     }]);
