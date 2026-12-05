@@ -636,8 +636,13 @@ pub(crate) struct CopyButton {
 }
 
 pub(crate) struct FooterNotice {
-    pub(crate) message: String,
+    pub(crate) message: FooterMessage,
     pub(crate) expires_at: Instant,
+}
+
+pub(crate) enum FooterMessage {
+    Text(String),
+    CopiedPath(PathBuf),
 }
 
 struct HunkButtonRect {
@@ -2138,7 +2143,7 @@ impl App {
         }
     }
 
-    pub(crate) fn show_footer_notice(&mut self, message: String) {
+    pub(crate) fn show_footer_notice(&mut self, message: FooterMessage) {
         self.footer_notice = Some(FooterNotice {
             message,
             expires_at: Instant::now() + Duration::from_secs(2),

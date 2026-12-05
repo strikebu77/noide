@@ -11,7 +11,10 @@ use crate::git::{run_git_switch, SyncMode, SyncResult};
 use crate::img::terminal::PickerProbe;
 use crate::ui::file_list_columns;
 use crate::watcher::{FsRefresh, Watchers};
-use crate::{advance_hl, draw, input, platform_opener, spawn_detached, App, CopyRequest, PressedButton};
+use crate::{
+    advance_hl, draw, input, platform_opener, spawn_detached, App, CopyRequest, FooterMessage,
+    PressedButton,
+};
 
 /// DEC 2026 synchronized-update markers (Begin/End). Raw CSI, in the style
 /// of `EnableMouse`: terminals without the mode ignore both words, so the
@@ -97,11 +100,15 @@ fn copy_to_clipboard(app: &mut App, buffer: &Buffer, request: CopyRequest) -> bo
             "selection",
             None,
         ),
-        CopyRequest::Path(path) => (Some(path.into_os_string().into_encoded_bytes()), "path", None),
+        CopyRequest::Path(path) => (
+            Some(path.as_os_str().as_encoded_bytes().to_vec()),
+            "path",
+            Some(FooterMessage::CopiedPath(path)),
+        ),
         CopyRequest::CommitHash(oid) => {
             let hash = oid.to_string();
             let short = &hash[..crate::git::log::SHORT_COMMIT_HASH_LEN];
-            let notice = format!("Copied {short}");
+            let notice = FooterMessage::Text(format!("Copied {short}"));
             (Some(hash.into_bytes()), "commit hash", Some(notice))
         }
         CopyRequest::Line { path, number, commit } => {
@@ -121,7 +128,7 @@ fn copy_to_clipboard(app: &mut App, buffer: &Buffer, request: CopyRequest) -> bo
             notice.push_str(&path.to_string_lossy());
             notice.push(':');
             notice.push_str(&number);
-            (Some(bytes), "line reference", Some(notice))
+            (Some(bytes), "line reference", Some(FooterMessage::Text(notice)))
         }
     };
     let Some(bytes) = bytes else { return false };
@@ -329,6 +336,7 @@ pub(crate) fn run(
         // queue drains, never paced (mouse redraws defer via the pacer).
         let mut immediate_redraw = false;
         let mut other_mouse_redraw = false;
+        let mut copy_finished = false;
         let mut coalesced_keys = 0usize;
         let painted_selection = app.sel.selection;
         let painted_copy_button = match &app.sel.pressed_button {
@@ -528,6 +536,7 @@ pub(crate) fn run(
                         }
                         if let Some(request) = app.sel.copy_requested.take() {
                             if copy_to_clipboard(app, frame.buffer, request) {
+                                copy_finished = true;
                                 break;
                             }
                             // Copy from the current state without drawing a frame per key.
@@ -552,17 +561,7 @@ pub(crate) fn run(
                         if let Some(request) = app.sel.copy_requested.take()
                             && copy_to_clipboard(app, frame.buffer, request)
                         {
-                            // A clean copy release only changes its press style and the
-                            // footer. Reuse the painted cells and the matching hit targets.
-                            if app.dialog.error.is_none() && app.footer_notice.is_some()
-                                && !immediate_redraw && !other_mouse_redraw && !resize_debounce.pending()
-                                && !app.preview.nav_dirty && !app.git_mode.preview_dirty && !app.search.pending
-                                && app.sel.selection == painted_selection
-                            {
-                                feedback_buffer.area = frame.area;
-                                feedback_buffer.content.clone_from(&frame.buffer.content);
-                                copy_feedback = Some(painted_copy_button);
-                            }
+                            copy_finished = true;
                             break;
                         }
                         if redraw {
@@ -719,6 +718,17 @@ pub(crate) fn run(
                     break;
                 }
             }
+        }
+        // A copy in an otherwise unchanged view only updates the footer and
+        // clears its press style. Keep the painted cells and their hit targets.
+        if copy_finished && app.dialog.error.is_none() && app.footer_notice.is_some()
+            && !immediate_redraw && !other_mouse_redraw && !resize_debounce.pending()
+            && !app.preview.nav_dirty && !app.git_mode.preview_dirty && !app.search.pending
+            && app.sel.selection == painted_selection
+        {
+            feedback_buffer.area = frame.area;
+            feedback_buffer.content.clone_from(&frame.buffer.content);
+            copy_feedback = Some(painted_copy_button);
         }
         // The log shows changes from the entire worktree, even when opened
         // from a subdirectory of it.

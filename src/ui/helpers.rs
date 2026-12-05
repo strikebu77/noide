@@ -1,7 +1,7 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 
-use ratatui::buffer::Buffer;
+use ratatui::buffer::{Buffer, CellWidth};
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -9,7 +9,8 @@ use ratatui::widgets::{ListItem, Widget};
 
 use crate::tree::Entry;
 use crate::{
-    App, CopyButton, CopyRequest, FooterNotice, GitFileStatus, PressedButton, SelectionState,
+    App, CopyButton, CopyRequest, FooterMessage, FooterNotice, GitFileStatus, PressedButton,
+    SelectionState,
     C_ACCENT, C_BTN_DISCARD_BG, C_BTN_DISCARD_FG, C_DIR, C_FG, C_FG_DIM,
     C_FG_MUTED, C_GIT_ADD, C_GIT_DEL, C_ON_ACCENT, C_SEARCH_HL_BG, MAX_TREE_DEPTH, TAB_WIDTH,
 };
@@ -429,7 +430,22 @@ pub(crate) fn render_footer<'a>(
     if let Some(notice) = notice {
         let style = Style::default().fg(C_GIT_ADD).add_modifier(Modifier::BOLD);
         x = put_str(frame, x, y, area.right(), "✓ ", style);
-        put_str(frame, x, y, area.right(), &notice.message, style);
+        match &notice.message {
+            FooterMessage::Text(message) => {
+                put_str(frame, x, y, area.right(), message, style);
+            }
+            FooterMessage::CopiedPath(path) => {
+                x = put_str(frame, x, y, area.right(), "Copied ", style);
+                let path_area = Rect::new(x, y, area.right().saturating_sub(x), 1)
+                    .intersection(frame.area());
+                if !path_area.is_empty() {
+                    let text = abbreviate_path(path, path_area.width);
+                    frame.buffer_mut().set_stringn(
+                        path_area.x, path_area.y, text, usize::from(path_area.width), style,
+                    );
+                }
+            }
+        }
         return;
     }
     for (key, description) in hints {
@@ -437,6 +453,42 @@ pub(crate) fn render_footer<'a>(
         x = put_str(frame, x.saturating_add(1), y, area.right(), description, Style::default().fg(C_FG_DIM));
         x = x.saturating_add(2);
     }
+}
+
+/// Keep the filename when it fits alongside the first glyph and ellipsis.
+fn abbreviate_path(path: &Path, width: u16) -> String {
+    use unicode_segmentation::UnicodeSegmentation;
+
+    if width == 0 {
+        return String::new();
+    }
+    let path_text = path.to_string_lossy();
+    let text = safe_text(&path_text);
+    let columns = |s: &str| s.graphemes(true).map(CellWidth::cell_width).fold(0, u16::saturating_add);
+    if columns(&text) <= width {
+        return text.into_owned();
+    }
+
+    let first_width = text.graphemes(true).next().map_or(0, CellWidth::cell_width);
+    let filename_width = path.file_name().map_or(0, |name| columns(&safe_text(&name.to_string_lossy())));
+    let budget = width - 1; // Reserve a cell for the ellipsis.
+    let suffix_budget = (budget / 2).max(filename_width).min(budget.saturating_sub(first_width));
+    let mut remaining = suffix_budget;
+    let mut suffix = text.len();
+    for (index, glyph) in text.grapheme_indices(true).rev() {
+        let Some(rest) = remaining.checked_sub(glyph.cell_width()) else { break };
+        remaining = rest;
+        suffix = index;
+    }
+
+    let mut remaining = budget - (suffix_budget - remaining);
+    let mut prefix = 0;
+    for (index, glyph) in text[..suffix].grapheme_indices(true) {
+        let Some(rest) = remaining.checked_sub(glyph.cell_width()) else { break };
+        remaining = rest;
+        prefix = index + glyph.len();
+    }
+    format!("{}…{}", &text[..prefix], &text[suffix..])
 }
 
 pub(crate) fn render_copy_feedback(
@@ -1076,6 +1128,16 @@ mod tests {
     use crate::GitFileStatus;
 
     #[test]
+    fn copied_path_keeps_the_filename_when_it_fits() {
+        let path = Path::new("/projects/repository/src/日本語.rs");
+        assert_eq!(abbreviate_path(path, 80), path.to_string_lossy());
+        assert_eq!(abbreviate_path(path, 15), "/proj…日本語.rs");
+        for width in 0..15 {
+            assert!(abbreviate_path(path, width).cell_width() <= width);
+        }
+    }
+
+    #[test]
     fn copy_feedback_restores_the_button_style_and_replaces_the_footer() {
         let backend = ratatui::backend::TestBackend::new(40, 8);
         let mut term = ratatui::Terminal::new(backend).unwrap();
@@ -1086,7 +1148,7 @@ mod tests {
             put_str(frame, 30, 7, 40, "old hint", Style::default());
         }).unwrap().buffer.clone();
         let notice = FooterNotice {
-            message: "Copied a.rs:12".into(),
+            message: FooterMessage::Text("Copied a.rs:12".into()),
             expires_at: std::time::Instant::now(),
         };
         let frame = term.draw(|frame| {
