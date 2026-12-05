@@ -11,7 +11,7 @@ use crate::git::{run_git_switch, SyncMode, SyncResult};
 use crate::img::terminal::PickerProbe;
 use crate::ui::file_list_columns;
 use crate::watcher::{FsRefresh, Watchers};
-use crate::{advance_hl, draw, input, platform_opener, spawn_detached, App, CopyRequest};
+use crate::{advance_hl, draw, input, platform_opener, spawn_detached, App, CopyRequest, PressedButton};
 
 /// DEC 2026 synchronized-update markers (Begin/End). Raw CSI, in the style
 /// of `EnableMouse`: terminals without the mode ignore both words, so the
@@ -104,6 +104,25 @@ fn copy_to_clipboard(app: &mut App, buffer: &Buffer, request: CopyRequest) -> bo
             let notice = format!("Copied {short}");
             (Some(hash.into_bytes()), "commit hash", Some(notice))
         }
+        CopyRequest::Line { path, number, commit } => {
+            let mut bytes = Vec::new();
+            let mut notice = String::from("Copied ");
+            if let Some(commit) = commit {
+                let hash = commit.to_string();
+                bytes.extend_from_slice(hash.as_bytes());
+                bytes.push(b':');
+                notice.push_str(&hash[..crate::git::log::SHORT_COMMIT_HASH_LEN]);
+                notice.push(':');
+            }
+            let number = number.to_string();
+            bytes.extend_from_slice(path.as_os_str().as_encoded_bytes());
+            bytes.push(b':');
+            bytes.extend_from_slice(number.as_bytes());
+            notice.push_str(&path.to_string_lossy());
+            notice.push(':');
+            notice.push_str(&number);
+            (Some(bytes), "line reference", Some(notice))
+        }
     };
     let Some(bytes) = bytes else { return false };
     let sequence = crate::clipboard::osc52_sequence(&bytes, env::var_os("TMUX").is_some());
@@ -140,6 +159,8 @@ pub(crate) fn run(
     let mut mouse_redraw_due: Option<Instant>;
     // Trailing-edge resize debounce (see RESIZE_DEBOUNCE).
     let mut resize_debounce = ResizeDebounce::new();
+    let mut feedback_buffer = Buffer::default();
+    let mut copy_feedback = None;
 
     loop {
         if app.search.pending {
@@ -184,6 +205,7 @@ pub(crate) fn run(
             resize_debounce.clear();
         }
         if std::mem::take(&mut app.force_full_redraw) {
+            copy_feedback = None;
             let list_columns = terminal::window_size().ok().and_then(file_list_columns);
             if list_columns != app.file_list_columns {
                 app.file_list_columns = list_columns;
@@ -195,8 +217,19 @@ pub(crate) fn run(
         // A successful draw flushes the backend. Retain its completed buffer
         // for clipboard reads until the next draw, and close the bracket on
         // the same terminal even when drawing fails partway through.
+        let copy_feedback_for_frame = copy_feedback.take();
         write!(term.backend_mut().writer_mut(), "{SYNC_BEGIN}")?;
-        let frame = match term.draw(|f| draw(f, app)) {
+        let frame = match term.draw(|f| {
+            if let Some(pressed) = copy_feedback_for_frame
+                && let Some(notice) = &app.footer_notice
+                && f.area() == feedback_buffer.area
+            {
+                std::mem::swap(f.buffer_mut(), &mut feedback_buffer);
+                crate::ui::render_copy_feedback(f, pressed, notice);
+            } else {
+                draw(f, app);
+            }
+        }) {
             Ok(frame) => {
                 let mut out = io::stdout().lock();
                 out.write_all(SYNC_END.as_bytes())?;
@@ -295,7 +328,13 @@ pub(crate) fn run(
         // Set when a key was processed this frame: keys draw as soon as the
         // queue drains, never paced (mouse redraws defer via the pacer).
         let mut immediate_redraw = false;
+        let mut other_mouse_redraw = false;
         let mut coalesced_keys = 0usize;
+        let painted_selection = app.sel.selection;
+        let painted_copy_button = match &app.sel.pressed_button {
+            Some(PressedButton::Copy(button)) if app.sel.copy_buttons.contains(button) => Some(button.rect),
+            _ => None,
+        };
         loop {
             // Syntax highlighting runs in idle slices, but its syntect state
             // stays `Some` until end-of-file — so `highlighting_pending()` alone
@@ -513,9 +552,23 @@ pub(crate) fn run(
                         if let Some(request) = app.sel.copy_requested.take()
                             && copy_to_clipboard(app, frame.buffer, request)
                         {
+                            // A clean copy release only changes its press style and the
+                            // footer. Reuse the painted cells and the matching hit targets.
+                            if app.dialog.error.is_none() && app.footer_notice.is_some()
+                                && !immediate_redraw && !other_mouse_redraw && !resize_debounce.pending()
+                                && !app.preview.nav_dirty && !app.git_mode.preview_dirty && !app.search.pending
+                                && app.sel.selection == painted_selection
+                            {
+                                feedback_buffer.area = frame.area;
+                                feedback_buffer.content.clone_from(&frame.buffer.content);
+                                copy_feedback = Some(painted_copy_button);
+                            }
                             break;
                         }
                         if redraw {
+                            other_mouse_redraw |= !matches!(me.kind,
+                                event::MouseEventKind::Down(event::MouseButton::Left))
+                                || !matches!(app.sel.pressed_button, Some(PressedButton::Copy(_)));
                             match mouse_frame_deadline(last_frame, Instant::now()) {
                                 None => break, // draw now: the pacer window is open
                                 Some(deadline) => {
@@ -671,6 +724,7 @@ pub(crate) fn run(
         // from a subdirectory of it.
         let watch_root = app.git.repo_root.as_deref().filter(|_| app.git_mode.active).unwrap_or(&app.cwd);
         if watchers.watched_dir_differs(watch_root) {
+            copy_feedback = None;
             app.search.invalidate();
             watchers.on_dir_changed(watch_root);
         }

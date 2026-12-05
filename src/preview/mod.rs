@@ -2,7 +2,7 @@ use ratatui::layout::Rect;
 use ratatui::style::Style;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::git::DiffLineKind;
@@ -297,7 +297,8 @@ impl PreviewState {
                 .segs
                 .iter()
                 .zip(&old.diff.segs)
-                .all(|(a, b)| a.name == b.name && a.source_keys == b.source_keys)
+                .all(|(a, b)| a.path == b.path && a.line_sources == b.line_sources
+                    && a.source_keys == b.source_keys)
             && self.diff.images.len() == old.diff.images.len()
             && self
                 .diff
@@ -338,11 +339,11 @@ impl PreviewState {
                 .diff
                 .segs
                 .into_iter()
-                .map(|s| (s.name.clone(), s))
+                .map(|s| (Arc::clone(&s.path), s))
                 .collect();
             let target = self.scroll + self.page_height();
             for i in 0..self.diff.segs.len() {
-                let Some(prev) = old_segs.remove(&self.diff.segs[i].name) else {
+                let Some(prev) = old_segs.remove(&self.diff.segs[i].path) else {
                     continue;
                 };
                 if !prev.hl_inited {
@@ -395,7 +396,7 @@ impl PreviewState {
         changed
     }
 
-    fn source_row(&self, i: usize) -> Option<(Option<&str>, usize, bool)> {
+    fn source_row(&self, i: usize) -> Option<(Option<&Path>, usize, bool)> {
         if self.diff.view.is_empty() {
             self.line_spans.get(i)?;
             return Some((None, i + 1, false));
@@ -409,8 +410,8 @@ impl PreviewState {
         }
         let removed = row.new_lineno.is_none();
         let line = row.new_lineno.or(row.old_lineno)?;
-        let name = self.diff.seg_for_view(i).map(|s| s.name.as_str());
-        Some((name, line, removed))
+        let path = self.diff.seg_for_view(i).map(|s| s.path.as_ref());
+        Some((path, line, removed))
     }
 
     fn source_text(&self, i: usize) -> String {

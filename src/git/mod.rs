@@ -12,13 +12,14 @@ pub mod sync;
 pub(crate) enum DiffBytes {
     Absent,
     Bytes(Vec<u8>),
+    Symlink(Vec<u8>),
     Binary,
     TooLarge,
 }
 
 impl DiffBytes {
     fn retained_bytes(&self) -> usize {
-        match self { Self::Bytes(b) => b.capacity(), _ => 0 }
+        match self { Self::Bytes(b) | Self::Symlink(b) => b.capacity(), _ => 0 }
     }
 
     fn placeholder(&self, new: &Self, size_message: &str) -> Option<diff::DiffViewLine> {
@@ -34,14 +35,14 @@ impl DiffBytes {
     }
     pub(crate) fn bytes(&self) -> &[u8] {
         match self {
-            Self::Bytes(b) => b,
+            Self::Bytes(b) | Self::Symlink(b) => b,
             _ => &[],
         }
     }
     pub(crate) fn into_image(self) -> diff::ImgSide {
         match self {
             Self::Absent => diff::ImgSide::Absent,
-            Self::Bytes(b) => diff::ImgSide::Bytes(b),
+            Self::Bytes(b) | Self::Symlink(b) => diff::ImgSide::Bytes(b),
             _ => diff::ImgSide::TooLarge,
         }
     }
@@ -90,7 +91,7 @@ pub(crate) fn read_workdir_bytes(
     use std::io::Read;
     let metadata = std::fs::symlink_metadata(path)?;
     if metadata.is_symlink() {
-        return Ok(DiffBytes::Bytes(
+        return Ok(DiffBytes::Symlink(
             std::fs::read_link(path)?
                 .as_os_str()
                 .as_encoded_bytes()

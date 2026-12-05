@@ -9,7 +9,7 @@ use ratatui::widgets::{ListItem, Widget};
 
 use crate::tree::Entry;
 use crate::{
-    App, CommitHashButton, FooterNotice, GitFileStatus, PressedButton, SelectionState,
+    App, CopyButton, CopyRequest, FooterNotice, GitFileStatus, PressedButton, SelectionState,
     C_ACCENT, C_BTN_DISCARD_BG, C_BTN_DISCARD_FG, C_DIR, C_FG, C_FG_DIM,
     C_FG_MUTED, C_GIT_ADD, C_GIT_DEL, C_ON_ACCENT, C_SEARCH_HL_BG, MAX_TREE_DEPTH, TAB_WIDTH,
 };
@@ -439,6 +439,19 @@ pub(crate) fn render_footer<'a>(
     }
 }
 
+pub(crate) fn render_copy_feedback(
+    frame: &mut ratatui::Frame, pressed: Option<Rect>, notice: &FooterNotice,
+) {
+    if let Some(rect) = pressed.map(|r| r.intersection(frame.area())).filter(|r| !r.is_empty()) {
+        for x in rect.left()..rect.right() {
+            frame.buffer_mut()[(x, rect.y)].modifier.remove(Modifier::REVERSED);
+        }
+    }
+    let [_, _, footer] = screen_rows(frame.area());
+    fill_bg(frame, footer, Style::default().fg(C_FG));
+    render_footer(frame, footer, [], Some(notice));
+}
+
 pub(crate) fn footer_hints(app: &App) -> Vec<(&'static str, &'static str)> {
     let selected = app.selected_entry();
     let in_staged = app.in_staged_section();
@@ -525,13 +538,21 @@ pub(super) fn commit_hash_style(
     selection: &mut SelectionState, area: Rect, oid: git2::Oid, short: &str, style: Style,
 ) -> Style {
     let rect = Rect { width: area.width.min(short.len() as u16), ..area };
+    copy_button_style(selection, rect, CopyRequest::CommitHash(oid), style)
+}
+
+pub(super) fn copy_button_style(
+    selection: &mut SelectionState, rect: Rect, request: CopyRequest, style: Style,
+) -> Style {
     if rect.is_empty() {
         return style;
     }
-    let button = CommitHashButton { oid, rect };
-    selection.commit_hash_buttons.push(button);
+    let button = CopyButton { rect, request };
+    let pressed = matches!(selection.pressed_button.as_ref(),
+        Some(PressedButton::Copy(active)) if active == &button);
+    selection.copy_buttons.push(button);
     let style = style.add_modifier(Modifier::UNDERLINED);
-    if selection.pressed_button == Some(PressedButton::CommitHash(button)) {
+    if pressed {
         style.add_modifier(Modifier::REVERSED)
     } else {
         style
@@ -1053,6 +1074,32 @@ pub(crate) fn render_confirm_delete(f: &mut ratatui::Frame, area: Rect, name: &s
 mod tests {
     use super::*;
     use crate::GitFileStatus;
+
+    #[test]
+    fn copy_feedback_restores_the_button_style_and_replaces_the_footer() {
+        let backend = ratatui::backend::TestBackend::new(40, 8);
+        let mut term = ratatui::Terminal::new(backend).unwrap();
+        let mut prior = term.draw(|frame| {
+            put_str(frame, 0, 0, 40, "preview", Style::default());
+            put_str(frame, 1, 2, 40, "12", Style::default()
+                .add_modifier(Modifier::UNDERLINED | Modifier::REVERSED));
+            put_str(frame, 30, 7, 40, "old hint", Style::default());
+        }).unwrap().buffer.clone();
+        let notice = FooterNotice {
+            message: "Copied a.rs:12".into(),
+            expires_at: std::time::Instant::now(),
+        };
+        let frame = term.draw(|frame| {
+            std::mem::swap(frame.buffer_mut(), &mut prior);
+            render_copy_feedback(frame, Some(Rect::new(1, 2, 2, 1)), &notice);
+        }).unwrap();
+        let cells = frame.buffer;
+        assert_eq!(cells[(0, 0)].symbol(), "p");
+        assert_eq!(cells[(1, 2)].symbol(), "1");
+        assert_eq!(cells[(1, 2)].modifier, Modifier::UNDERLINED);
+        assert_eq!(cells[(1, 7)].symbol(), "✓");
+        assert_eq!(cells[(30, 7)].symbol(), " ");
+    }
 
     #[test]
     fn browser_list_uses_pixel_width_or_fixed_column_fallback() {

@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use crate::action::{key_to_action, Action};
 use crate::git::{self, GitFileStatus};
-use crate::{App, CommitHashButton, CopyRequest, HunkButtonRect, PressedButton, Selection};
+use crate::{App, CopyButton, CopyRequest, HunkButtonRect, PressedButton, Selection};
 
 pub(crate) struct HunkDiscard {
     pub(crate) path: PathBuf,
@@ -62,19 +62,18 @@ pub fn process_mouse(app: &mut App, me: MouseEvent) -> bool {
     }
     let pos = Position::new(me.column, me.row);
     match me.kind {
-        MouseEventKind::Down(MouseButton::Left) if let Some(button) = commit_hash_at(app, pos) => {
+        MouseEventKind::Down(MouseButton::Left) if let Some(button) = copy_button_at(app, pos).cloned() => {
             app.sel.clear_selection();
             app.search.pressed_commit = None;
-            app.sel.pressed_button = Some(PressedButton::CommitHash(button));
+            app.sel.pressed_button = Some(PressedButton::Copy(button));
             return true;
         }
         MouseEventKind::Up(MouseButton::Left)
-            if let Some(PressedButton::CommitHash(button)) = app.sel.pressed_button =>
+            if let Some(PressedButton::Copy(button)) = &app.sel.pressed_button =>
         {
+            app.sel.copy_requested = (copy_button_at(app, pos) == Some(button))
+                .then(|| button.request.clone());
             app.sel.pressed_button = None;
-            if commit_hash_at(app, pos) == Some(button) {
-                app.sel.copy_requested = Some(CopyRequest::CommitHash(button.oid));
-            }
             return true;
         }
         _ => {}
@@ -149,7 +148,7 @@ pub fn process_mouse(app: &mut App, me: MouseEvent) -> bool {
             let moved = app.sel.move_endpoint(pos);
             app.sel.dragging = false;
             let Some(pressed) = app.sel.pressed_button.take() else { return moved };
-            if button_at(app, pos) == Some(pressed) {
+            if button_at(app, pos).as_ref() == Some(&pressed) {
                 match pressed {
                     PressedButton::Sync => {
                         app.apply(Action::GitSync);
@@ -163,7 +162,7 @@ pub fn process_mouse(app: &mut App, me: MouseEvent) -> bool {
                         app.apply(Action::UnstageHunk(i));
                     }
                     PressedButton::Discard(i) => request_hunk_discard(app, i),
-                    PressedButton::PickerRow(_) | PressedButton::CommitHash(_) => {}
+                    PressedButton::PickerRow(_) | PressedButton::Copy(_) => {}
                 }
             }
             true
@@ -173,8 +172,8 @@ pub fn process_mouse(app: &mut App, me: MouseEvent) -> bool {
     }
 }
 
-fn commit_hash_at(app: &App, pos: Position) -> Option<CommitHashButton> {
-    app.sel.commit_hash_buttons.iter().find(|button| button.rect.contains(pos)).copied()
+fn copy_button_at(app: &App, pos: Position) -> Option<&CopyButton> {
+    app.sel.copy_buttons.iter().find(|button| button.rect.contains(pos))
 }
 
 fn button_at(app: &App, pos: Position) -> Option<PressedButton> {
@@ -251,7 +250,7 @@ pub fn process_key(app: &mut App, key: event::KeyEvent) -> bool {
     if key.kind != KeyEventKind::Press {
         return false;
     }
-    if matches!(app.sel.pressed_button, Some(PressedButton::CommitHash(_))) {
+    if matches!(app.sel.pressed_button, Some(PressedButton::Copy(_))) {
         app.sel.pressed_button = None;
     }
 
@@ -549,7 +548,7 @@ fn process_search_mouse(app: &mut App, me: MouseEvent) -> bool {
         }
         MouseEventKind::Up(MouseButton::Left) => {
             let Some(pressed) = app.search.pressed_commit.take() else { return false };
-            if in_results && commit_hash_at(app, pos).is_none() {
+            if in_results && copy_button_at(app, pos).is_none() {
                 let slot = (me.row - app.search.results_rect().y) as usize;
                 if let Some(idx) = app.search.row_at_line(slot)
                     && matches!(app.search.results().get(idx),

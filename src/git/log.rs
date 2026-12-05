@@ -5,7 +5,7 @@ use git2::{DiffOptions, Oid, Repository};
 
 use crate::git::diff::{
     image_diff_result, make_file_header,
-    push_image_block, DiffMode, DiffRows, DiffImage, DiffLineKind, DiffLoadResult,
+    push_image_block, DiffMode, DiffRows, DiffImage, DiffLineKind, DiffLineSources, DiffLoadResult,
     DiffSegment, DiffViewLine, ImgSizing, DIFF_MAX_BYTES,
     DIFF_TIMEOUT, DIFF_TOO_LARGE, diff_skip_reason, placeholder_diff_result,
 };
@@ -146,11 +146,11 @@ pub(crate) fn visit_commits(repo_root: &Path, max: usize, mut visit: impl FnMut(
 fn commit_trees<'r>(
     repo: &'r Repository,
     oid: Oid,
-) -> Option<(git2::Tree<'r>, Option<git2::Tree<'r>>)> {
+) -> Option<(git2::Tree<'r>, Option<(Oid, git2::Tree<'r>)>)> {
     let c = repo.find_commit(oid).ok()?;
     let tree = c.tree().ok()?;
-    let parent_tree = c.parent(0).ok().and_then(|p| p.tree().ok());
-    Some((tree, parent_tree))
+    let parent = c.parent(0).ok().and_then(|p| p.tree().ok().map(|tree| (p.id(), tree)));
+    Some((tree, parent))
 }
 
 /// libgit2's tree diff visits the contents of identical directories. A small
@@ -197,7 +197,7 @@ fn commit_diff<'r>(
 /// Enumerate files changed by this commit (vs its first parent). Returns
 /// paths relative to the repo root, along with status + per-file diff stats.
 pub fn load_commit_files(repo: &Repository, commit_oid: Oid) -> Vec<CommitFile> {
-    let Some((tree, parent_tree)) = commit_trees(repo, commit_oid) else {
+    let Some((tree, parent)) = commit_trees(repo, commit_oid) else {
         return Vec::new();
     };
 
@@ -205,7 +205,7 @@ pub fn load_commit_files(repo: &Repository, commit_oid: Oid) -> Vec<CommitFile> 
     // Only +/- lines are counted; context lines would just burn callbacks.
     opts.context_lines(0);
     opts.max_size(DIFF_MAX_BYTES as i64);
-    commit_diff(repo, parent_tree.as_ref(), &tree, opts)
+    commit_diff(repo, parent.as_ref().map(|(_, tree)| tree), &tree, opts)
         .map(|diff| collect_diff_files(&diff)).unwrap_or_default()
 }
 
@@ -278,31 +278,35 @@ pub fn load_commit_file_diff(
     rel_path: &str,
     img_layout: Option<crate::img::ImgLayout>,
 ) -> Option<DiffLoadResult> {
-    let (tree, parent_tree) = commit_trees(repo, commit_oid)?;
+    let (tree, parent) = commit_trees(repo, commit_oid)?;
     let path = Path::new(rel_path);
 
     let new_content = blob_content(repo, Some(&tree), path);
-    let old_content = blob_content(repo, parent_tree.as_ref(), path);
+    let old_content = blob_content(repo, parent.as_ref().map(|(_, tree)| tree), path);
     if crate::img::is_image_name(rel_path) {
         return Some(image_diff_result(old_content.into_image(), new_content.into_image(), img_layout));
     }
     if let Some(line) = old_content.placeholder(&new_content, DIFF_TOO_LARGE) {
         return Some(super::diff::single_line_result(line));
     }
-    build_readonly_diff(&String::from_utf8_lossy(old_content.bytes()),
-        &String::from_utf8_lossy(new_content.bytes()), rel_path, DiffMode::FullFile)
+    let result = build_readonly_diff(&String::from_utf8_lossy(old_content.bytes()),
+        &String::from_utf8_lossy(new_content.bytes()), path, DiffMode::FullFile)?;
+    Some(result.with_line_sources(DiffLineSources::Commit {
+        parent: parent.map(|(oid, _)| oid), commit: commit_oid,
+    }))
 }
 
 /// Concatenate every file's diff in `commit_oid` into one view (read-only).
 /// File boundaries are marked with a `FileHeader` line.
 pub fn load_commit_full_diff(repo: &Repository, commit_oid: Oid) -> Option<DiffLoadResult> {
-    let (tree, parent_tree) = commit_trees(repo, commit_oid)?;
+    let (tree, parent) = commit_trees(repo, commit_oid)?;
+    let (parent_oid, parent_tree) = parent.as_ref().map(|(oid, tree)| (*oid, tree)).unzip();
 
     // Deltas only — no content callbacks. Each file's status comes free from
     // its delta; the header's `+N -M` stats are counted from the per-file diff
     // `build_combined_diff` already builds, so no extra line-counting pass
     // (`load_commit_files`) is needed here.
-    let diff = commit_diff(repo, parent_tree.as_ref(), &tree, DiffOptions::new())?;
+    let diff = commit_diff(repo, parent_tree, &tree, DiffOptions::new())?;
     let mut files: Vec<(String, GitFileStatus)> = diff
         .deltas()
         .filter_map(|d| {
@@ -321,8 +325,9 @@ pub fn load_commit_full_diff(repo: &Repository, commit_oid: Oid) -> Option<DiffL
     build_combined_diff(files.iter().map(|(p, s)| (p.as_str(), *s)), |rel_path| {
         let path = Path::new(rel_path);
         (
-            blob_content(repo, parent_tree.as_ref(), path),
+            blob_content(repo, parent_tree, path),
             blob_content(repo, Some(&tree), path),
+            DiffLineSources::Commit { parent: parent_oid, commit: commit_oid },
         )
     })
 }
@@ -335,7 +340,7 @@ const COMBINED_DIFF_DEADLINE: std::time::Duration = std::time::Duration::from_mi
 
 /// Concatenate the per-file diffs of `files` into one read-only view, with a
 /// `FileHeader` banner (status label + `+N -M` stats) before each.
-/// `sides(rel_path)` yields the (old, new) blob contents for that file; a
+/// `sides(rel_path)` yields the old and new contents and line sources for that file; a
 /// binary either side renders an operation-aware notice. Shared by the commit
 /// and working-tree combined diffs. The header's stats are counted from each
 /// file's own diff (the green/red lines right below it), so they always match
@@ -344,7 +349,7 @@ const COMBINED_DIFF_DEADLINE: std::time::Duration = std::time::Duration::from_mi
 /// in its own language, lazily, when it scrolls on screen.
 fn build_combined_diff<'a>(
     files: impl ExactSizeIterator<Item = (&'a str, GitFileStatus)>,
-    mut sides: impl FnMut(&str) -> (DiffBytes, DiffBytes),
+    mut sides: impl FnMut(&str) -> (DiffBytes, DiffBytes, DiffLineSources),
 ) -> Option<DiffLoadResult> {
     build_combined_diff_deadline(
         files,
@@ -357,7 +362,7 @@ fn build_combined_diff<'a>(
 /// The clock is injectable so tests can expire the budget between files.
 fn build_combined_diff_deadline<'a>(
     files: impl ExactSizeIterator<Item = (&'a str, GitFileStatus)>,
-    sides: &mut impl FnMut(&str) -> (DiffBytes, DiffBytes),
+    sides: &mut impl FnMut(&str) -> (DiffBytes, DiffBytes, DiffLineSources),
     deadline: std::time::Instant,
     mut now: impl FnMut() -> std::time::Instant,
 ) -> Option<DiffLoadResult> {
@@ -384,7 +389,7 @@ fn build_combined_diff_deadline<'a>(
             truncated = true;
             break;
         }
-        let (old_content, new_content) = sides(rel_path);
+        let (old_content, new_content, line_sources) = sides(rel_path);
         let source_bytes = old_content.retained_bytes() + new_content.retained_bytes() + rel_path.len();
         // Reserve header/image rows too; every completed file stays intact.
         if retained + source_bytes + 8192 > COMBINED_MAX_BYTES || view.len() + 64 > COMBINED_MAX_ROWS {
@@ -446,13 +451,15 @@ fn build_combined_diff_deadline<'a>(
                 max_new = max_new.max(rows.max_new);
                 view.extend(rows.view);
                 let seg_end = view.len();
-                segments.push(DiffSegment::new(
-                    rel_path.to_owned(),
+                let mut segment = DiffSegment::new(
+                    Path::new(rel_path),
                     &old,
                     &new,
                     seg_start,
                     seg_end,
-                ));
+                );
+                segment.line_sources = line_sources;
+                segments.push(segment);
             }
             // No textual change (e.g. mode-only) — still show the header.
             None => view.push(make_file_header(rel_path, status, 0, 0)),
@@ -564,8 +571,18 @@ pub(crate) fn load_working_diff_files(
         };
         let indexed = super::diff::read_optional_blob(repo, oid, crate::img::is_image_name(path));
         match side {
-            WorkingSide::Staged => (blob_content(repo, head.as_ref(), Path::new(path)), indexed),
-            WorkingSide::Unstaged => (indexed, workdir_content(repo, path)),
+            WorkingSide::Staged => (
+                blob_content(repo, head.as_ref(), Path::new(path)), indexed, DiffLineSources::None,
+            ),
+            WorkingSide::Unstaged => {
+                let workdir = workdir_content(repo, path);
+                let sources = if matches!(workdir, DiffBytes::Bytes(_)) {
+                    DiffLineSources::Worktree
+                } else {
+                    DiffLineSources::None
+                };
+                (indexed, workdir, sources)
+            }
         }
     })
 }
@@ -604,7 +621,7 @@ fn count_changes(view: &[DiffViewLine]) -> (usize, usize) {
 pub(super) fn build_readonly_diff(
     old_content: &str,
     new_content: &str,
-    rel_path: &str,
+    rel_path: &Path,
     mode: DiffMode,
 ) -> Option<DiffLoadResult> {
     if diff_skip_reason(old_content.as_bytes(), new_content.as_bytes()).is_some() {
@@ -735,13 +752,14 @@ mod tests {
     fn readonly_whitespace_diffs_keep_original_text_and_line_numbers() {
         let old = "before();\nold();\nafter();\n";
         let formatted = "  before ();\nold ();\n\tafter ();\n";
-        let full = build_readonly_diff(old, formatted, "a.rs", DiffMode::FullFile).unwrap();
+        let path = Path::new("a.rs");
+        let full = build_readonly_diff(old, formatted, path, DiffMode::FullFile).unwrap();
         assert!(full.hunk_starts.is_empty());
         assert_eq!(full.view[0].spans[0].text(), "  before ();");
-        assert!(build_readonly_diff(old, formatted, "a.rs", DiffMode::HunksOnly).is_none());
+        assert!(build_readonly_diff(old, formatted, path, DiffMode::HunksOnly).is_none());
         for mode in [DiffMode::FullFile, DiffMode::HunksOnly] {
             let changed = formatted.replace("old ()", "new ()");
-            let result = build_readonly_diff(old, &changed, "a.rs", mode).unwrap();
+            let result = build_readonly_diff(old, &changed, path, mode).unwrap();
             assert_eq!(result.hunk_starts.len(), 1);
             let changes: Vec<_> = result.view.iter().filter(|l|
                 matches!(l.kind, DiffLineKind::Added | DiffLineKind::Removed)).collect();
@@ -755,7 +773,7 @@ mod tests {
     #[test]
     fn readonly_diffs_guard_size_and_line_count_before_building_rows() {
         for content in ["x".repeat(DIFF_MAX_BYTES + 1), "\n".repeat(100_000)] {
-            let result = build_readonly_diff("", &content, "file.txt", DiffMode::FullFile).unwrap();
+            let result = build_readonly_diff("", &content, Path::new("file.txt"), DiffMode::FullFile).unwrap();
             assert_eq!(result.view.len(), 1);
             assert!(result.hunk_starts.is_empty() && result.segments.is_empty());
         }
@@ -765,7 +783,7 @@ mod tests {
     fn combined_diff_memory_budget_stops_between_files() {
         let files: Vec<_> = (0..20).map(|i| (format!("{i}.png"), GitFileStatus::Added)).collect();
         let result = build_combined_diff_deadline(files.iter().map(|(p, s)| (p.as_str(), *s)), &mut |_| (
-            DiffBytes::Absent, DiffBytes::Bytes(vec![1; 4 * 1024 * 1024])
+            DiffBytes::Absent, DiffBytes::Bytes(vec![1; 4 * 1024 * 1024]), DiffLineSources::None,
         ), Instant::now() + Duration::from_secs(10), Instant::now).unwrap();
         assert!(result.retained_bytes() <= 32 * 1024 * 1024);
         assert!(result.view.last().unwrap().spans[0].text().contains("diff truncated"));
@@ -803,6 +821,7 @@ mod tests {
                 (
                     DiffBytes::Bytes("old\n".into()),
                     DiffBytes::Bytes("new\n".into()),
+                    DiffLineSources::None,
                 )
             },
             deadline,
@@ -818,8 +837,8 @@ mod tests {
         // Both files finish atomically before the next loop-head deadline
         // check; everything after them is represented by the final notice.
         assert_eq!(result.segments.len(), 2);
-        assert_eq!(result.segments[0].name, "f000.txt");
-        assert_eq!(result.segments[1].name, "f001.txt");
+        assert_eq!(result.segments[0].path.as_ref(), Path::new("f000.txt"));
+        assert_eq!(result.segments[1].path.as_ref(), Path::new("f001.txt"));
         let file_headers = result
             .view
             .iter()

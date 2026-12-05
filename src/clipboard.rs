@@ -5,7 +5,7 @@ use ratatui::{
 };
 use std::ops::Range;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct Selection {
     /// Screen coordinate where mouse was pressed.
     pub(crate) anchor: (u16, u16),

@@ -111,13 +111,22 @@ impl DiffViewLine {
 /// old `content_old`/`content_new` pair) couldn't cover the combined view.
 #[derive(Clone)]
 pub struct DiffSegment {
-    /// Path/filename for syntax detection (the basename is extracted).
-    pub name: String,
+    /// Path relative to the worktree root, also used for syntax detection.
+    pub path: Arc<Path>,
+    pub(crate) line_sources: DiffLineSources,
     pub content_old: Arc<str>,
     pub content_new: Arc<str>,
     pub source_keys: (u64, u64),
     pub view_start: usize,
     pub view_end: usize,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum DiffLineSources {
+    #[default]
+    None,
+    Worktree,
+    Commit { parent: Option<git2::Oid>, commit: git2::Oid },
 }
 
 impl DiffSegment {
@@ -126,7 +135,7 @@ impl DiffSegment {
     /// the diff cache or the highlight pass — that file simply renders without
     /// syntax colors. The cache and active highlighter share the retained text.
     pub fn new(
-        name: String,
+        path: &Path,
         content_old: &str,
         content_new: &str,
         view_start: usize,
@@ -138,7 +147,8 @@ impl DiffSegment {
         let content_old = cap(content_old);
         let content_new = cap(content_new);
         DiffSegment {
-            name,
+            path: path.into(),
+            line_sources: DiffLineSources::None,
             source_keys: (
                 crate::preview::content_key(content_old.as_bytes()),
                 crate::preview::content_key(content_new.as_bytes()),
@@ -196,6 +206,13 @@ pub(crate) fn view_retained_bytes(view: &[DiffViewLine]) -> usize {
 }
 
 impl DiffLoadResult {
+    pub(super) fn with_line_sources(mut self, sources: DiffLineSources) -> Self {
+        for segment in &mut self.segments {
+            segment.line_sources = sources;
+        }
+        self
+    }
+
     /// Charge each shared allocation in full, including Arc reference counts.
     pub(crate) fn retained_bytes(&self) -> usize {
         use std::mem::size_of;
@@ -208,8 +225,8 @@ impl DiffLoadResult {
             + self.images.capacity() * size_of::<DiffImage>();
         for hunk in self.hunks.iter() { n = n.saturating_add(hunk.patch.capacity() + hunk.reverse_patch.capacity()); }
         for seg in &self.segments {
-            n = n.saturating_add(seg.name.capacity()).saturating_add(seg.content_old.len())
-                .saturating_add(seg.content_new.len()).saturating_add(2 * size_of::<[usize; 2]>());
+            n = n.saturating_add(seg.path.as_os_str().len()).saturating_add(seg.content_old.len())
+                .saturating_add(seg.content_new.len()).saturating_add(3 * size_of::<[usize; 2]>());
         }
         for img in &self.images { n = n.saturating_add(img.bytes.len() + 2 * size_of::<usize>()); }
         n
@@ -611,7 +628,7 @@ pub(crate) struct TextDiffInput {
 impl TextDiffInput {
     pub(super) fn retained_bytes(&self) -> usize {
         let workdir_bytes = match &self.new_side {
-            NewSide::Workdir(DiffBytes::Bytes(bytes)) => bytes.capacity(),
+            NewSide::Workdir(bytes) => bytes.retained_bytes(),
             _ => 0,
         };
         std::mem::size_of::<Self>() + self.rel.capacity() + workdir_bytes
@@ -716,6 +733,11 @@ impl FullDiffInput {
             NewSide::Workdir(data) => data,
         };
         let diff = build_text_diff(&input, &old, new)?;
+        let diff = if matches!(input.new_side, NewSide::Workdir(DiffBytes::Bytes(_))) {
+            diff.with_line_sources(DiffLineSources::Worktree)
+        } else {
+            diff
+        };
         // A missing object may become readable on the next refresh.
         let reusable = !(input.old_oid.is_some() && old.is_absent()
             || matches!(input.new_side, NewSide::Index(Some(_))) && new.is_absent());
@@ -743,7 +765,7 @@ fn build_text_diff(
         return super::log::build_readonly_diff(
             &String::from_utf8_lossy(old_bytes),
             &String::from_utf8_lossy(new_bytes),
-            &rel.to_string_lossy(),
+            rel,
             DiffMode::FullFile,
         );
     }
@@ -793,12 +815,12 @@ fn build_text_diff(
         rows.header(1, true);
         rows.view.push(placeholder_line(if old_absent { "(empty file added)" } else { "(empty file deleted)" }));
         rows.finish_hunk(forward_header.into_bytes(), reverse_header.into_bytes());
-        return Some(rows.into_file(&rel.to_string_lossy(), "", ""));
+        return Some(rows.into_file(rel, "", ""));
     }
 
     let mode = DiffMode::Editable { forward_header, reverse_header };
     let rows = DiffRows::build(old_bytes, new_bytes, mode, Instant::now() + DIFF_TIMEOUT)?;
-    Some(rows.into_file(&rel.to_string_lossy(), &String::from_utf8_lossy(old_bytes),
+    Some(rows.into_file(rel, &String::from_utf8_lossy(old_bytes),
         &String::from_utf8_lossy(new_bytes)))
 }
 
@@ -823,9 +845,9 @@ impl DiffRows {
         Self { view: vec![placeholder_line(message)], ..Default::default() }
     }
 
-    pub(super) fn into_file(self, path: &str, old: &str, new: &str) -> DiffLoadResult {
+    pub(super) fn into_file(self, path: &Path, old: &str, new: &str) -> DiffLoadResult {
         DiffLoadResult {
-            segments: vec![DiffSegment::new(path.to_owned(), old, new, 0, self.view.len())],
+            segments: vec![DiffSegment::new(path, old, new, 0, self.view.len())],
             view: self.view.into(),
             hunk_starts: self.hunk_starts.into(),
             hunks: self.hunks.into(),

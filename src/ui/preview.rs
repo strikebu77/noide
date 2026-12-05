@@ -1,4 +1,6 @@
 use std::fmt::Write;
+use std::path::Path;
+use std::sync::Arc;
 
 use ratatui::{
     layout::Rect,
@@ -8,12 +10,14 @@ use ratatui::{
 
 
 use crate::git::DiffLineKind;
+use crate::git::diff::DiffLineSources;
 use crate::git_mode::RowIdentity;
 use crate::ui::helpers::{
-    button_style, fill_bg, put_str, render_centered, render_line_wrapped, render_stream_row,
+    button_style, copy_button_style, fill_bg, put_str, render_centered, render_line_wrapped,
+    render_stream_row,
 };
 use crate::{
-    App, HunkButtonRect, PressedButton,
+    App, CopyRequest, HunkButtonRect, PressedButton, SelectionState,
     C_ACCENT, C_ACCENT_DARK, C_BTN_DISCARD_BG, C_BTN_DISCARD_FG,
     C_BTN_STAGE_BG, C_BTN_STAGE_FG, C_DIFF_ADD_BG, C_DIFF_ADD_EMPH_BG,
     C_DIFF_DEL_BG, C_DIFF_DEL_EMPH_BG, C_FG, C_FG_MUTED, C_GIT_ADD, C_GIT_DEL,
@@ -164,13 +168,19 @@ pub(crate) fn draw_preview(f: &mut Frame, preview_area: Rect, app: &mut App) {
     fill_bg(f, preview_area, Style::default().fg(C_FG));
     let is_diff = !app.preview.diff.view.is_empty();
     let has_preview = is_diff || !app.preview.content.is_empty();
+    let path = if !is_diff && (has_preview || app.preview.stream.is_some()) {
+        app.preview.main_source.as_deref().map(|path| Arc::from(app.relative_path(path)))
+    } else {
+        None
+    };
+    let source = path.as_ref().map(|path| LineSource { path, commit: None });
 
     if let Some(placeholder) = app.preview.placeholder {
         render_centered(f, preview_area, placeholder);
     } else if !is_diff && !app.git_mode.active && app.preview.image.is_some() {
         draw_pane_image(f, preview_area, app);
     } else if !is_diff && app.preview.stream.is_some() {
-        draw_stream_preview(f, preview_area, &mut app.preview, &mut app.sel.text);
+        draw_stream_preview(f, preview_area, &mut app.preview, &mut app.sel, source);
     } else if !has_preview && app.selected_entry().is_some() {
         render_centered(f, preview_area, "(no preview)");
     } else if has_preview {
@@ -182,13 +192,35 @@ pub(crate) fn draw_preview(f: &mut Frame, preview_area: Rect, app: &mut App) {
         if is_diff {
             draw_diff(f, inner, preview_area, app);
         } else {
-            draw_file_preview(f, inner, app);
+            draw_file_preview(f, inner, app, source);
         }
     }
 
     if let Some(selection) = app.sel.selection {
         app.sel.text.highlight(f.buffer_mut(), selection);
     }
+}
+
+#[derive(Clone, Copy)]
+struct LineSource<'a> {
+    path: &'a Arc<Path>,
+    commit: Option<git2::Oid>,
+}
+
+fn draw_line_number(
+    f: &mut Frame, area: Rect, number: usize, source: Option<LineSource<'_>>,
+    selection: &mut SelectionState, style: Style,
+) {
+    let text = number.to_string();
+    let width = (text.len() as u16).min(area.width);
+    let rect = Rect { x: area.right() - width, width, ..area };
+    let style = if let Some(source) = source {
+        let request = CopyRequest::Line { path: Arc::clone(source.path), number, commit: source.commit };
+        copy_button_style(selection, rect, request, style)
+    } else {
+        style
+    };
+    put_str(f, rect.x, rect.y, rect.right(), &text, style);
 }
 
 // ── Pane image (file view) ─────────────────────────────────────
@@ -470,17 +502,6 @@ fn draw_diff(f: &mut Frame, inner: Rect, preview_area: Rect, app: &mut App) {
             _ => {}
         }
 
-        // Render dual line numbers
-        let old_str = dl
-            .old_lineno
-            .map(|n| format!("{n:>old_w$}"))
-            .unwrap_or_else(|| " ".repeat(old_w));
-        let new_str = dl
-            .new_lineno
-            .map(|n| format!("{n:>new_w$}"))
-            .unwrap_or_else(|| " ".repeat(new_w));
-        let gutter = format!("{old_str} {new_str} ");
-
         // The file segment owning this row carries its per-line syntax spans.
         // A combined commit diff interleaves many files, each highlighted in its
         // own language; `None` on a row outside any segment (e.g. a binary
@@ -510,7 +531,26 @@ fn draw_diff(f: &mut Frame, inner: Rect, preview_area: Rect, app: &mut App) {
             ),
         };
         if skip == 0 {
-            put_str(f, inner.x, y, inner.right(), &gutter, gutter_style);
+            let (old_source, new_source) = seg.map_or((None, None), |seg| {
+                let path = &seg.path;
+                match seg.line_sources {
+                    DiffLineSources::None => (None, None),
+                    DiffLineSources::Worktree => (None, Some(LineSource { path, commit: None })),
+                    DiffLineSources::Commit { parent, commit } => (
+                        parent.map(|oid| LineSource { path, commit: Some(oid) }),
+                        Some(LineSource { path, commit: Some(commit) }),
+                    ),
+                }
+            });
+            fill_bg(f, Rect::new(inner.x, y, gutter_w, 1), gutter_style);
+            if let Some(number) = dl.old_lineno {
+                draw_line_number(f, Rect::new(inner.x, y, old_w as u16, 1), number,
+                    old_source, &mut app.sel, gutter_style);
+            }
+            if let Some(number) = dl.new_lineno {
+                draw_line_number(f, Rect::new(inner.x + old_w as u16 + 1, y, new_w as u16, 1),
+                    number, new_source, &mut app.sel, gutter_style);
+            }
         }
 
         // Syntax styles resolved lazily, span by span (SpanStyleCursor) —
@@ -691,14 +731,14 @@ fn draw_diff(f: &mut Frame, inner: Rect, preview_area: Rect, app: &mut App) {
 
 fn draw_stream_preview(
     f: &mut Frame, area: Rect, preview: &mut crate::preview::PreviewState,
-    rows: &mut crate::clipboard::SelectableText,
+    selection: &mut SelectionState, source: Option<LineSource<'_>>,
 ) {
     let stream = preview.stream.as_mut().unwrap();
     let gutter = stream.gutter();
     let gutter = if gutter <= area.width.saturating_sub(2) as usize { gutter } else { 0 };
     let content_x = (area.x + 1 + gutter as u16).min(area.right());
     let width = area.right() - content_x;
-    rows.content_x = content_x;
+    selection.text.content_x = content_x;
     preview.content_w = width as usize;
     stream.request_page(width as usize, area.height as usize);
 
@@ -713,19 +753,19 @@ fn draw_stream_preview(
         for (i, row) in stream.rows.iter().take(area.height as usize).enumerate() {
             let y = area.y + i as u16;
             if gutter > 0 && let Some(number) = row.line_number {
-                let text = format!("{number:>width$} ", width = gutter - 1);
-                put_str(f, area.x + 1, y, content_x, &text, number_style);
+                draw_line_number(f, Rect::new(area.x + 1, y, (gutter - 1) as u16, 1),
+                    number, source, selection, number_style);
             }
             let (end, ascii) = render_stream_row(f, &row.text, content_x, area.right(), y, text_style);
             if width > 0 {
                 let plain = ascii.then(|| &row.text[..usize::from(end - content_x)]);
-                rows.push(y, end, row.line_number.is_none(), plain);
+                selection.text.push(y, end, row.line_number.is_none(), plain);
             }
         }
     }
 }
 
-fn draw_file_preview(f: &mut Frame, inner: Rect, app: &mut App) {
+fn draw_file_preview(f: &mut Frame, inner: Rect, app: &mut App, source: Option<LineSource<'_>>) {
     let line_num_style = Style::default().fg(C_FG_MUTED);
     let preview_style = Style::default().fg(C_FG);
 
@@ -780,8 +820,8 @@ fn draw_file_preview(f: &mut Frame, inner: Rect, app: &mut App) {
         };
 
         if skip == 0 && show_line_nums && gutter_w > 0 {
-            let num = format!("{:>w$} ", line_idx + 1, w = (gutter_w - 1) as usize);
-            put_str(f, inner.x, y, inner.right(), &num, line_num_style);
+            draw_line_number(f, Rect::new(inner.x, y, gutter_w - 1, 1),
+                line_idx + 1, source, &mut app.sel, line_num_style);
         }
 
         let hits: &[(usize, usize)] = hit_ranges(&hit_map, line_idx + 1);

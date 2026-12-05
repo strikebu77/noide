@@ -449,7 +449,7 @@ fn measure_diff_navigation(move_sections: bool) {
             assert!(matches!(app.git_mode.current_row(),
                 Some(git_mode::GitRow::WorkingFile { staged: side, entry })
                     if *side == staged && entry.name == names[usize::from(down)]));
-            assert_eq!(app.preview.diff.segs[0].name, names[usize::from(down)]);
+            assert_eq!(app.preview.diff.segs[0].path.as_ref(), Path::new(names[usize::from(down)]));
             assert!(!app.preview.diff.hunk_starts.is_empty());
             if !move_sections { assert_eq!(app.preview.diff.hunk_starts.len(), 1_000); }
             assert!(app.preview.diff.hunks.is_empty());
@@ -1159,7 +1159,7 @@ fn narrow_preview_does_not_panic() {
 
 #[test]
 fn browser_copies_paths_from_a_repository_subdirectory() {
-    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 
     let repo = TestDir::git();
     let browser_root = repo.join("src");
@@ -1187,6 +1187,17 @@ fn browser_copies_paths_from_a_repository_subdirectory() {
     input::process_key(&mut app, absolute);
     assert!(matches!(app.sel.copy_requested.take(), Some(CopyRequest::Path(path))
         if path == browser_root.join(&file)));
+
+    let mut term = Terminal::new(ratatui::backend::TestBackend::new(100, 24)).unwrap();
+    let frame = term.draw(|f| draw(f, &mut app)).unwrap();
+    let (column, row) = (app.preview.rect.x + 1, app.preview.rect.y);
+    assert_eq!(frame.buffer[(column, row)].symbol(), "1");
+    assert!(frame.buffer[(column, row)].modifier.contains(Modifier::UNDERLINED));
+    for kind in [MouseEventKind::Down(MouseButton::Left), MouseEventKind::Up(MouseButton::Left)] {
+        input::process_mouse(&mut app, MouseEvent { kind, column, row, modifiers: KeyModifiers::NONE });
+    }
+    assert!(matches!(app.sel.copy_requested.take(), Some(CopyRequest::Line { path, number: 1, commit: None })
+        if *path == Path::new("src").join(&file)));
 }
 
 #[test]

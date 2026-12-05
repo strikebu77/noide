@@ -240,7 +240,7 @@ fn tracked_edit(
         return None;
     }
     let blob = repo.find_blob(entry.id).ok()?;
-    let super::super::DiffBytes::Bytes(bytes) =
+    let (super::super::DiffBytes::Bytes(bytes) | super::super::DiffBytes::Symlink(bytes)) =
         super::super::read_workdir_bytes(&repo.workdir()?.join(rel), false).ok()?
     else {
         return None;

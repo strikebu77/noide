@@ -186,7 +186,8 @@ pub(crate) struct HighlightSide {
 pub(crate) struct DiffSeg {
     pub(crate) view_start: usize,
     pub(crate) view_end: usize,
-    pub(crate) name: String,
+    pub(crate) path: Arc<Path>,
+    pub(crate) line_sources: git::diff::DiffLineSources,
     old: HighlightSide,
     new: HighlightSide,
     /// Survives freeing the source text after highlighting reaches EOF.
@@ -196,9 +197,10 @@ pub(crate) struct DiffSeg {
 
 impl DiffSeg {
     fn init_highlighters(&mut self) {
+        let name = self.path.to_string_lossy();
         let first = self.new.content.lines().next().or_else(|| self.old.content.lines().next());
-        self.old.state = init_hl_state(&self.name, first);
-        self.new.state = init_hl_state(&self.name, first);
+        self.old.state = init_hl_state(&name, first);
+        self.new.state = init_hl_state(&name, first);
         self.hl_inited = true;
     }
 
@@ -280,7 +282,8 @@ impl DiffState {
             .map(|s| DiffSeg {
                 view_start: s.view_start,
                 view_end: s.view_end,
-                name: s.name,
+                path: s.path,
+                line_sources: s.line_sources,
                 source_keys: s.source_keys,
                 old: HighlightSide { content: s.content_old, ..Default::default() },
                 new: HighlightSide { content: s.content_new, ..Default::default() },
@@ -441,14 +444,16 @@ pub(crate) struct SelectionState {
     pub(crate) copy_requested: Option<CopyRequest>,
     /// Button currently held down (for press visual effect).
     pub(crate) pressed_button: Option<PressedButton>,
-    /// Click targets rebuilt from the visible hashes on each draw.
-    pub(crate) commit_hash_buttons: Vec<CommitHashButton>,
+    /// Click targets rebuilt from the visible controls on each draw.
+    pub(crate) copy_buttons: Vec<CopyButton>,
 }
 
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub(crate) enum CopyRequest {
     Selection(Selection),
     Path(PathBuf),
     CommitHash(git2::Oid),
+    Line { path: Arc<Path>, number: usize, commit: Option<git2::Oid> },
 }
 
 impl SelectionState {
@@ -609,7 +614,7 @@ pub(crate) struct App {
     ignore_rules_dirty: bool,
 }
 
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, PartialEq, Debug)]
 pub(crate) enum PressedButton {
     Stage(usize),
     Discard(usize),
@@ -617,17 +622,17 @@ pub(crate) enum PressedButton {
     Sync,
     /// Expand/collapse toggle on the git-mode inner header.
     HeaderExpand,
-    CommitHash(CommitHashButton),
+    Copy(CopyButton),
     /// Branch name in the header — opens the branch picker.
     Branch,
     /// A row of the modal picker (index into `PickerState::filtered`).
     PickerRow(usize),
 }
 
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub(crate) struct CommitHashButton {
-    pub(crate) oid: git2::Oid,
+#[derive(Clone, PartialEq, Debug)]
+pub(crate) struct CopyButton {
     pub(crate) rect: Rect,
+    pub(crate) request: CopyRequest,
 }
 
 pub(crate) struct FooterNotice {
@@ -826,6 +831,12 @@ impl App {
     fn selected_path(&self) -> Option<(PathBuf, bool)> {
         let entry = self.selected_entry()?;
         Some((self.cwd.join(&entry.path), entry.is_dir))
+    }
+
+    fn relative_path<'a>(&self, path: &'a Path) -> &'a Path {
+        path.strip_prefix(self.git.repo_root.as_deref().unwrap_or(&self.cwd))
+            .or_else(|_| path.strip_prefix(&self.cwd))
+            .unwrap_or(path)
     }
 
     /// Visual rows: header + entries + bottom border, or 0 if empty.
@@ -2293,14 +2304,9 @@ impl App {
                 self.exit.open_path = Some((self.cwd.clone(), true));
             }
             Action::CopyPath { absolute } => {
-                if let Some(entry) = self.selected_entry() {
-                    let base = if absolute {
-                        self.cwd.as_path()
-                    } else {
-                        let root = self.git.repo_root.as_deref().unwrap_or(&self.cwd);
-                        self.cwd.strip_prefix(root).unwrap_or_else(|_| Path::new(""))
-                    };
-                    self.sel.copy_requested = Some(CopyRequest::Path(base.join(&entry.path)));
+                if let Some((path, _)) = self.selected_path() {
+                    let path = if absolute { path } else { self.relative_path(&path).to_owned() };
+                    self.sel.copy_requested = Some(CopyRequest::Path(path));
                 }
             }
             Action::StageHunk(_) | Action::UnstageHunk(_) | Action::DiscardHunk(_) => {
@@ -2738,7 +2744,7 @@ pub(crate) fn draw(f: &mut ratatui::Frame, app: &mut App) {
     // Coalesced rebuild: Up/Down only marked the preview stale; build it
     // exactly once per rendered frame.
     app.flush_nav_preview();
-    app.sel.commit_hash_buttons.clear();
+    app.sel.copy_buttons.clear();
     let area = f.area();
     if area.is_empty() {
         app.sel.invalidate_text();
@@ -7578,6 +7584,56 @@ mod tests {
     }
 
     #[test]
+    fn git_log_copies_each_diff_number_from_its_own_file_and_revision() {
+        let dir = TestDir::git();
+        fs::write(dir.join("a.txt"), "old first\n").unwrap();
+        fs::write(dir.join("b.txt"), "padding\nold second\nshared\n").unwrap();
+        git_run(&dir, &["add", "."]);
+        git_run(&dir, &["commit", "-qm", "base"]);
+        fs::write(dir.join("a.txt"), "new first\n").unwrap();
+        fs::write(dir.join("b.txt"), "new second\nshared\n").unwrap();
+        git_run(&dir, &["add", "."]);
+        git_run(&dir, &["commit", "-qm", "change two files"]);
+        let repo = git2::Repository::open(&dir).unwrap();
+        let head = repo.head().unwrap().peel_to_commit().unwrap();
+        let parent = head.parent_id(0).unwrap();
+
+        let mut app = dir.app_with_status();
+        git_mode_sync_load(&mut app);
+        let mut term = Terminal::new(ratatui::backend::TestBackend::new(100, 40)).unwrap();
+        for combined in [true, false] {
+            if !combined {
+                app.git_mode.toggle_selected();
+                git_mode_sync_file_load(&mut app);
+                let file = app.git_mode.rows.iter().position(|row| {
+                    matches!(row, git_mode::GitRow::File { entry, .. } if entry.path == Path::new("b.txt"))
+                }).unwrap();
+                app.git_mode.select_row(file);
+                app.git_mode_refresh_preview();
+            }
+            let snap = render_snapshot(&mut term, &mut app);
+            let row = snap.lines().position(|line| line.contains("shared")).unwrap() as u16;
+            let old = app.preview.rect.x + 1;
+            let new = old + 2;
+            let down = MouseEventKind::Down(MouseButton::Left);
+            let up = MouseEventKind::Up(MouseButton::Left);
+            input::process_mouse(&mut app, mouse_at(down, old, row));
+            input::process_mouse(&mut app, mouse_at(up, new, row));
+            assert!(app.sel.copy_requested.is_none());
+            for (column, number, commit) in [(old, 3, parent), (new, 2, head.id())] {
+                let cell = &term.backend().buffer()[(column, row)];
+                assert_eq!(cell.symbol(), number.to_string());
+                assert!(cell.modifier.contains(Modifier::UNDERLINED));
+                input::process_mouse(&mut app, mouse_at(down, column, row));
+                input::process_mouse(&mut app, mouse_at(up, column, row));
+                assert_eq!(app.sel.copy_requested.take(), Some(CopyRequest::Line {
+                    path: Arc::from(Path::new("b.txt")), number, commit: Some(commit),
+                }));
+            }
+        }
+    }
+
+    #[test]
     fn git_mode_loads_commits_and_selects_first() {
         let dir = TestDir::with_initial_commit();
         git_commit_file(&dir, "a.rs", "one\n");
@@ -8153,8 +8209,8 @@ mod tests {
         // One highlight segment per file, ordered and non-overlapping in the view.
         let segs = &app.preview.diff.segs;
         assert_eq!(segs.len(), 2, "combined diff should have one segment per file");
-        assert!(segs[0].name.ends_with("a.rs"), "first segment is a.rs, got {}", segs[0].name);
-        assert!(segs[1].name.ends_with("b.py"), "second segment is b.py, got {}", segs[1].name);
+        assert_eq!(segs[0].path.as_ref(), Path::new("a.rs"));
+        assert_eq!(segs[1].path.as_ref(), Path::new("b.py"));
         assert!(segs[0].view_end <= segs[1].view_start, "segments must not overlap");
         // Lazy: nothing is highlighted until a file scrolls on screen.
         assert!(!segs[0].hl_inited && !segs[1].hl_inited, "segments start un-highlighted");
@@ -8166,8 +8222,8 @@ mod tests {
 
         // Both files are now highlighted in their own language (new side populated).
         for s in &app.preview.diff.segs {
-            assert!(s.hl_inited, "segment {} must be inited after the pass", s.name);
-            assert!(!s.new.spans.is_empty(), "segment {} new side must be highlighted", s.name);
+            assert!(s.hl_inited, "segment {} must be inited after the pass", s.path.display());
+            assert!(!s.new.spans.is_empty(), "segment {} new side must be highlighted", s.path.display());
         }
 
         // A changed (Added) row maps back to the right file's highlighter.
