@@ -9,7 +9,6 @@ use std::{
 
 use crate::git::{run_git_switch, SyncMode, SyncResult};
 use crate::img::terminal::PickerProbe;
-use crate::ui::file_list_columns;
 use crate::watcher::{FsRefresh, Watchers};
 use crate::{
     advance_hl, draw, input, platform_opener, spawn_detached, App, CopyRequest, FooterMessage,
@@ -213,11 +212,6 @@ pub(crate) fn run(
         }
         if std::mem::take(&mut app.force_full_redraw) {
             copy_feedback = None;
-            let list_columns = terminal::window_size().ok().and_then(file_list_columns);
-            if list_columns != app.file_list_columns {
-                app.file_list_columns = list_columns;
-                app.sel.invalidate_text();
-            }
             term.swap_buffers();
             term.swap_buffers();
         }
@@ -649,13 +643,9 @@ pub(crate) fn run(
                 // change enters the same trailing-edge debounce as the
                 // Resize event — no repaint per probed step.
                 if poll_timeout >= Duration::from_millis(50) {
-                    let (size, list_columns) = match terminal::window_size() {
-                        Ok(window) => ((window.columns, window.rows), file_list_columns(window)),
-                        Err(_) => (terminal::size()?, None),
-                    };
-                    if size != last_size || list_columns != app.file_list_columns {
+                    let size = terminal::size()?;
+                    if size != last_size {
                         last_size = size;
-                        app.file_list_columns = list_columns;
                         app.sel.invalidate_text();
                         resize_debounce.observed();
                     }

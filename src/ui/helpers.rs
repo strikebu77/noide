@@ -61,25 +61,13 @@ pub(crate) struct PaneLayout {
     pub stacked: bool,
 }
 
-/// Round 320 pixels to the nearest whole terminal cell.
-pub(crate) fn file_list_columns(window: crossterm::terminal::WindowSize) -> Option<u16> {
-    if window.columns == 0 || window.width < window.columns {
-        return None;
-    }
-    let pixels = u32::from(window.width);
-    let columns = (320 * u32::from(window.columns) + pixels / 2) / pixels;
-    Some(columns.max(1) as u16)
-}
-
-/// Below 90 columns, or when the fixed-width list leaves no room for a
-/// separator and preview, show up to eight list rows above the preview.
-pub(crate) fn split_list_preview(content: Rect, list_columns: Option<u16>) -> PaneLayout {
-    let list_columns = list_columns.unwrap_or(36);
-    let stacked = content.width < 90 || content.width.saturating_sub(list_columns) < 2;
+/// Below 90 columns, show up to eight list rows above the preview.
+pub(crate) fn split_list_preview(content: Rect) -> PaneLayout {
+    let stacked = content.width < 90;
     let (direction, list_constraint) = if stacked {
         (Direction::Vertical, Constraint::Length((content.height / 2).min(8)))
     } else {
-        (Direction::Horizontal, Constraint::Length(list_columns))
+        (Direction::Horizontal, Constraint::Length(36))
     };
     let parts = Layout::default()
         .direction(direction)
@@ -1163,30 +1151,25 @@ mod tests {
     }
 
     #[test]
-    fn browser_list_uses_pixel_width_or_fixed_column_fallback() {
-        use crossterm::terminal::WindowSize;
-
-        for (columns, width, expected) in
-            [(120, 1200, 32), (200, 2000, 32), (120, 1140, 34), (120, 0, 36)]
-        {
-            let window = WindowSize { rows: 30, columns, width, height: 600 };
-            let panes = split_list_preview(Rect::new(0, 2, columns, 26), file_list_columns(window));
+    fn browser_list_uses_fixed_column_width() {
+        for width in [90, 120, 200] {
+            let panes = split_list_preview(Rect::new(0, 2, width, 26));
 
             assert!(!panes.stacked);
-            assert_eq!(panes.list.width, expected);
-            assert_eq!(panes.preview.x, expected + 1);
-            assert_eq!(panes.preview.width, columns - expected - 1);
+            assert_eq!(panes.list.width, 36);
+            assert_eq!(panes.preview.x, 37);
+            assert_eq!(panes.preview.width, width - 37);
         }
     }
 
     #[test]
-    fn browser_list_stacks_when_horizontal_space_runs_out() {
-        for (width, list_columns) in [(89, 32), (90, 89)] {
-            let panes = split_list_preview(Rect::new(0, 2, width, 26), Some(list_columns));
+    fn browser_list_stacks_below_ninety_columns() {
+        for (width, height, list_height) in [(89, 26, 8), (60, 12, 6)] {
+            let panes = split_list_preview(Rect::new(0, 2, width, height));
 
             assert!(panes.stacked);
-            assert_eq!(panes.list, Rect::new(0, 2, width, 8));
-            assert_eq!(panes.preview, Rect::new(0, 11, width, 17));
+            assert_eq!(panes.list, Rect::new(0, 2, width, list_height));
+            assert_eq!(panes.preview, Rect::new(0, 3 + list_height, width, height - list_height - 1));
         }
     }
 

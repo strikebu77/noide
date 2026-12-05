@@ -561,8 +561,6 @@ pub(crate) struct App {
     preview_cache: PreviewCache,
     diff_cache: git::cache::DiffCache,
     pub(crate) git: GitState,
-    /// Browser list width derived from terminal pixel dimensions, when available.
-    pub(crate) file_list_columns: Option<u16>,
     /// File list area (for mouse click-to-select).
     pub(crate) list_rect: Rect,
     /// Screen rects for hunk stage/discard buttons (rebuilt on each draw).
@@ -2784,7 +2782,7 @@ pub(crate) fn draw(f: &mut ratatui::Frame, app: &mut App) {
     ui::header::draw_header(f, header, app);
 
     // ── Content area ───────────────────────────────────────────
-    let panes = split_list_preview(content, app.file_list_columns);
+    let panes = split_list_preview(content);
 
     app.preview.rect = panes.preview;
     app.list_rect = panes.list;
