@@ -7487,7 +7487,12 @@ mod tests {
         let hash_column = 8;
         let title_column = 15;
 
+        let hash_modifiers = term.backend().buffer()[(hash_column, row)].modifier;
+        assert!(!hash_modifiers.intersects(Modifier::UNDERLINED | Modifier::REVERSED));
         input::process_mouse(&mut app, mouse_at(down, hash_column, row));
+        term.draw(|f| draw(f, &mut app)).unwrap();
+        assert_eq!(term.backend().buffer()[(hash_column, row)].modifier,
+            hash_modifiers | Modifier::REVERSED);
         input::process_mouse(&mut app, mouse_at(up, title_column, row));
         assert!(app.sel.copy_requested.is_none());
         assert!(app.search.active);
@@ -7628,7 +7633,7 @@ mod tests {
             for (column, number, commit) in [(old, 3, parent), (new, 2, head.id())] {
                 let cell = &term.backend().buffer()[(column, row)];
                 assert_eq!(cell.symbol(), number.to_string());
-                assert!(cell.modifier.contains(Modifier::UNDERLINED));
+                assert!(!cell.modifier.contains(Modifier::UNDERLINED));
                 input::process_mouse(&mut app, mouse_at(down, column, row));
                 input::process_mouse(&mut app, mouse_at(up, column, row));
                 assert_eq!(app.sel.copy_requested.take(), Some(CopyRequest::Line {

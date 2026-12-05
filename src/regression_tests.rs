@@ -1192,7 +1192,7 @@ fn browser_copies_paths_from_a_repository_subdirectory() {
     let frame = term.draw(|f| draw(f, &mut app)).unwrap();
     let (column, row) = (app.preview.rect.x + 1, app.preview.rect.y);
     assert_eq!(frame.buffer[(column, row)].symbol(), "1");
-    assert!(frame.buffer[(column, row)].modifier.contains(Modifier::UNDERLINED));
+    assert!(!frame.buffer[(column, row)].modifier.contains(Modifier::UNDERLINED));
     for kind in [MouseEventKind::Down(MouseButton::Left), MouseEventKind::Up(MouseButton::Left)] {
         input::process_mouse(&mut app, MouseEvent { kind, column, row, modifiers: KeyModifiers::NONE });
     }

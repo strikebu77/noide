@@ -603,7 +603,6 @@ pub(super) fn copy_button_style(
     let pressed = matches!(selection.pressed_button.as_ref(),
         Some(PressedButton::Copy(active)) if active == &button);
     selection.copy_buttons.push(button);
-    let style = style.add_modifier(Modifier::UNDERLINED);
     if pressed {
         style.add_modifier(Modifier::REVERSED)
     } else {
@@ -1144,7 +1143,7 @@ mod tests {
         let mut prior = term.draw(|frame| {
             put_str(frame, 0, 0, 40, "preview", Style::default());
             put_str(frame, 1, 2, 40, "12", Style::default()
-                .add_modifier(Modifier::UNDERLINED | Modifier::REVERSED));
+                .add_modifier(Modifier::BOLD | Modifier::REVERSED));
             put_str(frame, 30, 7, 40, "old hint", Style::default());
         }).unwrap().buffer.clone();
         let notice = FooterNotice {
@@ -1158,7 +1157,7 @@ mod tests {
         let cells = frame.buffer;
         assert_eq!(cells[(0, 0)].symbol(), "p");
         assert_eq!(cells[(1, 2)].symbol(), "1");
-        assert_eq!(cells[(1, 2)].modifier, Modifier::UNDERLINED);
+        assert_eq!(cells[(1, 2)].modifier, Modifier::BOLD);
         assert_eq!(cells[(1, 7)].symbol(), "✓");
         assert_eq!(cells[(30, 7)].symbol(), " ");
     }

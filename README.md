@@ -43,9 +43,9 @@ Press `F` from any screen to search file names, directory names, and file conten
 
 In a changed file, use `n` and `N` to jump to the next or previous diff hunk. Press `s` to stage the hunk, `u` to unstage a staged hunk, or `Space` to stage or unstage the whole file. Press `d` to switch between the diff and the file.
 
-You can also click folders to expand them, scroll either pane with the mouse wheel, and drag across file or diff text in the browser or Git log to select it for copying with `Ctrl+C`. Click an underlined commit hash in the log, commit details or search to copy the full hash. The footer briefly shows `✓ Copied <short hash>`. See the [full key bindings](AGENTS.md#key-bindings).
+You can also click folders to expand them, scroll either pane with the mouse wheel, and drag across file or diff text in the browser or Git log to select it for copying with `Ctrl+C`. Click a commit hash in the log, commit details or search to copy the full hash. The footer briefly shows `✓ Copied <short hash>`. See the [full key bindings](AGENTS.md#key-bindings).
 
-Click an underlined line number to copy `path:line` from a file preview or the worktree side of an unstaged diff. In a commit diff, either numbered side copies `SHA:path:line` for that version. Paths use the same base as `y`.
+Click a line number to copy `path:line` from a file preview or the worktree side of an unstaged diff. In a commit diff, either numbered side copies `SHA:path:line` for that version. Paths use the same base as `y`.
 
 ## Quit to the current directory
 
