@@ -26,6 +26,8 @@ If you share `CARGO_TARGET_DIR` across checkouts, unset it for this command so C
 
 Run `noide` in the directory you want to explore. The preview follows your selection. Text files get syntax highlighting, large files stream as you scroll, and images use terminal graphics when available.
 
+Shortcuts use the same physical keys in QWERTY and standard Russian ЙЦУКЕН. For example, `П` opens the Git log, `н` copies the relative path, and `А` opens search. Inside search, `А` is query text.
+
 | In the browser | Action |
 | --- | --- |
 | `↑` / `↓` | Select a file or directory |

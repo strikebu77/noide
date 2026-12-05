@@ -190,7 +190,24 @@ fn button_at(app: &App, pos: Position) -> Option<PressedButton> {
     }
 }
 
-fn process_dialog_key(app: &mut App, key: event::KeyEvent) -> bool {
+fn shortcut_code(key: event::KeyEvent) -> KeyCode {
+    let KeyCode::Char(ch @ ('а'..='я' | 'А'..='Я')) = key.code else {
+        return key.code;
+    };
+    let lower = ch.to_lowercase().next().unwrap_or(ch);
+    // Letter keys in physical row order on standard ЙЦУКЕН and US QWERTY.
+    let Some(latin) = "йцукенгшщзфывапролдячсмить"
+        .chars()
+        .zip("qwertyuiopasdfghjklzxcvbnm".chars())
+        .find_map(|(russian, latin)| (russian == lower).then_some(latin))
+    else {
+        return key.code;
+    };
+    let shifted = ch.is_uppercase() || key.modifiers == event::KeyModifiers::SHIFT;
+    KeyCode::Char(if shifted { latin.to_ascii_uppercase() } else { latin })
+}
+
+fn process_dialog_key(app: &mut App, code: KeyCode) -> bool {
     // Handle error dialog — any key dismisses
     if app.dialog.error.take().is_some() {
         return true;
@@ -200,7 +217,7 @@ fn process_dialog_key(app: &mut App, key: event::KeyEvent) -> bool {
     // (TUI-suspended) retry so git/ssh can prompt for credentials; anything
     // else cancels. The retry itself runs in `event::run`.
     if let Some((request, _)) = app.dialog.confirm_auth.take() {
-        if key.code == KeyCode::Enter {
+        if code == KeyCode::Enter {
             app.exit.auth_retry = Some(request);
         }
         return true;
@@ -208,7 +225,7 @@ fn process_dialog_key(app: &mut App, key: event::KeyEvent) -> bool {
 
     // Handle confirmation dialogs — y confirms, anything else cancels
     if let Some((repo, enable)) = app.dialog.confirm_auto_fetch.take() {
-        if key.code == KeyCode::Char('y')
+        if code == KeyCode::Char('y')
             && let Some(settings) = &app.sync.auto_fetch_settings
             && let Err(err) = repo.set_enabled(settings, enable)
         {
@@ -217,13 +234,13 @@ fn process_dialog_key(app: &mut App, key: event::KeyEvent) -> bool {
         return true;
     }
     if let Some((rel_path, is_staged)) = app.dialog.confirm_discard.take() {
-        if key.code == KeyCode::Char('y') {
+        if code == KeyCode::Char('y') {
             git::ops::discard_file(app, &rel_path, is_staged);
         }
         return true;
     }
     if let Some(discard) = app.dialog.confirm_discard_hunk.take() {
-        if key.code == KeyCode::Char('y') {
+        if code == KeyCode::Char('y') {
             app.refresh_diff_if_changed();
             if app.selected_path().is_some_and(|(path, is_dir)| !is_dir && path == discard.path)
                 && app.in_staged_section() == discard.staged
@@ -238,7 +255,7 @@ fn process_dialog_key(app: &mut App, key: event::KeyEvent) -> bool {
         return true;
     }
     if let Some(target) = app.dialog.confirm_delete.take() {
-        if key.code == KeyCode::Char('y') {
+        if code == KeyCode::Char('y') {
             git::ops::delete_entry(app, &target);
         }
         return true;
@@ -254,9 +271,10 @@ pub fn process_key(app: &mut App, key: event::KeyEvent) -> bool {
         app.sel.pressed_button = None;
     }
 
+    let code = shortcut_code(key);
     // Let a dialog dismiss or cancel before opening search with the same key.
-    let open_search = !app.search.active && key.code == KeyCode::Char('F');
-    let handled_dialog = process_dialog_key(app, key);
+    let open_search = !app.search.active && code == KeyCode::Char('F');
+    let handled_dialog = process_dialog_key(app, code);
     if open_search {
         app.sel.invalidate_text();
         app.sel.pressed_button = None;
@@ -273,7 +291,7 @@ pub fn process_key(app: &mut App, key: event::KeyEvent) -> bool {
     // incremental cell-diff. Handled before mode routing so it works in the
     // file view, search overlay, and git mode alike.
     if key.modifiers.contains(event::KeyModifiers::CONTROL)
-        && key.code == KeyCode::Char('l')
+        && matches!(code, KeyCode::Char('l' | 'L'))
     {
         app.force_full_redraw = true;
         // Repaint can't restore a kitty image the terminal evicted (its
@@ -289,6 +307,7 @@ pub fn process_key(app: &mut App, key: event::KeyEvent) -> bool {
         return process_picker_key(app, key);
     }
 
+    let key = event::KeyEvent { code, ..key };
     if matches!(key.code, KeyCode::Char('c' | 'C'))
         && key.modifiers.contains(event::KeyModifiers::CONTROL)
     {
@@ -385,8 +404,9 @@ pub fn process_key(app: &mut App, key: event::KeyEvent) -> bool {
 /// Edit a UTF-8 query at its byte cursor. Only text changes trigger a search or refilter.
 pub(crate) fn edit_query(query: &mut String, cursor: &mut usize, key: event::KeyEvent) -> bool {
     let ctrl = key.modifiers.contains(event::KeyModifiers::CONTROL);
+    let code = if ctrl { shortcut_code(key) } else { key.code };
     let at = *cursor;
-    match key.code {
+    match code {
         KeyCode::Home => *cursor = 0,
         KeyCode::End => *cursor = query.len(),
         KeyCode::Left => *cursor = query.floor_char_boundary(at.saturating_sub(1)),
@@ -400,7 +420,7 @@ pub(crate) fn edit_query(query: &mut String, cursor: &mut usize, key: event::Key
             query.remove(at);
             return true;
         }
-        KeyCode::Char('u') if ctrl => {
+        KeyCode::Char('u' | 'U') if ctrl => {
             query.clear();
             *cursor = 0;
             return true;

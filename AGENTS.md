@@ -21,11 +21,12 @@
 - **Explore history.** The Git log opens at the latest commit. You can browse the first rows while the rest of the 500-commit page loads in topological order. Each commit fits on one line with its hash and title on the left and its relative time and author on the right. Staged and unstaged rows refresh across the whole worktree, including when you open the log from a subdirectory. Combined diffs use the latest complete file list. An open unstaged file or small combined diff follows saves during a status scan. Expand a row to browse its files. Select a commit for a combined hunk view or a file for its full read-only diff. In the combined commit view, `Hunk 3/3 (6/11)` shows the hunk's position in its file and across the view.
 - **Switch and sync.** The header shows the branch, repository operation, stashes, and upstream counts when applicable. It updates when you initialize Git in the open directory or when shared refs change in a linked worktree. Click the branch to switch or the sync button to pull then push. Auto-fetch requires opt-in per worktree.
 - **Search.** Open search with `F` from any screen, including the Git log, its diffs, and the branch picker. Search uses the current browser root for file and directory names and file contents. It also streams matching commit titles as history loads and reuses the loaded titles when the query changes. Commit matches are highlighted in the same one-line layout as the log. Click a commit title to open its diff in the Git log, including commits older than the first page. Press `Esc` to return to the previous view. Opening a file, folder or line result reveals it in the browser and keeps the query and its highlights within the search root. Reopen search to resume at the same result while the result list is current. Changing the browser root keeps the query and searches the new directory on reopening.
+- **Use keyboard shortcuts.** Standard Russian ЙЦУКЕН uses the same physical shortcut keys as QWERTY, including dialog confirmations. Search and branch filtering accept Cyrillic text.
 - **Use the mouse.** Click a folder or the body of a commit row to expand it. Click a commit hash in the log, commit details or search to copy the full hash via OSC 52. Click a line number in a text preview or on the worktree side of an unstaged diff to copy `path:line`. Either numbered side of a commit diff copies `SHA:path:line` with the full SHA of the side shown. Numbers refer to source lines, including in wrapped previews. The footer confirms these copies for two seconds. The wheel moves the browser or log selection over the list and scrolls the preview over the pane. Drag across file previews or diffs in the browser or Git log. Copy with `Ctrl+C`. Copy joins soft-wrapped rows, preserves blank lines and spaces, and copies tabs as displayed spaces.
 
 ## Key bindings
 
-Uppercase letters mean Shift plus the letter. Shortcuts depend on the active view.
+Uppercase letters mean Shift plus the letter. Shortcuts depend on the active view. On standard Russian ЙЦУКЕН, use the same physical keys, for example `G` → `П`, `y` → `н`, and `Ctrl+U` → `Ctrl+Г`. The terminal must forward the control shortcut for noide to receive it.
 
 | View | Keys | Action |
 | --- | --- | --- |
@@ -38,7 +39,7 @@ Uppercase letters mean Shift plus the letter. Shortcuts depend on the active vie
 | Browser or log preview | Click line number | Copy `path:line` for a worktree line or `SHA:path:line` for the clicked side of a commit diff |
 | Git log or search | Click commit hash | Copy the full commit hash via OSC 52 and briefly show a confirmation in the footer |
 | Browser, log, search or branch picker | `Ctrl+L` | Force a redraw and reread the terminal size in rows and columns |
-| Any screen | `F` | Dismiss any open dialog and open search. In search, type an uppercase F in the query |
+| Any screen | `F` / `А` on ЙЦУКЕН | Dismiss any open dialog and open search, including from the branch picker. In search, type the corresponding uppercase letter in the query |
 | Browser | `G` | Browse the worktree’s Git log as it loads, starting at the latest commit |
 | Browser or log | `b`, `f` | Open the branch picker or confirm toggling auto-fetch for this worktree |
 | Browser or log | `Shift+↑` / `Shift+↓`, `n` / `N` | Scroll the preview by line, or jump to the next / previous diff hunk. In a combined commit diff, hunk jumps span files |

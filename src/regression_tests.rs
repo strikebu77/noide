@@ -25,9 +25,74 @@ fn auto_fetch_requires_confirmation_for_each_repository() {
     assert!(app.sel.copy_requested.is_none());
     assert!(AutoFetchRepo::approved(&first.0, &settings).is_some(), "{:?}", app.dialog.error);
     assert!(AutoFetchRepo::approved(&second.0, &settings).is_none());
-    key(&mut app, KeyCode::Char('f'));
-    key(&mut app, KeyCode::Char('y'));
+    key(&mut app, KeyCode::Char('а'));
+    key(&mut app, KeyCode::Char('н'));
     assert!(AutoFetchRepo::approved(&first.0, &settings).is_none());
+}
+
+#[test]
+fn russian_shortcuts_in_the_browser_and_log() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers as Mods};
+
+    let repo = TestDir::with_initial_commit();
+    let file = Path::new("file.txt");
+    fs::write(repo.join(file), "text\n").unwrap();
+    let mut app = repo.app_with_status();
+    app.state.select(app.find_unified_index(file, false));
+    let press = |app: &mut App, ch, modifiers| {
+        input::process_key(app, KeyEvent::new(KeyCode::Char(ch), modifiers))
+    };
+
+    press(&mut app, 'н', Mods::NONE);
+    assert!(matches!(app.sel.copy_requested.take(), Some(CopyRequest::Path(path)) if path == file));
+    press(&mut app, 'Н', Mods::SHIFT);
+    assert!(matches!(app.sel.copy_requested.take(), Some(CopyRequest::Path(path)) if path == repo.join(file)));
+
+    press(&mut app, 'п', Mods::SHIFT);
+    assert!(app.git_mode.active);
+    let selection = Selection { anchor: (2, 1), end: (3, 1) };
+    app.sel.selection = Some(selection);
+    press(&mut app, 'с', Mods::CONTROL);
+    assert!(matches!(app.sel.copy_requested.take(), Some(CopyRequest::Selection(s)) if s == selection));
+    assert!(!press(&mut app, 'й', Mods::NONE));
+    assert!(!app.git_mode.active);
+    assert!(press(&mut app, 'й', Mods::NONE));
+}
+
+#[test]
+fn russian_shortcuts_preserve_search_and_picker_text() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers as Mods};
+
+    let repo = TestDir::with_initial_commit();
+    let mut app = repo.app_with_status();
+    let press = |app: &mut App, ch, modifiers| {
+        input::process_key(app, KeyEvent::new(KeyCode::Char(ch), modifiers));
+    };
+
+    press(&mut app, 'и', Mods::NONE);
+    assert!(app.picker.open);
+    press(&mut app, 'а', Mods::NONE);
+    press(&mut app, 'Я', Mods::SHIFT);
+    assert_eq!(app.picker.query, "аЯ");
+
+    press(&mut app, 'А', Mods::SHIFT);
+    assert!(app.search.active);
+    press(&mut app, 'А', Mods::SHIFT);
+    press(&mut app, 'г', Mods::NONE);
+    assert_eq!(app.search.query, "Аг");
+    app.force_full_redraw = false;
+    press(&mut app, 'д', Mods::CONTROL);
+    assert!(app.force_full_redraw);
+    press(&mut app, 'г', Mods::CONTROL);
+    assert!(app.search.query.is_empty());
+    assert_eq!(app.search.cursor, 0);
+
+    input::process_key(&mut app, KeyCode::Esc.into());
+    assert!(app.picker.open);
+    assert_eq!(app.picker.query, "аЯ");
+    press(&mut app, 'г', Mods::CONTROL);
+    assert!(app.picker.query.is_empty());
+    assert_eq!(app.picker.cursor, 0);
 }
 
 fn entry(name: &str) -> Entry {
