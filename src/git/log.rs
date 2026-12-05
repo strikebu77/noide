@@ -11,6 +11,8 @@ use crate::git::diff::{
 };
 use crate::git::{DiffBytes, GitFileStatus};
 
+pub(crate) const SHORT_COMMIT_HASH_LEN: usize = 7;
+
 #[derive(Clone)]
 pub struct Commit {
     pub oid: Oid,
@@ -72,7 +74,7 @@ impl Commit {
         let sig = c.author();
         Self {
             oid,
-            short: oid.to_string()[..7].to_owned(),
+            short: oid.to_string()[..SHORT_COMMIT_HASH_LEN].to_owned(),
             subject: c.summary().ok().flatten().unwrap_or("").to_owned(),
             body: c.body().ok().flatten().unwrap_or("").to_owned(),
             author: sig.name().unwrap_or("").to_owned(),

@@ -8,7 +8,8 @@ use ratatui::{
 
 use crate::git_mode::{GitRow, WorkingNode};
 use crate::ui::helpers::{
-    button_style, fill_bg, format_breadcrumbs, put_str, render_centered, render_hline, CommitRow,
+    button_style, commit_hash_style, fill_bg, format_breadcrumbs, put_str, render_centered,
+    render_hline, CommitRow,
 };
 use crate::{
     App, PressedButton, C_ACCENT, C_ACCENT_DARK, C_FG, C_FG_DIM, C_FG_MUTED, C_GIT_ADD,
@@ -18,6 +19,36 @@ use crate::{
 /// Wrapped message rows shown in the collapsed state. Anything longer gets
 /// hidden behind the [ Show more ] toggle so the diff stays legible.
 const COLLAPSED_MSG_ROWS: usize = 3;
+
+pub(crate) struct CommitMessageLayout {
+    oid: git2::Oid,
+    width: u16,
+    height: u16,
+    total_rows: usize,
+    lines: Vec<String>,
+}
+
+impl CommitMessageLayout {
+    fn new(commit: &crate::git::Commit, pane: Rect) -> Self {
+        let subject = commit.subject.trim_end().split('\n');
+        let body = commit.body.trim_end();
+        let body = (!body.is_empty()).then(|| std::iter::once("").chain(body.split('\n')));
+        let (total_rows, lines) = wrap_message(
+            subject.chain(body.into_iter().flatten()),
+            pane.width.saturating_sub(2) as usize,
+            pane.height.saturating_sub(1) as usize,
+        );
+        Self { oid: commit.oid, width: pane.width, height: pane.height, total_rows, lines }
+    }
+
+    fn collapsible(&self) -> bool {
+        self.total_rows > COLLAPSED_MSG_ROWS
+    }
+
+    fn message_rows(&self, expanded: bool) -> usize {
+        if expanded { self.total_rows } else { self.total_rows.min(COLLAPSED_MSG_ROWS) }
+    }
+}
 
 /// Full-screen git mode: commit list on top, diff preview below at every width.
 /// Replaces the normal header/list/preview the way the search overlay does.
@@ -46,14 +77,23 @@ pub(crate) fn draw_git_mode(f: &mut Frame, area: Rect, app: &mut App) {
     // wrapped commit message needs; long messages collapse behind a
     // clickable toggle so the diff is never crushed.
     app.git_mode.header_button_rect = None;
-    let reserved = match current_commit(app) {
-        Some(c) => {
-            let ci = app.git_mode.header_commit_index().unwrap();
-            let expanded = app.git_mode.is_header_expanded(ci);
-            commit_header_height(c, preview_full.width, expanded)
-                .min(preview_full.height)
+    let (reserved, message_toggle) = if let Some(ci) = app.git_mode.header_commit_index()
+        && let Some(commit) = app.git_mode.commits.get(ci)
+    {
+        let expanded = app.git_mode.is_header_expanded(ci);
+        let cache = &mut app.git_mode.message_layout;
+        if cache.as_ref().is_some_and(|layout| {
+            layout.oid != commit.oid || layout.width != preview_full.width
+                || layout.height != preview_full.height
+        }) {
+            *cache = None;
         }
-        None => 0,
+        let layout = cache.get_or_insert_with(|| CommitMessageLayout::new(commit, preview_full));
+        let collapsible = layout.collapsible();
+        let rows = 1 + layout.message_rows(expanded) + usize::from(collapsible);
+        (rows.min(preview_full.height as usize) as u16, collapsible.then_some(expanded))
+    } else {
+        (0, None)
     };
     let header_area = Rect { height: reserved, ..preview_full };
     let preview_rect = Rect {
@@ -73,58 +113,7 @@ pub(crate) fn draw_git_mode(f: &mut Frame, area: Rect, app: &mut App) {
     }
     crate::ui::preview::draw_preview(f, preview_rect, app);
 
-    draw_footer(f, footer, app);
-}
-
-/// Resolve the commit whose details the inner header should show — the
-/// selected row when it's a commit, or the parent commit when it's a file.
-fn current_commit(app: &App) -> Option<&crate::git::Commit> {
-    let row = app.git_mode.current_row()?;
-    let ci = match row {
-        GitRow::Commit { ci } | GitRow::File { ci, .. } => *ci,
-        // Working nodes have no commit identity, so they get no inner header
-        // (the list row already carries the summary); the diff fills the pane.
-        GitRow::Working { .. } | GitRow::WorkingFile { .. } => return None,
-    };
-    app.git_mode.commits.get(ci)
-}
-
-/// How many rows the inner header needs for this commit at the given pane
-/// width — one identity row + wrapped message rows, plus one button row
-/// when the message is long enough to collapse.
-///
-/// When the wrapped message is at most `COLLAPSED_MSG_ROWS` rows long the
-/// header is static: identity + all rows. Otherwise a [ Show more / less ]
-/// button row is added, and the message block is clamped to
-/// `COLLAPSED_MSG_ROWS` unless `expanded` is true.
-fn commit_header_height(c: &crate::git::Commit, pane_width: u16, expanded: bool) -> u16 {
-    let wrap_w = wrap_width(pane_width);
-    if wrap_w == 0 {
-        return 1;
-    }
-    let msg = commit_header_message(c);
-    let msg_rows = wrap_text(&msg, wrap_w).len().max(1);
-    if msg_rows <= COLLAPSED_MSG_ROWS {
-        return 1 + msg_rows as u16;
-    }
-    let visible = if expanded { msg_rows } else { COLLAPSED_MSG_ROWS };
-    1 + visible as u16 + 1 // identity + visible rows + button row
-}
-
-fn wrap_width(pane_width: u16) -> usize {
-    // 1-col left pad + 1-col right pad mirrors the footer's breathing room.
-    (pane_width as usize).saturating_sub(2)
-}
-
-fn commit_header_message(c: &crate::git::Commit) -> String {
-    let subject = c.subject.trim_end().to_owned();
-    let body = c.body.trim_end();
-    if body.is_empty() {
-        subject
-    } else {
-        // Git convention: subject, blank line, then body.
-        format!("{subject}\n\n{body}")
-    }
+    draw_footer(f, footer, app, message_toggle);
 }
 
 /// Render the inner header strip: identity row + wrapped commit message,
@@ -140,9 +129,8 @@ fn draw_commit_inner_header(f: &mut Frame, area: Rect, app: &mut App) {
     let Some(ci) = app.git_mode.header_commit_index() else {
         return;
     };
-    let c = match app.git_mode.commits.get(ci) {
-        Some(c) => c.clone(),
-        None => return,
+    let (Some(c), Some(layout)) = (app.git_mode.commits.get(ci), &app.git_mode.message_layout) else {
+        return;
     };
 
     let bg = C_ACCENT_DARK;
@@ -159,7 +147,9 @@ fn draw_commit_inner_header(f: &mut Frame, area: Rect, app: &mut App) {
     let y0 = area.y;
     let r = area.right();
     let mut x = area.x + 1;
-    x = put_str(f, x, y0, r, &c.short, bold);
+    let hash_area = Rect::new(x, y0, r.saturating_sub(x), 1);
+    let hash_style = commit_hash_style(&mut app.sel, hash_area, c.oid, &c.short, bold);
+    x = put_str(f, x, y0, r, &c.short, hash_style);
     x = put_str(f, x, y0, r, " \u{00b7} ", dim);
     x = put_str(f, x, y0, r, &c.relative, dim);
     x = put_str(f, x, y0, r, " \u{00b7} ", dim);
@@ -173,39 +163,21 @@ fn draw_commit_inner_header(f: &mut Frame, area: Rect, app: &mut App) {
     // Rows 1..: wrapped commit message. When long, collapsed to
     // COLLAPSED_MSG_ROWS with a [ Show more ] toggle; expanded state shows
     // everything followed by [ Show less ].
-    let wrap_w = wrap_width(area.width);
-    if area.height < 2 || wrap_w == 0 {
-        return;
-    }
-    let msg_lines = wrap_text(&commit_header_message(&c), wrap_w);
-    let total = msg_lines.len();
-    let collapsible = total > COLLAPSED_MSG_ROWS;
     let expanded = app.git_mode.is_header_expanded(ci);
-    let visible = if !collapsible || expanded {
-        total
-    } else {
-        COLLAPSED_MSG_ROWS
-    };
-
-    for (i, line) in msg_lines.iter().take(visible).enumerate() {
+    let visible = layout.message_rows(expanded);
+    for (i, line) in layout.lines.iter().take(visible).enumerate() {
         let y = area.y + 1 + i as u16;
-        if y >= area.y + area.height {
-            break;
-        }
         let _ = put_str(f, area.x + 1, y, r, line, bold);
     }
 
-    if !collapsible {
+    if !layout.collapsible() || visible >= area.height.saturating_sub(1) as usize {
         return;
     }
     let button_y = area.y + 1 + visible as u16;
-    if button_y >= area.y + area.height {
-        return;
-    }
     let label = if expanded {
         " \u{25b4} Show less ".to_string()
     } else {
-        let hidden = total - COLLAPSED_MSG_ROWS;
+        let hidden = layout.total_rows - COLLAPSED_MSG_ROWS;
         format!(" \u{25be} Show {hidden} more lines ")
     };
     let pressed = app.sel.pressed_button == Some(PressedButton::HeaderExpand);
@@ -220,31 +192,40 @@ fn draw_commit_inner_header(f: &mut Frame, area: Rect, app: &mut App) {
     }
 }
 
-/// Word-wrap `text` into lines of at most `width` columns. Honours explicit
-/// `\n` breaks. A single word longer than `width` is char-wrapped so it
-/// still fits.
-fn wrap_text(text: &str, width: usize) -> Vec<String> {
+/// Count the wrapped lines for the expand button, saving only the lines that can fit.
+fn wrap_message<'a>(
+    paragraphs: impl IntoIterator<Item = &'a str>, width: usize, max_rows: usize,
+) -> (usize, Vec<String>) {
     if width == 0 {
-        return Vec::new();
+        return (0, Vec::new());
     }
-    let mut lines: Vec<String> = Vec::new();
-    for paragraph in text.split('\n') {
+    let mut total_rows = 0;
+    let mut lines = Vec::new();
+    let mut push = |line: &mut String| {
+        total_rows += 1;
+        if lines.len() < max_rows {
+            lines.push(std::mem::take(line));
+        } else {
+            line.clear();
+        }
+    };
+    let mut current = String::new();
+    for paragraph in paragraphs {
         if paragraph.is_empty() {
-            lines.push(String::new());
+            push(&mut current);
             continue;
         }
-        let mut current = String::new();
         let mut col = 0usize;
         for word in paragraph.split_whitespace() {
             let wl = word.chars().count();
             if wl > width {
                 if !current.is_empty() {
-                    lines.push(std::mem::take(&mut current));
+                    push(&mut current);
                     col = 0;
                 }
                 for ch in word.chars() {
                     if col >= width {
-                        lines.push(std::mem::take(&mut current));
+                        push(&mut current);
                         col = 0;
                     }
                     current.push(ch);
@@ -254,7 +235,7 @@ fn wrap_text(text: &str, width: usize) -> Vec<String> {
             }
             let sep = if col == 0 { 0 } else { 1 };
             if col + sep + wl > width {
-                lines.push(std::mem::take(&mut current));
+                push(&mut current);
                 col = 0;
             }
             if col > 0 {
@@ -265,12 +246,11 @@ fn wrap_text(text: &str, width: usize) -> Vec<String> {
             col += wl;
         }
         if !current.is_empty() {
-            lines.push(current);
+            push(&mut current);
         }
     }
-    lines
+    (total_rows, lines)
 }
-
 
 fn draw_header(f: &mut Frame, header: Rect, app: &mut App) {
     let y = header.y;
@@ -309,7 +289,7 @@ fn draw_header(f: &mut Frame, header: Rect, app: &mut App) {
     );
 }
 
-fn draw_footer(f: &mut Frame, footer: Rect, app: &App) {
+fn draw_footer(f: &mut Frame, footer: Rect, app: &App, message_toggle: Option<bool>) {
     let mut hints: Vec<(&str, &str)> = Vec::new();
     if !app.git_mode.rows.is_empty() {
         hints.push(("\u{2191}\u{2193}", "navigate"));
@@ -340,17 +320,8 @@ fn draw_footer(f: &mut Frame, footer: Rect, app: &App) {
     // Offer the message toggle only when the current commit's message is
     // long enough to collapse — otherwise `m` is a dead key and the hint
     // just adds noise.
-    if let Some(ci) = app.git_mode.header_commit_index() {
-        if let Some(c) = app.git_mode.commits.get(ci) {
-            let wrap_w = wrap_width(app.preview.rect.width);
-            if wrap_w > 0 {
-                let rows = wrap_text(&commit_header_message(c), wrap_w).len();
-                if rows > COLLAPSED_MSG_ROWS {
-                    let expanded = app.git_mode.is_header_expanded(ci);
-                    hints.push(("m", if expanded { "collapse msg" } else { "show full msg" }));
-                }
-            }
-        }
+    if let Some(expanded) = message_toggle {
+        hints.push(("m", if expanded { "collapse msg" } else { "show full msg" }));
     }
     if app.sel.selection.is_some() {
         hints.push(("Ctrl+C", "copy"));
@@ -360,7 +331,7 @@ fn draw_footer(f: &mut Frame, footer: Rect, app: &App) {
     hints.push(("Shift+G", "exit"));
     hints.push(("q", "quit"));
 
-    super::helpers::render_footer(f, footer, hints);
+    super::helpers::render_footer(f, footer, hints, app.footer_notice.as_ref());
 }
 
 fn draw_commit_list(f: &mut Frame, area: Rect, app: &mut App) {
@@ -411,12 +382,16 @@ fn draw_commit_list(f: &mut Frame, area: Rect, app: &mut App) {
                 let c = &app.git_mode.commits[*ci];
                 let expanded = app.git_mode.commit_view(*ci).is_some_and(|v| v.expanded);
                 let row = CommitRow {
+                    oid: c.oid,
                     short: c.short.clone(),
                     subject: &c.subject,
                     relative: &c.relative,
                     author: &c.author,
                 };
-                ListItem::new(row.line(if expanded { "▾ " } else { "▸ " }, is_sel, list_w, None))
+                let row_area = Rect::new(area.x, area.y + used as u16, area.width, 1);
+                ListItem::new(row.line(
+                    if expanded { "▾ " } else { "▸ " }, is_sel, row_area, None, &mut app.sel,
+                ))
             }
             GitRow::WorkingFile { entry, .. } | GitRow::File { entry, .. } => {
                 super::helpers::render_entry_item(entry, is_sel, list_w, super::helpers::EntryView::GitLog)

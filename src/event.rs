@@ -1,5 +1,5 @@
 use crossterm::{event::{self, Event}, terminal};
-use ratatui::{backend::CrosstermBackend, Terminal};
+use ratatui::{backend::CrosstermBackend, buffer::Buffer, Terminal};
 use std::{
     env,
     io::{self, BufWriter, Write},
@@ -87,6 +87,36 @@ fn mouse_frame_deadline(last_frame: Instant, now: Instant) -> Option<Instant> {
     } else {
         Some(last_frame + MOUSE_FRAME_MIN)
     }
+}
+
+/// Send a clipboard request and report whether it produced a notice or error.
+fn copy_to_clipboard(app: &mut App, buffer: &Buffer, request: CopyRequest) -> bool {
+    let (bytes, target, notice) = match request {
+        CopyRequest::Selection(selection) => (
+            app.sel.text.copy(buffer, selection).map(String::into_bytes),
+            "selection",
+            None,
+        ),
+        CopyRequest::Path(path) => (Some(path.into_os_string().into_encoded_bytes()), "path", None),
+        CopyRequest::CommitHash(oid) => {
+            let hash = oid.to_string();
+            let short = &hash[..crate::git::log::SHORT_COMMIT_HASH_LEN];
+            let notice = format!("Copied {short}");
+            (Some(hash.into_bytes()), "commit hash", Some(notice))
+        }
+    };
+    let Some(bytes) = bytes else { return false };
+    let sequence = crate::clipboard::osc52_sequence(&bytes, env::var_os("TMUX").is_some());
+    let mut out = io::stdout().lock();
+    if let Err(error) = out.write_all(&sequence).and_then(|()| out.flush()) {
+        app.dialog.error = Some(format!("Could not copy {target}: {error}"));
+        return true;
+    }
+    if let Some(notice) = notice {
+        app.show_footer_notice(notice);
+        return true;
+    }
+    false
 }
 
 pub(crate) fn run(
@@ -298,10 +328,16 @@ pub(crate) fn run(
             if app.preview.nav_dirty && !app.git_mode.active {
                 poll_timeout = Duration::ZERO;
             }
-            // Wake in time for a pending paced mouse frame or the resize
-            // debounce's quiet-window lapse; only the earliest deadline
-            // matters, and a due deadline still sleeps >= 1ms.
+            // Wake for the earliest pending UI deadline.
             let now = Instant::now();
+            if let Some(notice) = &app.footer_notice {
+                let remaining = notice.expires_at.saturating_duration_since(now);
+                if remaining.is_zero() {
+                    app.footer_notice = None;
+                    break;
+                }
+                poll_timeout = poll_timeout.min(remaining);
+            }
             if let Some(d) = mouse_redraw_due {
                 poll_timeout = poll_timeout
                     .min(d.saturating_duration_since(now).max(Duration::from_millis(1)));
@@ -452,22 +488,8 @@ pub(crate) fn run(
                             app.search.check_watch_coverage(watchers.can_index_search(&app.cwd));
                         }
                         if let Some(request) = app.sel.copy_requested.take() {
-                            let (bytes, target) = match request {
-                                CopyRequest::Selection(selection) => (
-                                    app.sel.text.copy(frame.buffer, selection).map(String::into_bytes),
-                                    "selection",
-                                ),
-                                CopyRequest::Path(path) => (Some(path.into_os_string().into_encoded_bytes()), "path"),
-                            };
-                            if let Some(bytes) = bytes {
-                                let sequence = crate::clipboard::osc52_sequence(
-                                    &bytes, env::var_os("TMUX").is_some(),
-                                );
-                                let mut out = io::stdout().lock();
-                                if let Err(error) = out.write_all(&sequence).and_then(|()| out.flush()) {
-                                    app.dialog.error = Some(format!("Could not copy {target}: {error}"));
-                                    break;
-                                }
+                            if copy_to_clipboard(app, frame.buffer, request) {
+                                break;
                             }
                             // Copy from the current state without drawing a frame per key.
                             // Keep redraws already scheduled or needed to clear a selection.
@@ -487,7 +509,13 @@ pub(crate) fn run(
                         if coalesced_keys >= 256 { break; }
                     }
                     Event::Mouse(me) => {
-                        if input::process_mouse(app, me) {
+                        let redraw = input::process_mouse(app, me);
+                        if let Some(request) = app.sel.copy_requested.take()
+                            && copy_to_clipboard(app, frame.buffer, request)
+                        {
+                            break;
+                        }
+                        if redraw {
                             match mouse_frame_deadline(last_frame, Instant::now()) {
                                 None => break, // draw now: the pacer window is open
                                 Some(deadline) => {

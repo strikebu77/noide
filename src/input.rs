@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use crate::action::{key_to_action, Action};
 use crate::git::{self, GitFileStatus};
-use crate::{App, CopyRequest, HunkButtonRect, PressedButton, Selection};
+use crate::{App, CommitHashButton, CopyRequest, HunkButtonRect, PressedButton, Selection};
 
 pub(crate) struct HunkDiscard {
     pub(crate) path: PathBuf,
@@ -56,15 +56,33 @@ pub fn process_mouse(app: &mut App, me: MouseEvent) -> bool {
     {
         return false;
     }
+    // Modal picker captures the mouse while open (nothing behind it reacts).
+    if app.picker.open && !app.search.active {
+        return process_picker_mouse(app, me);
+    }
+    let pos = Position::new(me.column, me.row);
+    match me.kind {
+        MouseEventKind::Down(MouseButton::Left) if let Some(button) = commit_hash_at(app, pos) => {
+            app.sel.clear_selection();
+            app.search.pressed_commit = None;
+            app.sel.pressed_button = Some(PressedButton::CommitHash(button));
+            return true;
+        }
+        MouseEventKind::Up(MouseButton::Left)
+            if let Some(PressedButton::CommitHash(button)) = app.sel.pressed_button =>
+        {
+            app.sel.pressed_button = None;
+            if commit_hash_at(app, pos) == Some(button) {
+                app.sel.copy_requested = Some(CopyRequest::CommitHash(button.oid));
+            }
+            return true;
+        }
+        _ => {}
+    }
     if app.search.active {
         return process_search_mouse(app, me);
     }
-    // Modal picker captures the mouse while open (nothing behind it reacts).
-    if app.picker.open {
-        return process_picker_mouse(app, me);
-    }
     let log = app.git_mode.active;
-    let pos = Position::new(me.column, me.row);
     let list = if log { app.git_mode.list_rect } else { app.list_rect };
     let preview = app.preview.rect.contains(pos);
     match me.kind {
@@ -145,7 +163,7 @@ pub fn process_mouse(app: &mut App, me: MouseEvent) -> bool {
                         app.apply(Action::UnstageHunk(i));
                     }
                     PressedButton::Discard(i) => request_hunk_discard(app, i),
-                    PressedButton::PickerRow(_) => {}
+                    PressedButton::PickerRow(_) | PressedButton::CommitHash(_) => {}
                 }
             }
             true
@@ -153,6 +171,10 @@ pub fn process_mouse(app: &mut App, me: MouseEvent) -> bool {
         MouseEventKind::Drag(MouseButton::Left) => app.sel.move_endpoint(pos),
         _ => false,
     }
+}
+
+fn commit_hash_at(app: &App, pos: Position) -> Option<CommitHashButton> {
+    app.sel.commit_hash_buttons.iter().find(|button| button.rect.contains(pos)).copied()
 }
 
 fn button_at(app: &App, pos: Position) -> Option<PressedButton> {
@@ -228,6 +250,9 @@ fn process_dialog_key(app: &mut App, key: event::KeyEvent) -> bool {
 pub fn process_key(app: &mut App, key: event::KeyEvent) -> bool {
     if key.kind != KeyEventKind::Press {
         return false;
+    }
+    if matches!(app.sel.pressed_button, Some(PressedButton::CommitHash(_))) {
+        app.sel.pressed_button = None;
     }
 
     // Let a dialog dismiss or cancel before opening search with the same key.
@@ -524,7 +549,7 @@ fn process_search_mouse(app: &mut App, me: MouseEvent) -> bool {
         }
         MouseEventKind::Up(MouseButton::Left) => {
             let Some(pressed) = app.search.pressed_commit.take() else { return false };
-            if in_results {
+            if in_results && commit_hash_at(app, pos).is_none() {
                 let slot = (me.row - app.search.results_rect().y) as usize;
                 if let Some(idx) = app.search.row_at_line(slot)
                     && matches!(app.search.results().get(idx),

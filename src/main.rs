@@ -16,7 +16,7 @@ use std::{
     io::{self, stdout, BufWriter, Read},
     path::{Path, PathBuf},
     sync::{Arc, LazyLock},
-    time::SystemTime,
+    time::{Duration, Instant, SystemTime},
 };
 use syntect::{
     highlighting::{HighlightState as SynHlState, Highlighter, RangedHighlightIterator, Theme},
@@ -441,11 +441,14 @@ pub(crate) struct SelectionState {
     pub(crate) copy_requested: Option<CopyRequest>,
     /// Button currently held down (for press visual effect).
     pub(crate) pressed_button: Option<PressedButton>,
+    /// Click targets rebuilt from the visible hashes on each draw.
+    pub(crate) commit_hash_buttons: Vec<CommitHashButton>,
 }
 
 pub(crate) enum CopyRequest {
     Selection(Selection),
     Path(PathBuf),
+    CommitHash(git2::Oid),
 }
 
 impl SelectionState {
@@ -561,6 +564,7 @@ pub(crate) struct App {
     pub(crate) hunk_button_rects: Vec<HunkButtonRect>,
     pub(crate) sel: SelectionState,
     pub(crate) dialog: DialogState,
+    pub(crate) footer_notice: Option<FooterNotice>,
     pub(crate) sync: SyncState,
     /// Background branch switch (picker → `git checkout`).
     pub(crate) switch: SwitchState,
@@ -613,10 +617,22 @@ pub(crate) enum PressedButton {
     Sync,
     /// Expand/collapse toggle on the git-mode inner header.
     HeaderExpand,
+    CommitHash(CommitHashButton),
     /// Branch name in the header — opens the branch picker.
     Branch,
     /// A row of the modal picker (index into `PickerState::filtered`).
     PickerRow(usize),
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) struct CommitHashButton {
+    pub(crate) oid: git2::Oid,
+    pub(crate) rect: Rect,
+}
+
+pub(crate) struct FooterNotice {
+    pub(crate) message: String,
+    pub(crate) expires_at: Instant,
 }
 
 struct HunkButtonRect {
@@ -2111,6 +2127,13 @@ impl App {
         }
     }
 
+    pub(crate) fn show_footer_notice(&mut self, message: String) {
+        self.footer_notice = Some(FooterNotice {
+            message,
+            expires_at: Instant::now() + Duration::from_secs(2),
+        });
+    }
+
     // ── Predicates ──────────────────────────────────────────────
     /// Whether any background operation needs a spinner animation.
     /// Add new background tasks here to get automatic spinner timing.
@@ -2715,6 +2738,7 @@ pub(crate) fn draw(f: &mut ratatui::Frame, app: &mut App) {
     // Coalesced rebuild: Up/Down only marked the preview stale; build it
     // exactly once per rendered frame.
     app.flush_nav_preview();
+    app.sel.commit_hash_buttons.clear();
     let area = f.area();
     if area.is_empty() {
         app.sel.invalidate_text();
@@ -2767,7 +2791,7 @@ pub(crate) fn draw(f: &mut ratatui::Frame, app: &mut App) {
 
     // ── Preview ────────────────────────────────────────────────
     ui::preview::draw_preview(f, panes.preview, app);
-    ui::helpers::render_footer(f, footer, footer_hints(app));
+    ui::helpers::render_footer(f, footer, footer_hints(app), app.footer_notice.as_ref());
 
     // Modal picker overlays the content; dialogs still render above it.
     ui::picker::draw_picker(f, area, app);
@@ -7412,7 +7436,7 @@ mod tests {
 
     #[test]
     fn search_click_opens_a_commit_beyond_the_first_history_page() {
-        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEventKind};
         use git_mode::RowIdentity;
 
         let dir = TestDir::git();
@@ -7447,12 +7471,25 @@ mod tests {
         term.draw(|f| draw(f, &mut app)).unwrap();
         assert_eq!(collect_search_highlights(&term), ["Find This Commit"]);
         let row = app.search.results_rect().y;
-        let mouse = |kind, row| MouseEvent { kind, column: 8, row, modifiers: KeyModifiers::NONE };
-        input::process_mouse(&mut app, mouse(MouseEventKind::Down(MouseButton::Left), row));
-        input::process_mouse(&mut app, mouse(MouseEventKind::Up(MouseButton::Left), row + 1));
+        let down = MouseEventKind::Down(MouseButton::Left);
+        let up = MouseEventKind::Up(MouseButton::Left);
+        let hash_column = 8;
+        let title_column = 15;
+
+        input::process_mouse(&mut app, mouse_at(down, hash_column, row));
+        input::process_mouse(&mut app, mouse_at(up, title_column, row));
+        assert!(app.sel.copy_requested.is_none());
         assert!(app.search.active);
-        input::process_mouse(&mut app, mouse(MouseEventKind::Down(MouseButton::Left), row));
-        input::process_mouse(&mut app, mouse(MouseEventKind::Up(MouseButton::Left), row));
+        input::process_mouse(&mut app, mouse_at(down, hash_column, row));
+        input::process_mouse(&mut app, mouse_at(up, hash_column, row));
+        assert!(matches!(app.sel.copy_requested.take(), Some(CopyRequest::CommitHash(oid)) if oid == old));
+        assert!(app.search.active);
+
+        input::process_mouse(&mut app, mouse_at(down, title_column, row));
+        input::process_mouse(&mut app, mouse_at(up, title_column, row + 1));
+        assert!(app.search.active);
+        input::process_mouse(&mut app, mouse_at(down, title_column, row));
+        input::process_mouse(&mut app, mouse_at(up, title_column, row));
         assert!(!app.search.active && app.git_mode.active);
         assert_eq!(app.git_mode.selection_identity(), Some(RowIdentity::Commit(old)));
 
@@ -8237,6 +8274,12 @@ mod tests {
         let snap = render_snapshot(&mut term, &mut app);
         assert!(!snap.contains("unifies"),
             "paragraph 2 must be hidden again after second toggle, got:\n{snap}");
+
+        let wide = ratatui::backend::TestBackend::new(240, 24);
+        let mut wide_term = Terminal::new(wide).unwrap();
+        let snap = render_snapshot(&mut wide_term, &mut app);
+        assert!(snap.contains("Show 2 more lines"),
+            "a wider pane should recompute the hidden line count, got:\n{snap}");
     }
 
     #[test]

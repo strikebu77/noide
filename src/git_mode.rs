@@ -163,6 +163,8 @@ pub(crate) struct GitModeState {
     /// the current commit's message fits without collapsing. Used by the
     /// mouse handler for click hit-testing.
     pub(crate) header_button_rect: Option<Rect>,
+    /// Wrapped lines for the current commit header, keyed by commit and pane size.
+    pub(crate) message_layout: Option<crate::ui::git_mode::CommitMessageLayout>,
     worktree: Option<PathBuf>,
     load_rx: Option<HistoryLoad>,
     pub(crate) pending_spawn: bool,
@@ -187,6 +189,7 @@ impl GitModeState {
         self.worktree = root.map(Path::to_owned);
         if let Some(load) = &mut self.load_rx { load.stale = true; }
         self.commits.clear();
+        self.message_layout = None;
         self.extra_commit = None;
         self.views.clear();
         self.staged = None;

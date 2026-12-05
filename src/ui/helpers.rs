@@ -9,7 +9,8 @@ use ratatui::widgets::{ListItem, Widget};
 
 use crate::tree::Entry;
 use crate::{
-    App, GitFileStatus, C_ACCENT, C_BTN_DISCARD_BG, C_BTN_DISCARD_FG, C_DIR, C_FG, C_FG_DIM,
+    App, CommitHashButton, FooterNotice, GitFileStatus, PressedButton, SelectionState,
+    C_ACCENT, C_BTN_DISCARD_BG, C_BTN_DISCARD_FG, C_DIR, C_FG, C_FG_DIM,
     C_FG_MUTED, C_GIT_ADD, C_GIT_DEL, C_ON_ACCENT, C_SEARCH_HL_BG, MAX_TREE_DEPTH, TAB_WIDTH,
 };
 
@@ -420,10 +421,17 @@ pub(crate) fn render_footer<'a>(
     frame: &mut ratatui::Frame,
     area: Rect,
     hints: impl IntoIterator<Item = (&'a str, &'a str)>,
+    notice: Option<&FooterNotice>,
 ) {
     render_hline(frame, Rect { height: 1, ..area });
     let y = area.y + 1;
     let mut x = area.x + 1;
+    if let Some(notice) = notice {
+        let style = Style::default().fg(C_GIT_ADD).add_modifier(Modifier::BOLD);
+        x = put_str(frame, x, y, area.right(), "✓ ", style);
+        put_str(frame, x, y, area.right(), &notice.message, style);
+        return;
+    }
     for (key, description) in hints {
         x = put_str(frame, x, y, area.right(), key, Style::default().fg(C_FG));
         x = put_str(frame, x.saturating_add(1), y, area.right(), description, Style::default().fg(C_FG_DIM));
@@ -506,15 +514,34 @@ pub(crate) fn safe_text(text: &str) -> std::borrow::Cow<'_, str> {
 }
 
 pub(super) struct CommitRow<'a> {
+    pub(super) oid: git2::Oid,
     pub(super) short: String,
     pub(super) subject: &'a str,
     pub(super) relative: &'a str,
     pub(super) author: &'a str,
 }
 
+pub(super) fn commit_hash_style(
+    selection: &mut SelectionState, area: Rect, oid: git2::Oid, short: &str, style: Style,
+) -> Style {
+    let rect = Rect { width: area.width.min(short.len() as u16), ..area };
+    if rect.is_empty() {
+        return style;
+    }
+    let button = CommitHashButton { oid, rect };
+    selection.commit_hash_buttons.push(button);
+    let style = style.add_modifier(Modifier::UNDERLINED);
+    if selection.pressed_button == Some(PressedButton::CommitHash(button)) {
+        style.add_modifier(Modifier::REVERSED)
+    } else {
+        style
+    }
+}
+
 impl<'a> CommitRow<'a> {
     pub(super) fn line(
-        self, marker: &'static str, selected: bool, width: usize, match_range: Option<(usize, usize)>,
+        self, marker: &'static str, selected: bool, area: Rect, match_range: Option<(usize, usize)>,
+        selection: &mut SelectionState,
     ) -> Line<'a> {
         use unicode_segmentation::UnicodeSegmentation;
 
@@ -532,8 +559,12 @@ impl<'a> CommitRow<'a> {
         let mut spans = vec![
             Span::styled(if selected { "▌" } else { " " }, accent),
             Span::styled(marker, dim),
-            Span::styled(self.short, accent),
         ];
+        let width = area.width as usize;
+        let hash_x = area.x.saturating_add(spans.iter().map(Span::width).sum::<usize>() as u16);
+        let hash_area = Rect { x: hash_x, width: area.right().saturating_sub(hash_x), ..area };
+        let hash_style = commit_hash_style(selection, hash_area, self.oid, &self.short, accent);
+        spans.push(Span::styled(self.short, hash_style));
         let prefix_width: usize = spans.iter().map(Span::width).sum();
         let subject = self.subject;
         let subject_width = commit_text_width(subject);
@@ -1215,11 +1246,12 @@ mod tests {
     #[test]
     fn commit_line_truncates_title_before_dropping_metadata() {
         let row = |width, author| CommitRow {
+            oid: git2::Oid::ZERO_SHA1,
             short: "aba7d5b".into(),
             subject: "Preserve search state when opening results",
             relative: "1d",
             author,
-        }.line("▸ ", true, width, None);
+        }.line("▸ ", true, Rect::new(0, 0, width, 1), None, &mut SelectionState::default());
         let text = |line: Line<'_>| line.to_string();
         let wide = row(62, "strikebu77");
         assert_eq!(wide.width(), 62);

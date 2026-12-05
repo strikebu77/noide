@@ -23,7 +23,7 @@ pub(crate) fn draw_search(f: &mut Frame, area: Rect, app: &mut App) {
 
     draw_header(f, header, app);
     draw_results(f, content, app);
-    draw_footer(f, footer);
+    draw_footer(f, footer, app);
 }
 
 fn draw_header(f: &mut Frame, header: Rect, app: &mut App) {
@@ -105,11 +105,11 @@ fn put_right(f: &mut Frame, text: &str, y: u16, right: u16, x_min: u16, style: S
     }
 }
 
-fn draw_footer(f: &mut Frame, footer: Rect) {
+fn draw_footer(f: &mut Frame, footer: Rect, app: &App) {
     super::helpers::render_footer(f, footer, [
         ("↑↓", "navigate"), ("⏎/→", "open"), ("PgUp/PgDn", "page"),
         ("Tab", "match case"), ("Ctrl+U", "clear"), ("Esc", "close"),
-    ]);
+    ], app.footer_notice.as_ref());
 }
 
 fn draw_results(f: &mut Frame, area: Rect, app: &mut App) {
@@ -143,6 +143,16 @@ fn draw_results(f: &mut Frame, area: Rect, app: &mut App) {
         if used >= h { break; }
         let hit = &app.search.results()[idx];
         let selected = idx == app.search.selected;
+        if let SearchHit::Commit { oid, subject, author, relative, match_range } = hit {
+            let mut short = oid.to_string();
+            short.truncate(crate::git::log::SHORT_COMMIT_HASH_LEN);
+            let row = CommitRow { oid: *oid, short, subject, relative, author };
+            let row_area = Rect::new(area.x, area.y + used as u16, area.width, 1);
+            let line = row.line(" ● ", selected, row_area, Some(*match_range), &mut app.sel);
+            f.render_widget(Paragraph::new(line), row_area);
+            used += 1;
+            continue;
+        }
         let lines = result_lines(hit, area.width as usize, selected);
         let row_h = lines.len();
         let row_area = Rect::new(area.x, area.y + used as u16, area.width, row_h.min(h - used) as u16);
@@ -159,12 +169,7 @@ fn result_lines(hit: &SearchHit, width: usize, selected: bool) -> Vec<Line<'_>> 
         SearchHit::File { rel_path, match_range, .. } =>
             (rel_path, Some(shift_basename_range(rel_path, *match_range)), false),
         SearchHit::Line { rel_path, .. } => (rel_path, None, false),
-        SearchHit::Commit { oid, subject, author, relative, match_range } => {
-            let mut short = oid.to_string();
-            short.truncate(7);
-            let row = CommitRow { short, subject, relative, author };
-            return vec![row.line(" ● ", selected, width, Some(*match_range))];
-        }
+        SearchHit::Commit { .. } => unreachable!("commit rows are rendered separately"),
     };
     let style = Style::default().fg(if folder { C_DIR } else if matches!(hit, SearchHit::Line { .. }) { C_FG_DIM } else { C_FG }).add_modifier(bold);
     let prefix = match (selected, folder) {
