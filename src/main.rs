@@ -8006,6 +8006,43 @@ mod tests {
     }
 
     #[test]
+    fn git_mode_commit_diff_numbers_hunks_across_files() {
+        let dir = TestDir::with_initial_commit();
+        let original: String = (1..=30).map(|i| format!("line {i:02}\n")).collect();
+        git_commit_file(&dir, "a.txt", "old\n");
+        git_commit_file(&dir, "b.txt", &original);
+        fs::write(dir.join("a.txt"), "new\n").unwrap();
+        let modified = original.replace("line 05", "edit 05").replace("line 25", "edit 25");
+        fs::write(dir.join("b.txt"), modified).unwrap();
+        git_run(&dir, &["add", "a.txt", "b.txt"]);
+        git_run(&dir, &["commit", "-qm", "edit both files"]);
+
+        let mut app = dir.app_with_status();
+        git_mode_sync_load(&mut app);
+        let screen = vt_screenshot(&mut app, 80, 55).join("\n");
+        for label in ["Hunk 1/1 (1/3)", "Hunk 1/2 (2/3)", "Hunk 2/2 (3/3)"] {
+            assert!(screen.contains(label), "missing {label} from commit diff");
+        }
+        app.apply(Action::NextHunk);
+        app.apply(Action::NextHunk);
+        let screen = vt_screenshot(&mut app, 80, 24).join("\n");
+        assert!(screen.contains("Hunk 2/2 (3/3)"));
+
+        app.git_mode.toggle_selected();
+        git_mode_sync_file_load(&mut app);
+        let file_idx = app.git_mode.rows.iter().position(|row| {
+            matches!(row, git_mode::GitRow::File { entry, .. } if entry.rel_path == "b.txt")
+        }).unwrap();
+        app.git_mode.state.select(Some(file_idx));
+        app.git_mode_refresh_preview();
+        let screen = vt_screenshot(&mut app, 80, 55).join("\n");
+        for label in ["Hunk 1/2", "Hunk 2/2"] {
+            assert!(screen.contains(label), "missing {label} from file diff");
+            assert!(!screen.contains(&format!("{label} (")));
+        }
+    }
+
+    #[test]
     fn git_mode_single_file_diff_shows_whole_file() {
         let dir = TestDir::with_initial_commit();
         let original: String = (1..=50).map(|i| format!("line {:02}\n", i)).collect();

@@ -1,3 +1,5 @@
+use std::fmt::Write;
+
 use ratatui::{
     layout::Rect,
     style::{Color, Modifier, Style},
@@ -6,6 +8,7 @@ use ratatui::{
 
 
 use crate::git::DiffLineKind;
+use crate::git_mode::RowIdentity;
 use crate::ui::helpers::{
     button_style, fill_bg, put_str, render_centered, render_line_wrapped, render_stream_row,
 };
@@ -244,6 +247,8 @@ fn draw_diff(f: &mut Frame, inner: Rect, preview_area: Rect, app: &mut App) {
     let line_num_style = Style::default().fg(C_FG_MUTED);
     let preview_style = Style::default().fg(C_FG);
     let show_footer = inner.height > 2 && !app.preview.diff.hunk_starts.is_empty();
+    let is_commit_diff = app.git_mode.active
+        && matches!(app.git_mode.preview_identity, Some(RowIdentity::Commit(_)));
     // Commit diffs have hunk_starts (for n/N nav) but no applicable patches,
     // so the footer turns into a read-only summary instead of stage/discard.
     let has_actionable_hunks = !app.preview.diff.hunks.is_empty();
@@ -302,6 +307,11 @@ fn draw_diff(f: &mut Frame, inner: Rect, preview_area: Rect, app: &mut App) {
 
     let right = content_x + content_w;
     let mut y = inner.y;
+    let hunk_starts = &app.preview.diff.hunk_starts;
+    // Find the first header once; later headers follow it in navigation order.
+    let mut commit_hunk = is_commit_diff
+        .then(|| hunk_starts.partition_point(|&start| start < app.preview.scroll));
+    let mut hunk_label = String::new();
     // (slot index, row-within-block, screen y) for every visible image row —
     // the blocks render after the text pass, from these anchors.
     let mut image_hits: Vec<(usize, usize, u16)> = Vec::new();
@@ -321,19 +331,20 @@ fn draw_diff(f: &mut Frame, inner: Rect, preview_area: Rect, app: &mut App) {
                 if skip == 0 {
                     let hunk_num = dl.old_lineno.unwrap_or(0) + 1;
                     let total = dl.new_lineno.unwrap_or(0);
-                    let label = format!(" Hunk {hunk_num}/{total} ");
+                    hunk_label.clear();
+                    write!(hunk_label, " Hunk {hunk_num}/{total}").unwrap();
+                    if let Some(index) = &mut commit_hunk {
+                        *index += 1;
+                        write!(hunk_label, " ({index}/{})", hunk_starts.len()).unwrap();
+                    }
+                    hunk_label.push(' ');
                     let style = Style::default().fg(C_ACCENT);
-                    let full_w = (inner.right() - inner.x) as usize;
-                    let label_len = label.chars().count();
-                    let pad_left = full_w.saturating_sub(label_len) / 2;
-                    let pad_right = full_w.saturating_sub(label_len + pad_left);
-                    let header = format!(
-                        "{}{}{}",
-                        "\u{2500}".repeat(pad_left),
-                        label,
-                        "\u{2500}".repeat(pad_right),
-                    );
-                    put_str(f, inner.x, y, inner.right(), &header, style);
+                    let label_x = inner.x + inner.width.saturating_sub(hunk_label.len() as u16) / 2;
+                    let end_x = put_str(f, label_x, y, right, &hunk_label, style);
+                    let buf = f.buffer_mut();
+                    for x in (inner.x..label_x).chain(end_x..right) {
+                        buf[(x, y)].set_symbol("─").set_style(style);
+                    }
                 }
                 y += 1;
                 continue;
