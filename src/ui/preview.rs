@@ -342,8 +342,9 @@ fn draw_diff(f: &mut Frame, inner: Rect, preview_area: Rect, app: &mut App) {
     if inner.is_empty() { return; }
     app.preview.clamp_scroll(app.preview.scroll, app.preview.voffset);
 
-    let headers = app.preview.diff_headers();
-    let show_footer = app.preview.show_diff_footer(usize::from(inner.height), headers);
+    let height = usize::from(inner.height);
+    let headers = app.preview.diff_headers(height);
+    let show_footer = app.preview.show_diff_footer(height);
     let is_commit_diff = app.git_mode.active
         && matches!(app.git_mode.preview_identity, Some(RowIdentity::Commit(_)));
     // Commit diffs have hunk_starts (for n/N nav) but no applicable patches,
@@ -372,14 +373,15 @@ fn draw_diff(f: &mut Frame, inner: Rect, preview_area: Rect, app: &mut App) {
         }
     };
     let mut y = inner.y;
-    // Keep room for text in a two-row pane by giving the hunk priority.
-    let first_header = usize::from(inner.height <= 2 && headers[1].is_some());
-    for i in headers[first_header..].iter().flatten().take(usize::from(inner.height)) {
-        draw_header(f, *i, y);
+    for i in headers.into_iter().flatten() {
+        draw_header(f, i, y);
         y += 1;
     }
     let body = Rect { y, height: inner.bottom() - y, ..inner };
-    if content_w == 0 { return; }
+    if content_w == 0 || body.is_empty() { return; }
+    // The pinned rows cover the content at their natural screen positions.
+    // Upcoming headers keep moving up one visual row at a time underneath.
+    let (scroll, voffset) = app.preview.position_after_rows(usize::from(y - inner.y));
 
     // Search highlights: gather the visible window's 1-based NEW-side
     // linenos (diff rows use new_lineno only — removed rows carry none and
@@ -391,8 +393,8 @@ fn draw_diff(f: &mut Frame, inner: Rect, preview_area: Rect, app: &mut App) {
     let persistent = !app.git_mode.active && app.search.has_persistent_results(&app.cwd);
     let (rel, linenos) = if persistent {
         let view = &app.preview.diff.view;
-        let start = app.preview.scroll.min(view.len());
-        let end = (app.preview.scroll + app.preview.page_height()).min(view.len());
+        let start = scroll;
+        let end = (app.preview.scroll + usize::from(inner.height)).min(view.len());
         let mut linenos: Vec<usize> = view[start..end]
             .iter()
             .filter_map(|dl| dl.new_lineno)
@@ -420,20 +422,17 @@ fn draw_diff(f: &mut Frame, inner: Rect, preview_area: Rect, app: &mut App) {
     // (slot index, row-within-block, screen y) for every visible image row —
     // the blocks render after the text pass, from these anchors.
     let mut image_hits: Vec<(usize, usize, u16)> = Vec::new();
-    let scroll = app.preview.scroll;
     let mut segments = diff.segs[diff.first_segment_after(scroll)..].iter().peekable();
     for (di, dl) in diff.view.iter().enumerate().skip(scroll) {
         if y >= inner.bottom() {
             break;
         }
 
-        let skip = if di == scroll { app.preview.voffset } else { 0 };
+        let skip = if di == scroll { voffset } else { 0 };
 
         match dl.kind {
             DiffLineKind::HunkSpacer => {
-                if di != scroll || headers[1] != Some(di + 1) {
-                    y += 1;
-                }
+                y += 1;
                 continue;
             }
             DiffLineKind::HunkHeader | DiffLineKind::FileHeader => {

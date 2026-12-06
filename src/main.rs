@@ -236,7 +236,6 @@ pub(crate) struct DiffState {
     pub(crate) view: Arc<[DiffViewLine]>,
     pub(crate) file_headers: Arc<[usize]>,
     pub(crate) hunk_starts: Arc<[usize]>,
-    pub(crate) hunk_index: Option<usize>,
     pub(crate) hunks: Arc<[HunkPatch]>,
     /// Per-file highlight segments, ordered by and non-overlapping in their
     /// `view` ranges. See [`DiffSeg`].
@@ -2300,7 +2299,6 @@ impl App {
                 } else {
                     self.preview.scroll_down(count);
                 }
-                self.preview.diff.hunk_index = None;
             }
             Action::ToggleDiff => {
                 let can_diff = self.selected_entry().map_or(false, |e| e.can_diff());
@@ -2513,8 +2511,8 @@ impl App {
         };
         if let Some(result) = result {
             self.apply_diff(result);
-            if is_file && let Some(&first) = self.preview.diff.hunk_starts.first() {
-                self.preview.scroll = first.saturating_sub(1);
+            if is_file && !self.preview.diff.hunk_starts.is_empty() {
+                self.preview.scroll = self.preview.diff.hunk_header(0);
             }
         } else {
             self.preview.placeholder = Some("(no changes)");
@@ -5352,9 +5350,7 @@ mod tests {
         app.update_preview_auto();
 
         app.apply(Action::NextHunk);
-        for _ in 0..2 {
-            app.apply(Action::ScrollDown);
-        }
+        app.apply(Action::ScrollDown);
         let screen = vt_screenshot(&mut app, 100, 25);
         let top = usize::from(app.preview.rect.y);
         assert!(screen[top].contains("─ Hunk 1/2 ─"));
@@ -5365,11 +5361,22 @@ mod tests {
         assert_eq!(app.dialog.confirm_discard_hunk.as_ref().unwrap().index, 0);
         input::process_key(&mut app, key(KeyCode::Esc));
 
-        app.apply(Action::NextHunk);
+        let next_header = app.preview.diff.hunk_header(1);
+        for _ in app.preview.scroll..next_header - 1 {
+            app.apply(Action::ScrollDown);
+        }
+        let approaching = vt_screenshot(&mut app, 100, 25);
+        assert!(approaching[top].contains("─ Hunk 1/2 ─"));
+        assert!(approaching[top + 1].contains("─ Hunk 2/2 ─"));
+        assert!(approaching[top + 2].contains("line 08"));
+        assert_eq!(app.current_hunk_index(), Some(0));
         app.apply(Action::ScrollDown);
         let screen = vt_screenshot(&mut app, 100, 25);
         assert!(screen[top].contains("─ Hunk 2/2 ─"));
         assert!(screen[top + 1].contains("line 08"));
+        assert_eq!(app.current_hunk_index(), Some(1));
+        app.apply(Action::ScrollUp);
+        assert_eq!(vt_screenshot(&mut app, 100, 25), approaching);
     }
 
     #[test]
@@ -8062,14 +8069,14 @@ mod tests {
         let [first, second] = app.preview.diff.hunk_starts[..] else {
             panic!("expected two hunks");
         };
-        assert_eq!(app.preview.scroll, first.saturating_sub(1));
+        assert_eq!(app.preview.scroll, first);
 
         let next = crossterm::event::KeyEvent::new(KeyCode::Char('n'), NONE);
         let previous = crossterm::event::KeyEvent::new(KeyCode::Char('N'), SHIFT);
         input::process_key(&mut app, next);
-        assert_eq!(app.preview.scroll, second - 1);
+        assert_eq!(app.preview.scroll, second);
         input::process_key(&mut app, previous);
-        assert_eq!(app.preview.scroll, first.saturating_sub(1));
+        assert_eq!(app.preview.scroll, first);
     }
 
     #[test]
@@ -8149,7 +8156,7 @@ mod tests {
         git_commit_file(&dir, "a.txt", "old\n");
         git_commit_file(&dir, "b.txt", &original);
         git_commit_file(&dir, "c.bin", "\0old");
-        fs::write(dir.join("a.txt"), "new\n").unwrap();
+        fs::write(dir.join("a.txt"), format!("{}\n", "new ".repeat(35))).unwrap();
         let modified = original.replace("line 05", "edit 05").replace("line 25", "edit 25");
         fs::write(dir.join("b.txt"), modified).unwrap();
         fs::write(dir.join("c.bin"), b"\0new").unwrap();
@@ -8170,12 +8177,36 @@ mod tests {
             assert_eq!(screen.iter().filter(|row| row.contains(hunk)).count(), 1);
         };
         check_headers(&mut app, "a.txt", "Hunk 1/1 (1/3)");
-        for _ in 0..3 {
-            app.apply(Action::ScrollDown);
-        }
+        let next_file = app.preview.diff.file_headers[1];
+        app.preview.scroll = next_file - 1;
+        app.preview.voffset = app.preview.line_visual_height(next_file - 1)
+            .checked_sub(2).expect("the last line of a.txt wraps");
         check_headers(&mut app, "a.txt", "Hunk 1/1 (1/3)");
+        app.apply(Action::ScrollDown);
+        let approaching = vt_screenshot(&mut app, 80, 24);
+        let top = usize::from(app.preview.rect.y);
+        assert!(approaching[top].contains("a.txt"));
+        assert!(approaching[top + 1].contains("b.txt"));
+        assert!(approaching[top + 2].contains("Hunk 1/2 (2/3)"));
+        app.apply(Action::ScrollDown);
+        check_headers(&mut app, "b.txt", "Hunk 1/2 (2/3)");
+        app.apply(Action::ScrollUp);
+        assert_eq!(vt_screenshot(&mut app, 80, 24), approaching);
         app.apply(Action::NextHunk);
         check_headers(&mut app, "b.txt", "Hunk 1/2 (2/3)");
+
+        let next_hunk = app.preview.diff.hunk_header(2);
+        for _ in app.preview.scroll..next_hunk - 2 {
+            app.apply(Action::ScrollDown);
+        }
+        let approaching = vt_screenshot(&mut app, 80, 24);
+        assert!(approaching[top].contains("b.txt"));
+        assert!(approaching[top + 1].contains("Hunk 1/2 (2/3)"));
+        assert!(approaching[top + 2].contains("Hunk 2/2 (3/3)"));
+        app.apply(Action::ScrollDown);
+        check_headers(&mut app, "b.txt", "Hunk 2/2 (3/3)");
+        app.apply(Action::ScrollUp);
+        assert_eq!(vt_screenshot(&mut app, 80, 24), approaching);
         app.apply(Action::NextHunk);
         check_headers(&mut app, "b.txt", "Hunk 2/2 (3/3)");
         let binary = *app.preview.diff.file_headers.last().unwrap();
@@ -8186,6 +8217,10 @@ mod tests {
         let top = usize::from(app.preview.rect.y);
         assert!(screen[top].contains("c.bin"));
         assert!(screen[top + 1].contains("Binary file"));
+        app.apply(Action::ScrollUp);
+        let screen = vt_screenshot(&mut app, 80, 24);
+        assert!(screen[top].contains("b.txt"));
+        assert!(screen[top + 1].contains("c.bin"));
         app.apply(Action::ScrollUp);
         check_headers(&mut app, "b.txt", "Hunk 2/2 (3/3)");
 
@@ -8201,12 +8236,19 @@ mod tests {
             assert!(screen.contains(label), "missing {label} from file diff");
             assert!(!screen.contains(&format!("{label} (")));
         }
-        app.apply(Action::NextHunk);
-        app.apply(Action::ScrollDown);
+        let next_hunk = app.preview.diff.hunk_header(1);
+        for _ in app.preview.scroll..next_hunk - 1 {
+            app.apply(Action::ScrollDown);
+        }
+        let approaching = vt_screenshot(&mut app, 80, 24);
+        let top = usize::from(app.preview.rect.y);
+        assert!(approaching[top].contains("─ Hunk 1/2 ─"));
+        assert!(approaching[top + 1].contains("─ Hunk 2/2 ─"));
         app.apply(Action::ScrollDown);
         let screen = vt_screenshot(&mut app, 80, 24);
-        let top = usize::from(app.preview.rect.y);
         assert!(screen[top].contains("─ Hunk 2/2 ─"));
+        app.apply(Action::ScrollUp);
+        assert_eq!(vt_screenshot(&mut app, 80, 24), approaching);
     }
 
     #[test]

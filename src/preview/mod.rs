@@ -107,38 +107,42 @@ impl PreviewState {
         self.height.max(1)
     }
 
-    pub(crate) fn diff_headers(&self) -> [Option<usize>; 2] {
+    pub(crate) fn diff_headers(&self, height: usize) -> [Option<usize>; 2] {
         let diff = &self.diff;
         let file = diff.file_headers[..diff.file_headers.partition_point(|&i| i <= self.scroll)]
             .last().copied();
-        let current = diff.hunk_at_view(self.scroll);
-        let mut hunk = current.map(|i| diff.hunk_header(i));
-        if self.voffset == 0 && diff.hunks.is_empty() {
-            // Read-only hunk jumps open one row before the header. Pin the
-            // target at once, including when opening a file or a combined section.
-            let next = current.map_or(0, |i| i + 1);
-            if (file == Some(self.scroll)
-                || diff.hunk_index == Some(next)
-                || (file.is_none() && next == 0))
-                && diff.hunk_starts.get(next) == Some(&(self.scroll + 1))
-            {
-                hunk = Some(self.scroll + 1);
-            }
+        // The second screen row can reach a different header only if it
+        // already follows the current logical row.
+        let next_is_header = diff.view.get(self.scroll + 1).is_some_and(|row| {
+            matches!(row.kind, DiffLineKind::FileHeader | DiffLineKind::HunkHeader)
+        });
+        let row = if file.is_some() && height > 2 && next_is_header {
+            self.position_after_rows(1).0
+        } else {
+            self.scroll
+        };
+        // An incoming file takes the row under the current file title and
+        // pushes its hunk out of the way before the file titles meet.
+        if row != self.scroll && diff.view[row].kind == DiffLineKind::FileHeader {
+            return [file, None];
         }
-        [file, hunk.filter(|&row| file.is_none_or(|file| file < row))]
+        let hunk = diff.hunk_at_view(row).map(|i| diff.hunk_header(i))
+            .filter(|&hunk| file.is_none_or(|file| file < hunk));
+        // Give the hunk the top slot when there is room for only one header.
+        let file = if height <= 2 && hunk.is_some() { None } else { file };
+        [file, hunk]
     }
 
-    pub(crate) fn show_diff_footer(&self, height: usize, headers: [Option<usize>; 2]) -> bool {
-        height > 2 && height > headers.into_iter().flatten().count() + 1
+    pub(crate) fn show_diff_footer(&self, height: usize) -> bool {
+        height > 2 + usize::from(!self.diff.file_headers.is_empty())
             && !self.diff.hunk_starts.is_empty()
     }
 
     pub(crate) fn page_scroll_height(&self) -> usize {
-        let headers = self.diff_headers();
-        let footer = usize::from(self.show_diff_footer(self.height, headers));
-        // A pinned row above the scroll position occupies space on screen
-        // without using up one of the logical rows that scrolling advances.
-        let pinned = headers.into_iter().flatten().filter(|&i| i < self.scroll).count();
+        let footer = usize::from(self.show_diff_footer(self.height));
+        // Allow enough overlap for headers that may become pinned on the new page.
+        let pinned = usize::from(!self.diff.file_headers.is_empty())
+            + usize::from(!self.diff.hunk_starts.is_empty());
         self.page_height().saturating_sub(footer + pinned).max(1)
     }
 
@@ -197,31 +201,32 @@ impl PreviewState {
         }
     }
 
-    pub(crate) fn scroll_down(&mut self, mut remaining: usize) {
+    pub(crate) fn scroll_down(&mut self, rows: usize) {
         if let Some(stream) = &mut self.stream {
-            stream.scroll(remaining.min(isize::MAX as usize) as isize);
+            stream.scroll(rows.min(isize::MAX as usize) as isize);
             return;
         }
-        let total = self.line_count();
+        (self.scroll, self.voffset) = self.position_after_rows(rows);
+    }
+
+    /// Resolve a visual offset from the viewport top, stopping at the last content row.
+    pub(crate) fn position_after_rows(&self, mut remaining: usize) -> (usize, usize) {
+        let (mut row, mut offset) = (self.scroll, self.voffset);
+        let last = self.line_count().saturating_sub(1);
         while remaining > 0 {
-            let h = self.line_visual_height(self.scroll);
-            let avail = h.saturating_sub(self.voffset);
-            if self.scroll >= total.saturating_sub(1) {
-                // Last line: allow scrolling within it but not past it
-                let max_voffset = h.saturating_sub(1);
-                let can_scroll = max_voffset.saturating_sub(self.voffset);
-                let step = remaining.min(can_scroll);
-                self.voffset += step;
-                return;
+            let height = self.line_visual_height(row);
+            let available = height.saturating_sub(offset);
+            if row >= last {
+                return (row, offset + remaining.min(available.saturating_sub(1)));
             }
-            if remaining < avail {
-                self.voffset += remaining;
-                return;
+            if remaining < available {
+                return (row, offset + remaining);
             }
-            remaining -= avail;
-            self.scroll += 1;
-            self.voffset = 0;
+            remaining -= available;
+            row += 1;
+            offset = 0;
         }
+        (row, offset)
     }
 
     pub(crate) fn scroll_up(&mut self, mut remaining: usize) {
@@ -254,18 +259,20 @@ impl PreviewState {
 
     pub(crate) fn navigate_hunk(&mut self, forward: bool) {
         let starts = &self.diff.hunk_starts;
-        // Search by the same viewport position used when opening or jumping
-        // to a hunk, so the next key advances from an already aligned pane.
+        // Editable starts are already one row after the header. Combined
+        // diffs have a file title or spacer immediately before each hunk.
+        let offset = usize::from(!self.diff.hunks.is_empty())
+            + usize::from(self.height > 2 && !self.diff.file_headers.is_empty());
+        let jump_row = |start: usize| start.saturating_sub(offset);
         let index = if forward {
-            Some(starts.partition_point(|&start| start.saturating_sub(1) <= self.scroll))
+            Some(starts.partition_point(|&start| jump_row(start) <= self.scroll))
         } else {
             let position = (self.scroll, self.voffset);
-            starts.partition_point(|&start| (start.saturating_sub(1), 0) < position)
+            starts.partition_point(|&start| (jump_row(start), 0) < position)
                 .checked_sub(1)
         };
         if let Some(index) = index && let Some(&start) = starts.get(index) {
-            self.diff.hunk_index = Some(index);
-            self.scroll = start.saturating_sub(1);
+            self.scroll = jump_row(start);
             self.voffset = 0;
         }
     }

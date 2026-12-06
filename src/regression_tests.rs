@@ -801,7 +801,7 @@ fn wrapped_previews_keep_search_highlights_after_scrolling() {
         } else {
             0
         };
-        app.preview.voffset = match_column / width;
+        app.preview.voffset = match_column / width - usize::from(diff_mode);
         term.draw(|frame| draw(frame, &mut app)).unwrap();
         let x = app.sel.text.content_x + (match_column % width) as u16;
         let y = app.preview.rect.y + u16::from(diff_mode);
