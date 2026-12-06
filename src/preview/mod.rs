@@ -107,6 +107,41 @@ impl PreviewState {
         self.height.max(1)
     }
 
+    pub(crate) fn diff_headers(&self) -> [Option<usize>; 2] {
+        let diff = &self.diff;
+        let file = diff.file_headers[..diff.file_headers.partition_point(|&i| i <= self.scroll)]
+            .last().copied();
+        let current = diff.hunk_at_view(self.scroll);
+        let mut hunk = current.map(|i| diff.hunk_header(i));
+        if self.voffset == 0 && diff.hunks.is_empty() {
+            // Read-only hunk jumps open one row before the header. Pin the
+            // target at once, including when opening a file or a combined section.
+            let next = current.map_or(0, |i| i + 1);
+            if (file == Some(self.scroll)
+                || diff.hunk_index == Some(next)
+                || (file.is_none() && next == 0))
+                && diff.hunk_starts.get(next) == Some(&(self.scroll + 1))
+            {
+                hunk = Some(self.scroll + 1);
+            }
+        }
+        [file, hunk.filter(|&row| file.is_none_or(|file| file < row))]
+    }
+
+    pub(crate) fn show_diff_footer(&self, height: usize, headers: [Option<usize>; 2]) -> bool {
+        height > 2 && height > headers.into_iter().flatten().count() + 1
+            && !self.diff.hunk_starts.is_empty()
+    }
+
+    pub(crate) fn page_scroll_height(&self) -> usize {
+        let headers = self.diff_headers();
+        let footer = usize::from(self.show_diff_footer(self.height, headers));
+        // A pinned row above the scroll position occupies space on screen
+        // without using up one of the logical rows that scrolling advances.
+        let pinned = headers.into_iter().flatten().filter(|&i| i < self.scroll).count();
+        self.page_height().saturating_sub(footer + pinned).max(1)
+    }
+
     /// Rebuild `line_spans` from `content`. Call after every content change.
     pub(crate) fn rebuild_line_spans(&mut self) {
         self.line_spans.clear();

@@ -482,8 +482,12 @@ fn build_combined_diff_deadline<'a>(
         return None;
     }
 
+    let file_headers = view.iter().enumerate()
+        .filter_map(|(i, row)| (row.kind == DiffLineKind::FileHeader).then_some(i))
+        .collect();
     Some(DiffLoadResult {
         view: view.into(),
+        file_headers,
         hunk_starts: hunk_starts.into(),
         hunks: Default::default(),
         segments,

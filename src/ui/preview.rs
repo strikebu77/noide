@@ -3,6 +3,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use ratatui::{
+    buffer::Cell,
     layout::Rect,
     style::{Color, Modifier, Style},
     Frame,
@@ -10,7 +11,7 @@ use ratatui::{
 
 
 use crate::git::DiffLineKind;
-use crate::git::diff::DiffLineSources;
+use crate::git::diff::{DiffLineSources, DiffViewLine};
 use crate::git_mode::RowIdentity;
 use crate::ui::helpers::{
     button_style, copy_button_style, fill_bg, put_str, render_centered, render_line_wrapped,
@@ -275,10 +276,74 @@ fn draw_pane_image(f: &mut Frame, area: Rect, app: &mut App) {
 
 // ── Diff rendering ─────────────────────────────────────────────
 
+fn draw_diff_rule(f: &mut Frame, x: u16, y: u16, right: u16, style: Style) {
+    if x == right {
+        return;
+    }
+    let mut rule = Cell::new("─");
+    rule.set_style(style);
+    let buffer = f.buffer_mut();
+    let start = buffer.index_of(x, y);
+    buffer.content[start..start + usize::from(right - x)].fill(rule);
+}
+
+fn draw_hunk_header(
+    f: &mut Frame, area: Rect, y: u16, row: &DiffViewLine,
+    commit_hunk: Option<(usize, usize)>, label: &mut String,
+) {
+    let number = row.old_lineno.unwrap_or(0) + 1;
+    let total = row.new_lineno.unwrap_or(0);
+    label.clear();
+    write!(label, " Hunk {number}/{total}").unwrap();
+    if let Some((index, count)) = commit_hunk {
+        write!(label, " ({}/{count})", index + 1).unwrap();
+    }
+    label.push(' ');
+    let style = Style::default().fg(C_ACCENT);
+    let x = area.x + area.width.saturating_sub(label.len() as u16) / 2;
+    let end = put_str(f, x, y, area.right(), label, style);
+    draw_diff_rule(f, area.x, y, x, style);
+    draw_diff_rule(f, end, y, area.right(), style);
+}
+
+fn draw_diff_file_header(f: &mut Frame, area: Rect, y: u16, row: &DiffViewLine) {
+    let right = area.right();
+    let rule = Style::default().fg(C_ACCENT).add_modifier(Modifier::BOLD);
+    let mut x = put_str(f, area.x, y, right, "── ", rule);
+    if let Some(status) = row.file_status && let Some(color) = status.color() {
+        x = put_str(
+            f, x, y, right, &format!("{} ", status.char()),
+            Style::default().fg(color).add_modifier(status.modifier() | Modifier::BOLD),
+        );
+    }
+    x = put_str(f, x, y, right, &row.text(), rule);
+    x = put_str(f, x, y, right, " ", rule);
+    // The header stores removal and addition counts in the line-number fields.
+    for (count, sign, color) in [(row.new_lineno, '+', C_GIT_ADD), (row.old_lineno, '-', C_GIT_DEL)] {
+        if let Some(count) = count.filter(|&count| count > 0) {
+            x = put_str(f, x, y, right, &format!("{sign}{count} "),
+                Style::default().fg(color).add_modifier(Modifier::BOLD));
+        }
+    }
+    draw_diff_rule(f, x, y, right, rule);
+}
+
 fn draw_diff(f: &mut Frame, inner: Rect, preview_area: Rect, app: &mut App) {
     let line_num_style = Style::default().fg(C_FG_MUTED);
     let preview_style = Style::default().fg(C_FG);
-    let show_footer = inner.height > 2 && !app.preview.diff.hunk_starts.is_empty();
+    // Update the wrap width before resolving which logical row is at the top.
+    let old_w = app.preview.diff.max_old_lineno.max(1).ilog10() as u16 + 1;
+    let new_w = app.preview.diff.max_new_lineno.max(1).ilog10() as u16 + 1;
+    let gutter_w = old_w + 1 + new_w + 1;
+    let content_x = inner.x + gutter_w.min(inner.width);
+    let content_w = inner.width.saturating_sub(gutter_w);
+    app.sel.text.content_x = content_x;
+    app.preview.content_w = usize::from(content_w);
+    if inner.is_empty() { return; }
+    app.preview.clamp_scroll(app.preview.scroll, app.preview.voffset);
+
+    let headers = app.preview.diff_headers();
+    let show_footer = app.preview.show_diff_footer(usize::from(inner.height), headers);
     let is_commit_diff = app.git_mode.active
         && matches!(app.git_mode.preview_identity, Some(RowIdentity::Commit(_)));
     // Commit diffs have hunk_starts (for n/N nav) but no applicable patches,
@@ -289,6 +354,32 @@ fn draw_diff(f: &mut Frame, inner: Rect, preview_area: Rect, app: &mut App) {
     } else {
         inner
     };
+
+    let diff = &app.preview.diff;
+    let mut hunk_label = String::new();
+    let mut draw_header = |f: &mut Frame, i: usize, y| {
+        let row = &diff.view[i];
+        if row.kind == DiffLineKind::FileHeader {
+            draw_diff_file_header(f, inner, y, row);
+        } else {
+            let commit_hunk = if is_commit_diff {
+                diff.hunk_starts.binary_search(&i).ok()
+                    .map(|index| (index, diff.hunk_starts.len()))
+            } else {
+                None
+            };
+            draw_hunk_header(f, inner, y, row, commit_hunk, &mut hunk_label);
+        }
+    };
+    let mut y = inner.y;
+    // Keep room for text in a two-row pane by giving the hunk priority.
+    let first_header = usize::from(inner.height <= 2 && headers[1].is_some());
+    for i in headers[first_header..].iter().flatten().take(usize::from(inner.height)) {
+        draw_header(f, *i, y);
+        y += 1;
+    }
+    let body = Rect { y, height: inner.bottom() - y, ..inner };
+    if content_w == 0 { return; }
 
     // Search highlights: gather the visible window's 1-based NEW-side
     // linenos (diff rows use new_lineno only — removed rows carry none and
@@ -320,65 +411,36 @@ fn draw_diff(f: &mut Frame, inner: Rect, preview_area: Rect, app: &mut App) {
     } else {
         Vec::new()
     };
-    // Gutter: "old | new "
-    let old_w = app.preview.diff.max_old_lineno.max(1).ilog10() as usize + 1;
-    let new_w = app.preview.diff.max_new_lineno.max(1).ilog10() as usize + 1;
-    let gutter_w = (old_w + 1 + new_w + 1) as u16;
-
-    let content_x = inner.x + gutter_w.min(inner.width);
-    let content_w = inner.width.saturating_sub(gutter_w);
-    app.sel.text.content_x = content_x;
-    app.preview.content_w = content_w as usize;
-    if content_w == 0 || inner.is_empty() { return; }
-    app.preview.clamp_scroll(app.preview.scroll, app.preview.voffset);
-
     let added_bg = C_DIFF_ADD_BG;
     let removed_bg = C_DIFF_DEL_BG;
     let added_emph_bg = C_DIFF_ADD_EMPH_BG;
     let removed_emph_bg = C_DIFF_DEL_EMPH_BG;
 
     let right = content_x + content_w;
-    let mut y = inner.y;
-    let hunk_starts = &app.preview.diff.hunk_starts;
-    // Find the first header once; later headers follow it in navigation order.
-    let mut commit_hunk = is_commit_diff
-        .then(|| hunk_starts.partition_point(|&start| start < app.preview.scroll));
-    let mut hunk_label = String::new();
     // (slot index, row-within-block, screen y) for every visible image row —
     // the blocks render after the text pass, from these anchors.
     let mut image_hits: Vec<(usize, usize, u16)> = Vec::new();
-    for (di, dl) in app.preview.diff.view.iter().enumerate().skip(app.preview.scroll) {
+    let scroll = app.preview.scroll;
+    let mut segments = diff.segs[diff.first_segment_after(scroll)..].iter().peekable();
+    for (di, dl) in diff.view.iter().enumerate().skip(scroll) {
         if y >= inner.bottom() {
             break;
         }
 
-        let skip = if di == app.preview.scroll { app.preview.voffset } else { 0 };
+        let skip = if di == scroll { app.preview.voffset } else { 0 };
 
         match dl.kind {
             DiffLineKind::HunkSpacer => {
-                y += 1;
+                if di != scroll || headers[1] != Some(di + 1) {
+                    y += 1;
+                }
                 continue;
             }
-            DiffLineKind::HunkHeader => {
-                if skip == 0 {
-                    let hunk_num = dl.old_lineno.unwrap_or(0) + 1;
-                    let total = dl.new_lineno.unwrap_or(0);
-                    hunk_label.clear();
-                    write!(hunk_label, " Hunk {hunk_num}/{total}").unwrap();
-                    if let Some(index) = &mut commit_hunk {
-                        *index += 1;
-                        write!(hunk_label, " ({index}/{})", hunk_starts.len()).unwrap();
-                    }
-                    hunk_label.push(' ');
-                    let style = Style::default().fg(C_ACCENT);
-                    let label_x = inner.x + inner.width.saturating_sub(hunk_label.len() as u16) / 2;
-                    let end_x = put_str(f, label_x, y, right, &hunk_label, style);
-                    let buf = f.buffer_mut();
-                    for x in (inner.x..label_x).chain(end_x..right) {
-                        buf[(x, y)].set_symbol("─").set_style(style);
-                    }
+            DiffLineKind::HunkHeader | DiffLineKind::FileHeader => {
+                if !headers.contains(&Some(di)) {
+                    draw_header(f, di, y);
+                    y += 1;
                 }
-                y += 1;
                 continue;
             }
             DiffLineKind::HunkButtons => {
@@ -419,12 +481,7 @@ fn draw_diff(f: &mut Frame, inner: Rect, preview_area: Rect, app: &mut App) {
             }
             DiffLineKind::HunkFooter => {
                 if skip == 0 {
-                    let full_w = (inner.right() - inner.x) as usize;
-                    let footer = "\u{2500}".repeat(full_w);
-                    put_str(
-                        f, inner.x, y, inner.right(), &footer,
-                        Style::default().fg(C_ACCENT),
-                    );
+                    draw_diff_rule(f, inner.x, y, inner.right(), Style::default().fg(C_ACCENT));
                 }
                 y += 1;
                 continue;
@@ -446,55 +503,8 @@ fn draw_diff(f: &mut Frame, inner: Rect, preview_area: Rect, app: &mut App) {
                         .is_some_and(|s| s.spec.old_side);
                     let bg = if old { removed_bg } else { added_bg };
                     let bg_style = Style::default().fg(C_FG).bg(bg);
-                    for bx in inner.x..inner.right() {
-                        f.buffer_mut()[(bx, y)].set_symbol(" ").set_style(bg_style);
-                    }
+                    fill_bg(f, Rect::new(inner.x, y, inner.width, 1), bg_style);
                     image_hits.push((slot, row_within, y));
-                }
-                y += 1;
-                continue;
-            }
-            DiffLineKind::FileHeader => {
-                if skip == 0 {
-                    // `── [M] path/to/file +N -M ───`: status label + stats next
-                    // to the name, mirroring the file list. old/new_lineno carry
-                    // the −/+ counts (see `make_file_header`).
-                    let path: String = dl
-                        .spans
-                        .iter()
-                        .flat_map(|s| s.text().chars())
-                        .collect();
-                    let removed = dl.old_lineno.unwrap_or(0);
-                    let added = dl.new_lineno.unwrap_or(0);
-                    let rule = Style::default().fg(C_ACCENT).add_modifier(Modifier::BOLD);
-                    let r = inner.right();
-                    let mut x = put_str(f, inner.x, y, r, "\u{2500}\u{2500} ", rule);
-
-                    if let Some(st) = dl.file_status {
-                        if let Some(col) = st.color() {
-                            x = put_str(
-                                f, x, y, r, &format!("{} ", st.char()),
-                                Style::default().fg(col).add_modifier(st.modifier() | Modifier::BOLD),
-                            );
-                        }
-                    }
-
-                    x = put_str(f, x, y, r, &format!("{path} "), rule);
-                    if added > 0 {
-                        x = put_str(
-                            f, x, y, r, &format!("+{added} "),
-                            Style::default().fg(C_GIT_ADD).add_modifier(Modifier::BOLD),
-                        );
-                    }
-                    if removed > 0 {
-                        x = put_str(
-                            f, x, y, r, &format!("-{removed} "),
-                            Style::default().fg(C_GIT_DEL).add_modifier(Modifier::BOLD),
-                        );
-                    }
-                    if x < r {
-                        put_str(f, x, y, r, &"\u{2500}".repeat((r - x) as usize), rule);
-                    }
                 }
                 y += 1;
                 continue;
@@ -506,7 +516,8 @@ fn draw_diff(f: &mut Frame, inner: Rect, preview_area: Rect, app: &mut App) {
         // A combined commit diff interleaves many files, each highlighted in its
         // own language; `None` on a row outside any segment (e.g. a binary
         // placeholder line). Added/Unchanged read the new side, Removed the old.
-        let seg = app.preview.diff.seg_for_view(di);
+        while segments.next_if(|seg| seg.view_end <= di).is_some() {}
+        let seg = segments.peek().copied().filter(|seg| seg.view_start <= di);
         let (gutter_style, line_bg, emph_bg, base_fallback, syntax_hl) = match dl.kind {
             DiffLineKind::Added => (
                 line_num_style.bg(added_bg),
@@ -561,11 +572,7 @@ fn draw_diff(f: &mut Frame, inner: Rect, preview_area: Rect, app: &mut App) {
         if skip == 0 {
             if let Some(bg) = line_bg {
                 let bg_style = Style::default().fg(C_FG).bg(bg);
-                for bx in content_x..content_x + content_w {
-                    if bx < inner.right() {
-                        f.buffer_mut()[(bx, y)].set_symbol(" ").set_style(bg_style);
-                    }
-                }
+                fill_bg(f, Rect::new(content_x, y, content_w, 1), bg_style);
             }
         }
 
@@ -622,7 +629,7 @@ fn draw_diff(f: &mut Frame, inner: Rect, preview_area: Rect, app: &mut App) {
     // presentation, just on the tinted field. Undecoded blocks show a
     // one-line note until the background decoder result lands.
     if !image_hits.is_empty() {
-        let img_area = Rect::new(content_x, inner.y, content_w, inner.height);
+        let img_area = Rect::new(content_x, body.y, content_w, body.height);
         for (si, slot) in app.preview.diff.images.iter().enumerate() {
             let Some(&(_, row_within, first_y)) =
                 image_hits.iter().find(|&&(s, _, _)| s == si)
@@ -639,7 +646,7 @@ fn draw_diff(f: &mut Frame, inner: Rect, preview_area: Rect, app: &mut App) {
                     let img_top = top + y_off as i32;
                     let pos = ratatui_image::sliced::SignedPosition {
                         x: x_off as i16,
-                        y: (img_top - inner.y as i32).clamp(i16::MIN as i32, i16::MAX as i32)
+                        y: (img_top - body.y as i32).clamp(i16::MIN as i32, i16::MAX as i32)
                             as i16,
                     };
                     f.render_widget(

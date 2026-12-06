@@ -804,7 +804,8 @@ fn wrapped_previews_keep_search_highlights_after_scrolling() {
         app.preview.voffset = match_column / width;
         term.draw(|frame| draw(frame, &mut app)).unwrap();
         let x = app.sel.text.content_x + (match_column % width) as u16;
-        let cell = &term.backend().buffer()[(x, app.preview.rect.y)];
+        let y = app.preview.rect.y + u16::from(diff_mode);
+        let cell = &term.backend().buffer()[(x, y)];
         assert_eq!(cell.symbol(), "N");
         assert_eq!(cell.bg, C_SEARCH_HL_BG);
         if diff_mode {
@@ -1770,7 +1771,8 @@ fn browser_and_log_selection_exclude_diff_controls_and_images() {
             InlineSpan::new("\u{301}new".into(), false),
         ]),
     ]);
-    app.preview.diff.hunk_starts = Arc::new([0]);
+    app.preview.diff.file_headers = Arc::new([3]);
+    app.preview.diff.hunk_starts = Arc::new([4]);
     let area = Rect::new(0, 0, 50, 8);
     app.preview.rect = area;
     let mut term = Terminal::new(ratatui::backend::TestBackend::new(area.width, area.height)).unwrap();

@@ -182,6 +182,9 @@ pub struct DiffImage {
 pub struct DiffLoadResult {
     // The preview and the navigation cache read the same rows and patches.
     pub view: Arc<[DiffViewLine]>,
+    /// File header rows in display order, including sections without hunks.
+    pub file_headers: Arc<[usize]>,
+    /// First changed row for editable hunks, header row for read-only hunks.
     pub hunk_starts: Arc<[usize]>,
     pub hunks: Arc<[HunkPatch]>,
     /// Per-file highlight segments: one for a single-file diff, one per file
@@ -218,9 +221,10 @@ impl DiffLoadResult {
         use std::mem::size_of;
         let mut n = size_of::<Self>()
             + view_retained_bytes(&self.view)
+            + std::mem::size_of_val(&*self.file_headers)
             + std::mem::size_of_val(&*self.hunk_starts)
             + std::mem::size_of_val(&*self.hunks)
-            + 3 * size_of::<[usize; 2]>()
+            + 4 * size_of::<[usize; 2]>()
             + self.segments.capacity() * size_of::<DiffSegment>()
             + self.images.capacity() * size_of::<DiffImage>();
         for hunk in self.hunks.iter() { n = n.saturating_add(hunk.patch.capacity() + hunk.reverse_patch.capacity()); }

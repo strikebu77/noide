@@ -234,6 +234,7 @@ pub(crate) struct DiffImgSlot {
 #[derive(Default)]
 pub(crate) struct DiffState {
     pub(crate) view: Arc<[DiffViewLine]>,
+    pub(crate) file_headers: Arc<[usize]>,
     pub(crate) hunk_starts: Arc<[usize]>,
     pub(crate) hunk_index: Option<usize>,
     pub(crate) hunks: Arc<[HunkPatch]>,
@@ -252,6 +253,16 @@ pub(crate) struct DiffState {
 }
 
 impl DiffState {
+    pub(crate) fn hunk_header(&self, index: usize) -> usize {
+        // Editable diffs index the first changed row, after the header.
+        self.hunk_starts[index] - usize::from(!self.hunks.is_empty())
+    }
+
+    pub(crate) fn hunk_at_view(&self, row: usize) -> Option<usize> {
+        let editable = usize::from(!self.hunks.is_empty());
+        self.hunk_starts.partition_point(|&start| start <= row + editable).checked_sub(1)
+    }
+
     /// Replace the inline image blocks from a freshly loaded diff. Each
     /// starts undecoded; an idle slice starts the single background decoder
     /// for visible blocks (the image analogue of `set_segments`).
@@ -300,6 +311,11 @@ impl DiffState {
         self.segs[..after].last().filter(|s| s.covers(i))
     }
 
+    /// Index of the first segment whose end falls after `row`.
+    pub(crate) fn first_segment_after(&self, row: usize) -> usize {
+        self.segs.partition_point(|seg| seg.view_end <= row)
+    }
+
     /// Whether any file overlapping the visible window `[scroll, target)` still
     /// owes a row that is on screen. Goes false once the visible files' visible
     /// lines are highlighted — even though `highlighting_pending` may stay true
@@ -308,15 +324,18 @@ impl DiffState {
     /// gate; the two must agree on the same window as `advance_visible_highlights`.
     pub(crate) fn highlight_pending_for(&self, scroll: usize, target: usize) -> bool {
         let clamped = target.min(self.view.len());
-        for s in &self.segs {
-            if s.view_end <= scroll || s.view_start >= clamped {
-                continue; // file not in the visible window
+        for s in &self.segs[self.first_segment_after(scroll)..] {
+            if s.view_start >= clamped {
+                break;
             }
             if !s.hl_inited {
                 // Un-inited but holding text → still owes highlighting.
                 if !s.old.content.is_empty() || !s.new.content.is_empty() {
                     return true;
                 }
+                continue;
+            }
+            if s.old.state.is_none() && s.new.state.is_none() {
                 continue;
             }
             let (max_old, max_new) = self.visible_max_lines(s, scroll, clamped);
@@ -331,14 +350,15 @@ impl DiffState {
     }
 
     /// Highest old/new source line number among `seg`'s rows within the visible
-    /// window `[scroll, clamped)`. FileHeader rows overload the line-number
-    /// fields with their `+N -M` stat counts, so they're excluded.
+    /// window `[scroll, clamped)`. Only source rows carry actual line numbers.
     fn visible_max_lines(&self, seg: &DiffSeg, scroll: usize, clamped: usize) -> (usize, usize) {
+        use crate::git::DiffLineKind::{Added, Removed, Unchanged};
+
         let start = seg.view_start.max(scroll);
         let end = seg.view_end.min(clamped);
         let (mut max_old, mut max_new) = (0usize, 0usize);
         for dl in self.view.get(start..end).unwrap_or(&[]) {
-            if dl.kind == crate::git::DiffLineKind::FileHeader {
+            if !matches!(dl.kind, Added | Removed | Unchanged) {
                 continue;
             }
             if let Some(n) = dl.old_lineno {
@@ -366,10 +386,9 @@ impl DiffState {
         mut keep_going: impl FnMut() -> bool,
     ) {
         let clamped = target.min(self.view.len());
-        for si in 0..self.segs.len() {
-            let (vs, ve) = (self.segs[si].view_start, self.segs[si].view_end);
-            if ve <= scroll || vs >= clamped {
-                continue; // file not in the visible window
+        for si in self.first_segment_after(scroll)..self.segs.len() {
+            if self.segs[si].view_start >= clamped {
+                break;
             }
             if !self.segs[si].hl_inited {
                 self.segs[si].init_highlighters();
@@ -2272,7 +2291,7 @@ impl App {
             Action::ScrollUp | Action::ScrollDown | Action::ScrollPageUp | Action::ScrollPageDown => {
                 self.sel.invalidate_text();
                 let count = if matches!(action, Action::ScrollPageUp | Action::ScrollPageDown) {
-                    self.preview.page_height()
+                    self.preview.page_scroll_height()
                 } else {
                     1
                 };
@@ -2607,6 +2626,7 @@ impl App {
 
     fn apply_diff(&mut self, result: git::diff::DiffLoadResult) {
         self.preview.diff.view = result.view;
+        self.preview.diff.file_headers = result.file_headers;
         self.preview.diff.hunk_starts = result.hunk_starts;
         self.preview.diff.hunks = result.hunks;
         self.preview.diff.max_old_lineno = result.max_old_lineno;
@@ -2620,24 +2640,8 @@ impl App {
 
     // ── Diff navigation ─────────────────────────────────────────
     pub(crate) fn current_hunk_index(&self) -> Option<usize> {
-        if self.preview.diff.hunks.is_empty() { return None; }
-        // If user navigated with n/N, use that
-        if let Some(idx) = self.preview.diff.hunk_index { return Some(idx); }
-
-        let scroll = self.preview.scroll;
-        let bottom = scroll.saturating_add(self.preview.height);
-
-        // Prefer the first hunk whose start is visible in the viewport
-        if let Some(idx) = self.preview.diff.hunk_starts.iter()
-            .position(|&s| s >= scroll && s < bottom)
-        {
-            return Some(idx);
-        }
-        // Fallback: scrolled past a hunk's start but still inside its content
-        let idx = self.preview.diff.hunk_starts.iter()
-            .rposition(|&s| s < scroll)
-            .unwrap_or(0);
-        Some(idx)
+        (!self.preview.diff.hunks.is_empty())
+            .then(|| self.preview.diff.hunk_at_view(self.preview.scroll).unwrap_or(0))
     }
 
 }
@@ -5334,6 +5338,38 @@ mod tests {
             "diff UI must render ' Stage ' button:\n{joined}");
         assert!(joined.contains(" Discard "),
             "diff UI must render ' Discard ' button:\n{joined}");
+    }
+
+    #[test]
+    fn browser_diff_pins_the_hunk_targeted_by_keyboard_actions() {
+        let dir = TestDir::with_initial_commit();
+        let original: String = (1..=12).map(|i| format!("line {i:02}\n")).collect();
+        git_commit_file(&dir, "a.txt", &original);
+        let modified = original.replace("line 03", "edit 03").replace("line 08", "edit 08");
+        fs::write(dir.join("a.txt"), modified).unwrap();
+        let mut app = dir.app_with_status();
+        app.state.select(Some(unstaged_idx(&app, "a.txt")));
+        app.update_preview_auto();
+
+        app.apply(Action::NextHunk);
+        for _ in 0..2 {
+            app.apply(Action::ScrollDown);
+        }
+        let screen = vt_screenshot(&mut app, 100, 25);
+        let top = usize::from(app.preview.rect.y);
+        assert!(screen[top].contains("─ Hunk 1/2 ─"));
+        assert!(screen[top + 1].contains("edit 03"));
+        assert!(screen.iter().any(|row| row.contains("─ Hunk 2/2 ─")));
+        let key = |code| crossterm::event::KeyEvent::new(code, NONE);
+        input::process_key(&mut app, key(KeyCode::Char('x')));
+        assert_eq!(app.dialog.confirm_discard_hunk.as_ref().unwrap().index, 0);
+        input::process_key(&mut app, key(KeyCode::Esc));
+
+        app.apply(Action::NextHunk);
+        app.apply(Action::ScrollDown);
+        let screen = vt_screenshot(&mut app, 100, 25);
+        assert!(screen[top].contains("─ Hunk 2/2 ─"));
+        assert!(screen[top + 1].contains("line 08"));
     }
 
     #[test]
@@ -8112,10 +8148,12 @@ mod tests {
         let original: String = (1..=30).map(|i| format!("line {i:02}\n")).collect();
         git_commit_file(&dir, "a.txt", "old\n");
         git_commit_file(&dir, "b.txt", &original);
+        git_commit_file(&dir, "c.bin", "\0old");
         fs::write(dir.join("a.txt"), "new\n").unwrap();
         let modified = original.replace("line 05", "edit 05").replace("line 25", "edit 25");
         fs::write(dir.join("b.txt"), modified).unwrap();
-        git_run(&dir, &["add", "a.txt", "b.txt"]);
+        fs::write(dir.join("c.bin"), b"\0new").unwrap();
+        git_run(&dir, &["add", "a.txt", "b.txt", "c.bin"]);
         git_run(&dir, &["commit", "-qm", "edit both files"]);
 
         let mut app = dir.app_with_status();
@@ -8124,10 +8162,32 @@ mod tests {
         for label in ["Hunk 1/1 (1/3)", "Hunk 1/2 (2/3)", "Hunk 2/2 (3/3)"] {
             assert!(screen.contains(label), "missing {label} from commit diff");
         }
+        let check_headers = |app: &mut App, path: &str, hunk: &str| {
+            let screen = vt_screenshot(app, 80, 24);
+            let top = usize::from(app.preview.rect.y);
+            assert!(screen[top].contains(path), "wrong file header: {}", screen[top]);
+            assert!(screen[top + 1].contains(hunk), "wrong hunk header: {}", screen[top + 1]);
+            assert_eq!(screen.iter().filter(|row| row.contains(hunk)).count(), 1);
+        };
+        check_headers(&mut app, "a.txt", "Hunk 1/1 (1/3)");
+        for _ in 0..3 {
+            app.apply(Action::ScrollDown);
+        }
+        check_headers(&mut app, "a.txt", "Hunk 1/1 (1/3)");
         app.apply(Action::NextHunk);
+        check_headers(&mut app, "b.txt", "Hunk 1/2 (2/3)");
         app.apply(Action::NextHunk);
-        let screen = vt_screenshot(&mut app, 80, 24).join("\n");
-        assert!(screen.contains("Hunk 2/2 (3/3)"));
+        check_headers(&mut app, "b.txt", "Hunk 2/2 (3/3)");
+        let binary = *app.preview.diff.file_headers.last().unwrap();
+        for _ in app.preview.scroll..binary {
+            app.apply(Action::ScrollDown);
+        }
+        let screen = vt_screenshot(&mut app, 80, 24);
+        let top = usize::from(app.preview.rect.y);
+        assert!(screen[top].contains("c.bin"));
+        assert!(screen[top + 1].contains("Binary file"));
+        app.apply(Action::ScrollUp);
+        check_headers(&mut app, "b.txt", "Hunk 2/2 (3/3)");
 
         app.git_mode.toggle_selected();
         git_mode_sync_file_load(&mut app);
@@ -8141,6 +8201,12 @@ mod tests {
             assert!(screen.contains(label), "missing {label} from file diff");
             assert!(!screen.contains(&format!("{label} (")));
         }
+        app.apply(Action::NextHunk);
+        app.apply(Action::ScrollDown);
+        app.apply(Action::ScrollDown);
+        let screen = vt_screenshot(&mut app, 80, 24);
+        let top = usize::from(app.preview.rect.y);
+        assert!(screen[top].contains("─ Hunk 2/2 ─"));
     }
 
     #[test]
@@ -8223,9 +8289,17 @@ mod tests {
         // Lazy: nothing is highlighted until a file scrolls on screen.
         assert!(!segs[0].hl_inited && !segs[1].hl_inited, "segments start un-highlighted");
 
+        // A hunk header carries counts, so it alone needs no highlighted lines.
+        let start = segs[1].view_start;
+        assert_eq!(app.preview.diff.view[start].kind, crate::git::DiffLineKind::HunkHeader);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        app.preview.diff.advance_visible_highlights(start, start + 1, deadline, || true);
+        assert!(!app.preview.diff.segs[0].hl_inited);
+        assert!(app.preview.diff.segs[1].new.spans.is_empty());
+        assert!(!app.preview.diff.highlight_pending_for(start, start + 1));
+
         // Drive highlighting the way the event loop does, across the whole view.
         let total = app.preview.diff.view.len();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         app.preview.diff.advance_visible_highlights(0, total, deadline, || true);
 
         // Both files are now highlighted in their own language (new side populated).
