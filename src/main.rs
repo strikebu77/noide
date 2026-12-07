@@ -5355,11 +5355,11 @@ mod tests {
                 .collect::<String>()
         };
         let header = read_header(&mut app, &mut term);
-        assert!(header.starts_with("M settings.toml ─"));
+        assert!(header.starts_with(" M settings.toml ─"));
         assert!(header.ends_with("─ +3 -2"));
         let area = app.preview.rect;
         let buffer = term.backend().buffer();
-        assert_eq!(buffer[(area.x, area.y)].fg, C_GIT_MOD);
+        assert_eq!(buffer[(area.x + 1, area.y)].fg, C_GIT_MOD);
         assert_eq!(buffer[(area.right() - 5, area.y)].fg, C_GIT_ADD);
         assert_eq!(buffer[(area.right() - 2, area.y)].fg, C_GIT_DEL);
         assert!(!app.sel.text.starts_at(ratatui::layout::Position::new(app.sel.text.content_x, area.y)));
@@ -5374,7 +5374,7 @@ mod tests {
         let mut app = dir.app_with_status();
         app.state.select(Some(unstaged_idx(&app, "settings.toml")));
         app.update_preview_auto();
-        assert!(read_header(&mut app, &mut term).starts_with("settings.toml ─"));
+        assert!(read_header(&mut app, &mut term).starts_with(" settings.toml ─"));
         git_mode_sync_load(&mut app);
         assert_eq!(read_header(&mut app, &mut term), header);
     }

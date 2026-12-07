@@ -323,8 +323,8 @@ fn draw_file_header(
 ) {
     let right = area.right();
     let rule = Style::default().fg(C_ACCENT).add_modifier(Modifier::BOLD);
-    let mut x = area.x;
-    if area.width >= 3 && let Some(color) = status.color() {
+    let mut x = area.x.saturating_add(1).min(right);
+    if right - x >= 3 && let Some(color) = status.color() {
         x = put_str(
             f, x, y, right, &format!("{} ", status.char()),
             Style::default().fg(color).add_modifier(status.modifier() | Modifier::BOLD),
@@ -886,8 +886,9 @@ mod tests {
             draw_file_header(f, area, 0, "資料/長いファイル名.txt", GitFileStatus::Modified, (12, 9));
         }).unwrap();
         let cell = |x| frame.buffer[(x, 0)].symbol();
-        assert_eq!(cell(0), "M");
-        assert!((2..10).any(|x| cell(x) == "…"));
+        assert_eq!(cell(0), " ");
+        assert_eq!(cell(1), "M");
+        assert!((3..10).any(|x| cell(x) == "…"));
         assert_eq!(cell(10), "─");
         let counts: String = (12..area.right()).map(cell).collect();
         assert_eq!(counts, "+12 -9");
