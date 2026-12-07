@@ -14,11 +14,11 @@ use crate::git::DiffLineKind;
 use crate::git::diff::{DiffLineSources, DiffViewLine};
 use crate::git_mode::RowIdentity;
 use crate::ui::helpers::{
-    button_style, copy_button_style, fill_bg, put_str, render_centered, render_line_wrapped,
-    render_stream_row,
+    abbreviate_path, button_style, copy_button_style, diff_stat_spans, fill_bg, put_str,
+    render_centered, render_line_wrapped, render_stream_row,
 };
 use crate::{
-    App, CopyRequest, HunkButtonRect, PressedButton, SelectionState,
+    App, CopyRequest, GitFileStatus, HunkButtonRect, PressedButton, SelectionState,
     C_ACCENT, C_ACCENT_DARK, C_BTN_DISCARD_BG, C_BTN_DISCARD_FG,
     C_BTN_STAGE_BG, C_BTN_STAGE_FG, C_DIFF_ADD_BG, C_DIFF_ADD_EMPH_BG,
     C_DIFF_DEL_BG, C_DIFF_DEL_EMPH_BG, C_FG, C_FG_MUTED, C_GIT_ADD, C_GIT_DEL,
@@ -162,12 +162,30 @@ pub(crate) fn draw_preview(f: &mut Frame, preview_area: Rect, app: &mut App) {
         app.sel.clear_selection();
     }
     app.sel.text.reset(preview_area);
+    app.preview.rect = preview_area;
     if preview_area.is_empty() {
+        app.preview.height = 0;
         app.preview.content_w = 0;
         return;
     }
     fill_bg(f, preview_area, Style::default().fg(C_FG));
     let is_diff = !app.preview.diff.view.is_empty();
+    let preview_area = if !is_diff && !app.git_mode.active
+        && let Some(entry) = app.selected_entry().filter(|entry| !entry.is_dir)
+    {
+        let (added, removed) = entry.diff_stat.unwrap_or_default();
+        draw_file_header(f, preview_area, preview_area.y, &entry.name, entry.git_status,
+            (added as usize, removed as usize));
+        Rect { y: preview_area.y + 1, height: preview_area.height - 1, ..preview_area }
+    } else {
+        preview_area
+    };
+    app.preview.height = usize::from(preview_area.height);
+    if preview_area.is_empty() {
+        app.preview.content_w = 0;
+        return;
+    }
+
     let has_preview = is_diff || !app.preview.content.is_empty();
     let path = if !is_diff && (has_preview || app.preview.stream.is_some()) {
         app.preview.main_source.as_deref().map(|path| Arc::from(app.relative_path(path)))
@@ -230,12 +248,6 @@ fn draw_line_number(
 /// Only paints a prepared protocol. Decode, quality resize and encoding are
 /// background work scheduled by `advance_pending_images`, including resize.
 fn draw_pane_image(f: &mut Frame, area: Rect, app: &mut App) {
-    // Same one-column left inset as the text preview.
-    let inner = Rect {
-        x: area.x + 1,
-        width: area.width.saturating_sub(2),
-        ..area
-    };
     let Some(st) = &app.preview.image else { return };
     match st {
         crate::img::PaneImg::Pending { .. } | crate::img::PaneImg::Loading { .. } => {
@@ -243,8 +255,8 @@ fn draw_pane_image(f: &mut Frame, area: Rect, app: &mut App) {
         }
         crate::img::PaneImg::Failed(msg) => render_centered(f, area, msg),
         crate::img::PaneImg::Ready { dims, proto, .. } => {
-            // Bottom row is a dim `W×H` caption; the image fits above it.
-            let img_box = Rect { height: inner.height.saturating_sub(1), ..inner };
+            let size = crate::img::pane_image_size(app.preview.rect);
+            let img_box = Rect::new(area.x + 1, area.y, size.width, size.height);
             if img_box.width > 0 && img_box.height > 0 {
                 match proto {
                     Some((p, _, _)) if p.size().width <= img_box.width
@@ -276,7 +288,7 @@ fn draw_pane_image(f: &mut Frame, area: Rect, app: &mut App) {
 
 // ── Diff rendering ─────────────────────────────────────────────
 
-fn draw_diff_rule(f: &mut Frame, x: u16, y: u16, right: u16, style: Style) {
+fn draw_rule(f: &mut Frame, x: u16, y: u16, right: u16, style: Style) {
     if x == right {
         return;
     }
@@ -302,30 +314,39 @@ fn draw_hunk_header(
     let style = Style::default().fg(C_ACCENT);
     let x = area.x + area.width.saturating_sub(label.len() as u16) / 2;
     let end = put_str(f, x, y, area.right(), label, style);
-    draw_diff_rule(f, area.x, y, x, style);
-    draw_diff_rule(f, end, y, area.right(), style);
+    draw_rule(f, area.x, y, x, style);
+    draw_rule(f, end, y, area.right(), style);
 }
 
-fn draw_diff_file_header(f: &mut Frame, area: Rect, y: u16, row: &DiffViewLine) {
+fn draw_file_header(
+    f: &mut Frame, area: Rect, y: u16, name: &str, status: GitFileStatus, stats: (usize, usize),
+) {
     let right = area.right();
     let rule = Style::default().fg(C_ACCENT).add_modifier(Modifier::BOLD);
-    let mut x = put_str(f, area.x, y, right, "── ", rule);
-    if let Some(status) = row.file_status && let Some(color) = status.color() {
+    let mut x = area.x;
+    if area.width >= 3 && let Some(color) = status.color() {
         x = put_str(
             f, x, y, right, &format!("{} ", status.char()),
             Style::default().fg(color).add_modifier(status.modifier() | Modifier::BOLD),
         );
     }
-    x = put_str(f, x, y, right, &row.text(), rule);
-    x = put_str(f, x, y, right, " ", rule);
-    // The header stores removal and addition counts in the line-number fields.
-    for (count, sign, color) in [(row.new_lineno, '+', C_GIT_ADD), (row.old_lineno, '-', C_GIT_DEL)] {
-        if let Some(count) = count.filter(|&count| count > 0) {
-            x = put_str(f, x, y, right, &format!("{sign}{count} "),
-                Style::default().fg(color).add_modifier(Modifier::BOLD));
+
+    let stats = diff_stat_spans(stats, Modifier::BOLD);
+    let stats_width = stats.iter().flatten().map(|span| span.width() as u16).sum::<u16>();
+    // Keep room for the name and a space on each side of the rule.
+    let show_stats = stats_width != 0 && right - x >= stats_width + 4;
+    let stats_x = if show_stats { right - stats_width } else { right };
+    let name_width = stats_x - x - if show_stats { 3 } else { 0 };
+    let name = abbreviate_path(Path::new(name), name_width);
+    let (end, _) = f.buffer_mut().set_stringn(x, y, name, usize::from(name_width), rule);
+    let rule_end = stats_x - u16::from(show_stats);
+    draw_rule(f, end.saturating_add(1).min(rule_end), y, rule_end, rule);
+    if show_stats {
+        x = stats_x;
+        for span in stats.iter().flatten() {
+            x = put_str(f, x, y, right, span.content.as_ref(), span.style);
         }
     }
-    draw_diff_rule(f, x, y, right, rule);
 }
 
 fn draw_diff(f: &mut Frame, inner: Rect, preview_area: Rect, app: &mut App) {
@@ -361,7 +382,9 @@ fn draw_diff(f: &mut Frame, inner: Rect, preview_area: Rect, app: &mut App) {
     let mut draw_header = |f: &mut Frame, i: usize, y| {
         let row = &diff.view[i];
         if row.kind == DiffLineKind::FileHeader {
-            draw_diff_file_header(f, inner, y, row);
+            // File header fields store line counts in place of source line numbers.
+            draw_file_header(f, preview_area, y, &row.text(), row.file_status.unwrap_or_default(),
+                (row.new_lineno.unwrap_or(0), row.old_lineno.unwrap_or(0)));
         } else {
             let commit_hunk = if is_commit_diff {
                 diff.hunk_starts.binary_search(&i).ok()
@@ -480,7 +503,7 @@ fn draw_diff(f: &mut Frame, inner: Rect, preview_area: Rect, app: &mut App) {
             }
             DiffLineKind::HunkFooter => {
                 if skip == 0 {
-                    draw_diff_rule(f, inner.x, y, inner.right(), Style::default().fg(C_ACCENT));
+                    draw_rule(f, inner.x, y, inner.right(), Style::default().fg(C_ACCENT));
                 }
                 y += 1;
                 continue;
@@ -854,6 +877,21 @@ fn draw_file_preview(f: &mut Frame, inner: Rect, app: &mut App, source: Option<L
 mod tests {
     use super::*;
     use crate::search::SearchHit;
+
+    #[test]
+    fn file_header_reserves_the_rule_and_right_counts_for_wide_names() {
+        let area = Rect::new(0, 0, 18, 1);
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(area.width, 1)).unwrap();
+        let frame = term.draw(|f| {
+            draw_file_header(f, area, 0, "資料/長いファイル名.txt", GitFileStatus::Modified, (12, 9));
+        }).unwrap();
+        let cell = |x| frame.buffer[(x, 0)].symbol();
+        assert_eq!(cell(0), "M");
+        assert!((2..10).any(|x| cell(x) == "…"));
+        assert_eq!(cell(10), "─");
+        let counts: String = (12..area.right()).map(cell).collect();
+        assert_eq!(counts, "+12 -9");
+    }
 
     fn spans(pieces: &[(&str, u8)]) -> Vec<(String, Style)> {
         pieces

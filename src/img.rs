@@ -177,7 +177,8 @@ pub(crate) struct RenderResult {
 }
 
 pub(crate) fn pane_image_size(area: Rect) -> Size {
-    Size::new(area.width.saturating_sub(2), area.height.saturating_sub(1))
+    // The file title and the dimensions caption each occupy one row.
+    Size::new(area.width.saturating_sub(2), area.height.saturating_sub(2))
 }
 
 struct DecodeJob {

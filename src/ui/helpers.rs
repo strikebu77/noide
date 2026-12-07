@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 
@@ -444,17 +445,19 @@ pub(crate) fn render_footer<'a>(
 }
 
 /// Keep the filename when it fits alongside the first glyph and ellipsis.
-fn abbreviate_path(path: &Path, width: u16) -> String {
+pub(super) fn abbreviate_path(path: &Path, width: u16) -> Cow<'_, str> {
     use unicode_segmentation::UnicodeSegmentation;
 
     if width == 0 {
-        return String::new();
+        return Cow::Borrowed("");
     }
-    let path_text = path.to_string_lossy();
-    let text = safe_text(&path_text);
+    let text = match path.to_str() {
+        Some(text) => safe_text(text),
+        None => Cow::Owned(safe_text(&path.to_string_lossy()).into_owned()),
+    };
     let columns = |s: &str| s.graphemes(true).map(CellWidth::cell_width).fold(0, u16::saturating_add);
     if columns(&text) <= width {
-        return text.into_owned();
+        return text;
     }
 
     let first_width = text.graphemes(true).next().map_or(0, CellWidth::cell_width);
@@ -476,7 +479,7 @@ fn abbreviate_path(path: &Path, width: u16) -> String {
         remaining = rest;
         prefix = index + glyph.len();
     }
-    format!("{}…{}", &text[..prefix], &text[suffix..])
+    Cow::Owned(format!("{}…{}", &text[..prefix], &text[suffix..]))
 }
 
 pub(crate) fn render_copy_feedback(
@@ -900,6 +903,17 @@ pub(crate) enum EntryView {
     GitLog,
 }
 
+pub(super) fn diff_stat_spans(
+    (added, removed): (usize, usize), modifier: Modifier,
+) -> [Option<Span<'static>>; 3] {
+    let style = |color| Style::default().fg(color).add_modifier(modifier);
+    [
+        (added > 0).then(|| Span::styled(format!("+{added}"), style(C_GIT_ADD))),
+        (added > 0 && removed > 0).then(|| Span::styled(" ", Style::default().fg(C_FG))),
+        (removed > 0).then(|| Span::styled(format!("-{removed}"), style(C_GIT_DEL))),
+    ]
+}
+
 pub(crate) fn render_entry_item(
     entry: &Entry,
     selected: bool,
@@ -966,12 +980,8 @@ pub(crate) fn render_entry_item(
     if added == 0 && removed == 0 && !empty {
         return ListItem::new(wrap_file_spans(spans, prefix, width));
     }
-    let right = [
-        (added > 0).then(|| Span::styled(format!("+{added}"), style(C_GIT_ADD).add_modifier(bold))),
-        (added > 0 && removed > 0).then(|| Span::styled(" ", style(C_FG))),
-        (removed > 0).then(|| Span::styled(format!("-{removed}"), style(C_GIT_DEL).add_modifier(bold))),
-        empty.then(|| Span::styled("empty", style(C_FG_DIM).add_modifier(bold))),
-    ];
+    let [adds, space, dels] = diff_stat_spans((added as usize, removed as usize), bold);
+    let right = [adds, space, dels, empty.then(|| Span::styled("empty", style(C_FG_DIM).add_modifier(bold)))];
     let name_end = spans.len();
     let used = spans.iter().chain(right.iter().flatten()).map(Span::width).sum::<usize>();
     push_padding(&mut spans, width.saturating_sub(used + 1).max(1), style(C_FG));

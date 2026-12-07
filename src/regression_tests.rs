@@ -217,7 +217,7 @@ fn search_result_navigation_clears_the_previous_text_selection() {
     let mut term = Terminal::new(ratatui::backend::TestBackend::new(120, 30)).unwrap();
     let frame = term.draw(|frame| draw(frame, &mut app)).unwrap();
     let x = app.sel.text.content_x;
-    let y = app.preview.rect.y;
+    let y = app.preview.rect.y + 1;
     let selection = Selection { anchor: (x, y), end: (x + 4, y) };
     app.sel.selection = Some(selection);
     assert_eq!(app.sel.text.copy(frame.buffer, selection).as_deref(), Some("alpha"));
@@ -804,7 +804,7 @@ fn wrapped_previews_keep_search_highlights_after_scrolling() {
         app.preview.voffset = match_column / width - usize::from(diff_mode);
         term.draw(|frame| draw(frame, &mut app)).unwrap();
         let x = app.sel.text.content_x + (match_column % width) as u16;
-        let y = app.preview.rect.y + u16::from(diff_mode);
+        let y = app.preview.rect.y + 1;
         let cell = &term.backend().buffer()[(x, y)];
         assert_eq!(cell.symbol(), "N");
         assert_eq!(cell.bg, C_SEARCH_HL_BG);
@@ -1256,7 +1256,7 @@ fn browser_copies_paths_from_a_repository_subdirectory() {
 
     let mut term = Terminal::new(ratatui::backend::TestBackend::new(100, 24)).unwrap();
     let frame = term.draw(|f| draw(f, &mut app)).unwrap();
-    let (column, row) = (app.preview.rect.x + 1, app.preview.rect.y);
+    let (column, row) = (app.preview.rect.x + 1, app.preview.rect.y + 1);
     assert_eq!(frame.buffer[(column, row)].symbol(), "1");
     assert!(!frame.buffer[(column, row)].modifier.contains(Modifier::UNDERLINED));
     for kind in [MouseEventKind::Down(MouseButton::Left), MouseEventKind::Up(MouseButton::Left)] {
@@ -1689,18 +1689,19 @@ fn selection_uses_release_position_and_copies_wrapped_unicode_text() {
     let mut term = Terminal::new(ratatui::backend::TestBackend::new(area.width, area.height)).unwrap();
     let frame = term.draw(|f| ui::preview::draw_preview(f, area, &mut app)).unwrap();
     let x = app.sel.text.content_x;
+    let top = area.y + 1;
     let mouse = |app: &mut App, kind, column, row| {
         input::process_mouse(app, MouseEvent { kind, column, row, modifiers: KeyModifiers::NONE });
     };
     let left = MouseButton::Left;
-    mouse(&mut app, MouseEventKind::Down(left), x + 3, 0); // continuation of 字
-    mouse(&mut app, MouseEventKind::Up(left), x + 3, 0);
+    mouse(&mut app, MouseEventKind::Down(left), x + 3, top); // continuation of 字
+    mouse(&mut app, MouseEventKind::Up(left), x + 3, top);
     assert_eq!(app.sel.text.copy(frame.buffer, app.sel.selection.unwrap()).as_deref(), Some("字"));
 
-    mouse(&mut app, MouseEventKind::Down(left), x + 1, 4);
-    mouse(&mut app, MouseEventKind::Drag(left), x + 3, 0);
-    mouse(&mut app, MouseEventKind::Up(left), x + 2, 0);
-    mouse(&mut app, MouseEventKind::Drag(left), x + 1, 0); // no button press in progress
+    mouse(&mut app, MouseEventKind::Down(left), x + 1, top + 4);
+    mouse(&mut app, MouseEventKind::Drag(left), x + 3, top);
+    mouse(&mut app, MouseEventKind::Up(left), x + 2, top);
+    mouse(&mut app, MouseEventKind::Drag(left), x + 1, top); // no button press in progress
     input::process_key(&mut app, KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
     assert!(matches!(app.sel.copy_requested, Some(CopyRequest::Selection(_))));
     assert_eq!(
@@ -1708,16 +1709,16 @@ fn selection_uses_release_position_and_copies_wrapped_unicode_text() {
         Some("字e\u{301}👩‍💻  Z  \n\nla"),
     );
     let frame = term.draw(|f| ui::preview::draw_preview(f, area, &mut app)).unwrap();
-    assert!(frame.buffer[(x + 2, 0)].modifier.contains(Modifier::REVERSED));
-    assert!(frame.buffer[(x + 3, 0)].modifier.contains(Modifier::REVERSED));
-    assert!(!frame.buffer[(x + 1, 0)].modifier.contains(Modifier::REVERSED));
+    assert!(frame.buffer[(x + 2, top)].modifier.contains(Modifier::REVERSED));
+    assert!(frame.buffer[(x + 3, top)].modifier.contains(Modifier::REVERSED));
+    assert!(!frame.buffer[(x + 1, top)].modifier.contains(Modifier::REVERSED));
     input::process_key(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
     assert!(app.sel.selection.is_none());
 
-    mouse(&mut app, MouseEventKind::Down(left), x, 0);
+    mouse(&mut app, MouseEventKind::Down(left), x, top);
     input::process_key(&mut app, KeyEvent::new(KeyCode::Down, KeyModifiers::SHIFT));
     assert!(app.sel.selection.is_none());
-    assert!(!app.sel.text.starts_at(ratatui::layout::Position::new(x, 0)));
+    assert!(!app.sel.text.starts_at(ratatui::layout::Position::new(x, top)));
 }
 
 #[test]
@@ -1742,7 +1743,7 @@ fn streamed_selection_copies_across_wraps_and_blank_lines() {
     }
     let frame = term.draw(|f| ui::preview::draw_preview(f, area, &mut app)).unwrap();
     let x = app.sel.text.content_x;
-    let selection = Selection { anchor: (x, 0), end: (x + 3, 3) };
+    let selection = Selection { anchor: (x, 1), end: (x + 3, 4) };
     assert_eq!(
         app.sel.text.copy(frame.buffer, selection).as_deref(),
         Some("ab字e\u{301}👩‍💻Z  \n\nlast"),

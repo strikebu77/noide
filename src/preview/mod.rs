@@ -23,8 +23,9 @@ pub(crate) struct PreviewState {
     pub(crate) voffset: usize,
     /// Text content width (for visual row calculations).
     pub(crate) content_w: usize,
-    /// Visible height of the preview area (for scroll clamping).
+    /// Visible height of the scrollable preview, below a file title if present.
     pub(crate) height: usize,
+    /// Full preview pane, including the title for mouse hit-testing.
     pub(crate) rect: Rect,
     /// Byte range of every logical line in `content` (mirrors `str::lines()`
     /// semantics — ranges exclude the trailing `\n`/`\r\n`). Rebuilt whenever

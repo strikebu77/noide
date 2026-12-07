@@ -102,9 +102,7 @@ pub(crate) fn draw_git_mode(f: &mut Frame, area: Rect, app: &mut App) {
         ..preview_full
     };
 
-    app.preview.rect = preview_rect;
     app.git_mode.list_rect = list_area;
-    app.preview.height = preview_rect.height as usize;
 
     draw_commit_list(f, list_area, app);
     render_hline(f, panes[1]);
