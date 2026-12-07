@@ -804,7 +804,7 @@ fn wrapped_previews_keep_search_highlights_after_scrolling() {
         app.preview.voffset = match_column / width - usize::from(diff_mode);
         term.draw(|frame| draw(frame, &mut app)).unwrap();
         let x = app.sel.text.content_x + (match_column % width) as u16;
-        let y = app.preview.rect.y + 1;
+        let y = app.preview.rect.y + 1 + u16::from(diff_mode);
         let cell = &term.backend().buffer()[(x, y)];
         assert_eq!(cell.symbol(), "N");
         assert_eq!(cell.bg, C_SEARCH_HL_BG);
@@ -1804,14 +1804,14 @@ fn browser_and_log_selection_exclude_diff_controls_and_images() {
 fn short_diff_preview_keeps_its_footer_inside_the_pane() {
     let (_fixture, mut app, _) = refresh_fixture();
     assert_eq!(app.preview.diff.hunk_starts.len(), 1);
-    for height in [1, 2, 3] {
+    for height in [1, 2, 3, 4] {
         let area = Rect::new(0, 0, 60, height);
         let mut term = Terminal::new(ratatui::backend::TestBackend::new(area.width, area.height)).unwrap();
         term.draw(|f| ui::preview::draw_preview(f, area, &mut app)).unwrap();
         let bottom: String = (0..area.width)
             .map(|x| term.backend().buffer()[(x, height - 1)].symbol())
             .collect();
-        assert_eq!(bottom.contains("Hunk 1/1"), height == 3);
+        assert_eq!(bottom.contains("Hunk 1/1"), height == 4);
     }
 }
 

@@ -12,7 +12,7 @@ use ratatui::{
 
 use crate::git::DiffLineKind;
 use crate::git::diff::{DiffLineSources, DiffViewLine};
-use crate::git_mode::RowIdentity;
+use crate::git_mode::{GitRow, RowIdentity};
 use crate::ui::helpers::{
     abbreviate_path, button_style, copy_button_style, diff_stat_spans, fill_bg, put_str,
     render_centered, render_line_wrapped, render_stream_row,
@@ -170,11 +170,20 @@ pub(crate) fn draw_preview(f: &mut Frame, preview_area: Rect, app: &mut App) {
     }
     fill_bg(f, preview_area, Style::default().fg(C_FG));
     let is_diff = !app.preview.diff.view.is_empty();
-    let preview_area = if !is_diff && !app.git_mode.active
-        && let Some(entry) = app.selected_entry().filter(|entry| !entry.is_dir)
+    let file = if app.git_mode.active {
+        match app.git_mode.current_row() {
+            Some(GitRow::File { entry, .. } | GitRow::WorkingFile { entry, .. }) => Some(entry),
+            _ => None,
+        }
+    } else {
+        app.selected_entry()
+    };
+    let preview_area = if app.preview.diff.file_headers.is_empty()
+        && let Some(entry) = file.filter(|entry| !entry.is_dir)
     {
+        let name = if app.git_mode.active { &entry.rel_path } else { &entry.name };
         let (added, removed) = entry.diff_stat.unwrap_or_default();
-        draw_file_header(f, preview_area, preview_area.y, &entry.name, entry.git_status,
+        draw_file_header(f, preview_area, preview_area.y, name, entry.git_status,
             (added as usize, removed as usize));
         Rect { y: preview_area.y + 1, height: preview_area.height - 1, ..preview_area }
     } else {

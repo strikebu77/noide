@@ -2058,9 +2058,8 @@ impl App {
             return None;
         }
         Some(img::ImgLayout {
-            // The label row shares the pane with the block, so label + image
-            // field together fill the pane exactly — one page per side.
-            max_rows: self.preview.rect.height.saturating_sub(1).max(1),
+            // The pinned file title and the side's label each take one row.
+            max_rows: self.preview.rect.height.saturating_sub(2).max(1),
         })
     }
 
@@ -3956,12 +3955,12 @@ mod tests {
         );
 
         // A draw establishes geometry; the post-draw relayout rebuilds the
-        // block at the full pane height minus the label row — the file-view
+        // block at the full pane height minus the title and label — the file-view
         // presentation (the image itself fits and centers inside the field).
         app.preview.content_w = 40;
         app.preview.rect = Rect::new(0, 0, 44, 18);
         assert!(app.relayout_images_if_needed());
-        assert_eq!(app.preview.diff.images[0].spec.rows, 17);
+        assert_eq!(app.preview.diff.images[0].spec.rows, 16);
         assert!(
             !app.relayout_images_if_needed(),
             "settles after one rebuild for the same geometry"
@@ -3970,7 +3969,7 @@ mod tests {
         // Pane height changes re-derive the row budget.
         app.preview.rect.height = 10;
         assert!(app.relayout_images_if_needed());
-        assert_eq!(app.preview.diff.images[0].spec.rows, 9);
+        assert_eq!(app.preview.diff.images[0].spec.rows, 8);
     }
 
     #[test]
@@ -5337,7 +5336,7 @@ mod tests {
     }
 
     #[test]
-    fn browser_file_preview_and_combined_commit_diff_share_the_file_header() {
+    fn browser_and_commit_previews_share_the_file_header() {
         let dir = TestDir::with_initial_commit();
         let context = "unchanged\n".repeat(30);
         git_commit_file(&dir, "settings.toml", &format!("old A\nold B\n{context}"));
@@ -5345,7 +5344,6 @@ mod tests {
         let mut app = dir.app_with_status();
         app.state.select(Some(unstaged_idx(&app, "settings.toml")));
         app.update_preview_auto();
-        app.apply(Action::ToggleDiff);
 
         let mut term = test_terminal();
         let read_header = |app: &mut App, term: &mut Terminal<ratatui::backend::TestBackend>| {
@@ -5354,6 +5352,7 @@ mod tests {
             (area.x..area.right()).map(|x| term.backend().buffer()[(x, area.y)].symbol())
                 .collect::<String>()
         };
+        assert!(app.preview.diff_mode);
         let header = read_header(&mut app, &mut term);
         assert!(header.starts_with(" M settings.toml ─"));
         assert!(header.ends_with("─ +3 -2"));
@@ -5365,6 +5364,8 @@ mod tests {
         assert!(!app.sel.text.starts_at(ratatui::layout::Position::new(app.sel.text.content_x, area.y)));
         assert_eq!(app.preview.page_height(), usize::from(area.height - 1));
 
+        app.apply(Action::ToggleDiff);
+        assert_eq!(read_header(&mut app, &mut term), header);
         app.apply(Action::ScrollPageDown);
         assert_eq!(app.preview.scroll, usize::from(area.height - 1));
         assert_eq!(read_header(&mut app, &mut term), header);
@@ -5376,6 +5377,16 @@ mod tests {
         app.update_preview_auto();
         assert!(read_header(&mut app, &mut term).starts_with(" settings.toml ─"));
         git_mode_sync_load(&mut app);
+        assert_eq!(read_header(&mut app, &mut term), header);
+        app.git_mode.toggle_selected();
+        git_mode_sync_file_load(&mut app);
+        let file = app.git_mode.rows.iter().position(|row| {
+            matches!(row, git_mode::GitRow::File { entry, .. } if entry.rel_path == "settings.toml")
+        }).unwrap();
+        app.git_mode.select_row(file);
+        app.git_mode_refresh_preview();
+        assert_eq!(read_header(&mut app, &mut term), header);
+        app.apply(Action::ScrollDown);
         assert_eq!(read_header(&mut app, &mut term), header);
     }
 
@@ -5393,7 +5404,8 @@ mod tests {
         app.apply(Action::NextHunk);
         app.apply(Action::ScrollDown);
         let screen = vt_screenshot(&mut app, 100, 25);
-        let top = usize::from(app.preview.rect.y);
+        let top = usize::from(app.preview.rect.y) + 1;
+        assert!(screen[top - 1].contains(" M a.txt ─"));
         assert!(screen[top].contains("─ Hunk 1/2 ─"));
         assert!(screen[top + 1].contains("edit 03"));
         assert!(screen.iter().any(|row| row.contains("─ Hunk 2/2 ─")));
@@ -7367,6 +7379,8 @@ mod tests {
         app.update_preview_auto();
         assert!(app.preview.diff_mode, "precondition: diff mode");
 
+        // Bring the action row into view below the pinned file title.
+        app.apply(Action::NextHunk);
         let mut term = test_terminal();
         term.draw(|f| draw(f, &mut app)).unwrap();
         assert!(!app.hunk_button_rects.is_empty(),
@@ -8282,7 +8296,8 @@ mod tests {
             app.apply(Action::ScrollDown);
         }
         let approaching = vt_screenshot(&mut app, 80, 24);
-        let top = usize::from(app.preview.rect.y);
+        let top = usize::from(app.preview.rect.y) + 1;
+        assert!(approaching[top - 1].starts_with(" M b.txt ─"));
         assert!(approaching[top].contains("─ Hunk 1/2 ─"));
         assert!(approaching[top + 1].contains("─ Hunk 2/2 ─"));
         app.apply(Action::ScrollDown);
