@@ -68,7 +68,7 @@ pub(crate) fn split_list_preview(content: Rect) -> PaneLayout {
     let (direction, list_constraint) = if stacked {
         (Direction::Vertical, Constraint::Length((content.height / 2).min(8)))
     } else {
-        (Direction::Horizontal, Constraint::Length(36))
+        (Direction::Horizontal, Constraint::Length(29))
     };
     let parts = Layout::default()
         .direction(direction)
@@ -1166,9 +1166,9 @@ mod tests {
             let panes = split_list_preview(Rect::new(0, 2, width, 26));
 
             assert!(!panes.stacked);
-            assert_eq!(panes.list.width, 36);
-            assert_eq!(panes.preview.x, 37);
-            assert_eq!(panes.preview.width, width - 37);
+            assert_eq!(panes.list.width, 29);
+            assert_eq!(panes.preview.x, 30);
+            assert_eq!(panes.preview.width, width - 30);
         }
     }
 
