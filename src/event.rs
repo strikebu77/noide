@@ -408,8 +408,10 @@ pub(crate) fn run(
                     app.reload_dir_bg_scoped(scoped);
                 }
             }
-            if watchers.take_git_debounced() {
-                let index_only = watchers.take_index_only();
+            let git_event = watchers.take_git_debounced();
+            let head_changed = watchers.check_git_head(app.repo_cache.as_ref().map(|(_, repo)| repo), git_event);
+            if git_event || head_changed {
+                let index_only = git_event && watchers.take_index_only() && !head_changed;
                 if index_only { app.request_index_status(); } else { app.request_git_status(); }
                 if !index_only && !app.search.query.is_empty() {
                     app.refresh_search_history();

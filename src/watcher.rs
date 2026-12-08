@@ -48,6 +48,8 @@ pub(crate) struct Watchers {
 
     last_git_refresh: Instant,
     git_refresh_interval: Duration,
+    last_head_check: Instant,
+    observed_head: Option<(PathBuf, Option<git2::Oid>)>,
 
     fetch_done_rx: mpsc::Receiver<bool>,
     fetch_done_tx: mpsc::Sender<bool>,
@@ -202,6 +204,8 @@ const WATCH_MAX_DEPTH: usize = 64;
 /// it finishes.
 const DEBOUNCE_MAX_WAIT: Duration = Duration::from_millis(1000);
 
+const HEAD_CHECK_INTERVAL: Duration = Duration::from_millis(500);
+
 /// On macOS, watch the cwd with a single **recursive** FSEvents stream instead
 /// of the per-directory manual recursion used on inotify platforms. FSEvents
 /// is natively recursive — one stream covers the whole subtree for free —
@@ -292,6 +296,8 @@ impl Watchers {
             git_debounce: Duration::from_millis(300),
             last_git_refresh: now,
             git_refresh_interval: Duration::from_secs(2),
+            last_head_check: now,
+            observed_head: None,
             fetch_done_rx,
             fetch_done_tx,
             fetch_running: false,
@@ -618,6 +624,29 @@ impl Watchers {
         }
     }
 
+    /// Resolve HEAD as a fallback for commit notifications missed by the
+    /// watcher, and when an apparent index write may be part of a commit.
+    pub fn check_git_head(&mut self, repo: Option<&git2::Repository>, git_event: bool) -> bool {
+        let Some(repo) = repo else {
+            self.observed_head = None;
+            return false;
+        };
+        let previous = self.observed_head.as_mut().filter(|(dir, _)| dir == repo.path());
+        if previous.is_some() && !git_event
+            && (self.git_dirty || self.last_head_check.elapsed() < HEAD_CHECK_INTERVAL)
+        {
+            return false;
+        }
+        self.last_head_check = Instant::now();
+        let head = repo.refname_to_id("HEAD").ok();
+        if let Some((_, previous)) = previous {
+            std::mem::replace(previous, head) != head
+        } else {
+            self.observed_head = Some((repo.path().to_owned(), head));
+            false
+        }
+    }
+
     pub fn take_git_layout_change(&mut self) -> bool {
         if !std::mem::take(&mut self.git_layout_dirty) { return false; }
         self.git_dirs = GitDirs::discover(&self.watched_dir);
@@ -911,5 +940,28 @@ fn watch_one(w: &mut notify::RecommendedWatcher, watched: &mut HashSet<PathBuf>,
         true
     } else {
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{TestDir, git};
+
+    #[test]
+    fn head_check_detects_external_commit_without_a_ref_event() {
+        let root = TestDir::git();
+        let repo = git2::Repository::open(&root).unwrap();
+        let (mut watchers, _) = Watchers::test_with_events(&root);
+        assert!(!watchers.check_git_head(Some(&repo), false));
+
+        git(&root, &["commit", "--allow-empty", "-qm", "first commit"]);
+        assert!(watchers.check_git_head(Some(&repo), true), "an index event can accompany a new HEAD");
+
+        git(&root, &["commit", "--allow-empty", "-qm", "second commit"]);
+        watchers.last_head_check = Instant::now() - HEAD_CHECK_INTERVAL;
+        assert!(watchers.check_git_head(Some(&repo), false));
+        watchers.last_head_check = Instant::now() - HEAD_CHECK_INTERVAL;
+        assert!(!watchers.check_git_head(Some(&repo), false), "already observed HEAD");
     }
 }

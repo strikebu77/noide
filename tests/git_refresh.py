@@ -3,6 +3,7 @@ import argparse
 from contextlib import contextmanager
 import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import time
@@ -29,6 +30,11 @@ def frame(term, name, pattern, action=None):
 
 def keys(term, data):
     os.write(term.fd, data)
+
+
+def working_sides(rows):
+    return (any("Staged changes" in row for row in rows),
+            any("Unstaged changes" in row for row in rows))
 
 
 def test_repository_layout(binary, root):
@@ -96,20 +102,16 @@ def test_working_sides(binary, root):
     git(root, "add", "probe.txt")
     probe.write_text("unstaged sentinel\n")
 
-    def sides(rows):
-        return (any("Staged changes" in row for row in rows),
-                any("Unstaged changes" in row for row in rows))
-
     with opened(binary, root) as term:
         frame(term, "partial staging visible in browser", r"Staged \(1\)")
         keys(term, b"G")
         term.wait("partially staged file in both log groups",
-                  lambda rows: sides(rows) == (True, True), timeout=5)
+                  lambda rows: working_sides(rows) == (True, True), timeout=5)
         frame(term, "staged content in its own diff", r"staged sentinel", lambda: keys(term, b"\x1b[H"))
         frame(term, "unstaged content in its own diff", r"unstaged sentinel", lambda: keys(term, b"\x1b[B"))
 
         def verify(rows, expected):
-            current = sides(rows)
+            current = working_sides(rows)
             assert any(current), "both working groups disappeared while probe.txt was still changed"
             return current == expected
 
@@ -119,6 +121,45 @@ def test_working_sides(binary, root):
             git(root, "add", "probe.txt")
             term.wait("only staged after add", lambda rows: verify(rows, (True, False)), timeout=5)
         print("partially staged file and repeated add/reset transitions passed", flush=True)
+
+
+def test_external_commit(binary, root):
+    git(root, "init", "-qb", "main")
+    probe = root / "probe.txt"
+    pending = root / "pending.txt"
+    for path in (probe, pending):
+        path.write_text("base\n")
+    git(root, "add", ".")
+    git(root, "commit", "-qm", "external commit baseline")
+    for path in (probe, pending):
+        path.write_text("staged edit\n")
+    git(root, "add", ".")
+    probe.write_text("unstaged edit\n")
+
+    with opened(binary, root) as term:
+        probe_changed = re.compile(r"^.{0,2}M\s+-\s+probe\.txt")
+        term.wait("probe marked changed in both browser sections before commit",
+                  lambda rows: row_matches(r"Staged \(2\)")(rows) and
+                  sum(bool(probe_changed.match(row)) for row in rows) == 2, timeout=5)
+        keys(term, b"G")
+        term.wait("probe in both working groups", lambda rows: working_sides(rows) == (True, True), timeout=5)
+        start = time.perf_counter()
+        git(root, "commit", "-qm", "commit probe only", "--only", "probe.txt")
+        received = term.wait("commit clears only the committed changes",
+                             lambda rows: working_sides(rows) == (True, False)
+                             and row_matches("commit probe only")(rows), timeout=5)
+        print(f"partial commit refreshes the log: {1000 * (received - start):.1f} ms", flush=True)
+
+        keys(term, b"G")
+        term.wait("browser clears the committed file badge and retains the other staged file",
+                  lambda rows: row_matches(r"Staged \(1\)")(rows) and
+                  row_matches(r"^.{0,3} +- probe\.txt")(rows) and
+                  not any(probe_changed.match(row) for row in rows), timeout=5)
+        start = time.perf_counter()
+        git(root, "commit", "-qm", "commit remaining staged file")
+        received = term.wait("browser staged section closes when the last change is committed",
+                             lambda rows: not row_matches(r"Staged \(")(rows), timeout=5)
+        print(f"last commit clears the browser staged section: {1000 * (received - start):.1f} ms", flush=True)
 
 
 def test_merge_conflict(binary, root):
@@ -161,7 +202,8 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="noide-git-refresh-") as directory:
         directory = Path(directory).resolve()
         for name, test in [("plain", test_repository_layout), ("main", test_worktrees),
-                           ("sides", test_working_sides), ("merge", test_merge_conflict)]:
+                           ("sides", test_working_sides), ("commit", test_external_commit),
+                           ("merge", test_merge_conflict)]:
             root = directory / name
             root.mkdir()
             test(binary, root)

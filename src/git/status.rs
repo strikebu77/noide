@@ -284,18 +284,18 @@ pub fn scan_status_with_repo(
     let mut result = GitStatusResult::empty(cwd);
     result.git = git;
     let before = paths::IndexRevision::read(repo);
-    if include_working {
-        result.working = Some((
-            load_working_files(repo, WorkingSide::Staged),
-            load_working_files(repo, WorkingSide::Unstaged),
-        ));
-    }
+    let load_working = || (
+        load_working_files(repo, WorkingSide::Staged),
+        load_working_files(repo, WorkingSide::Unstaged),
+    );
     // The browser's Git maps use UTF-8 keys. Never scope them to a lossy
     // alias, or fall back to the entire repository for a different worktree.
     let Some(relative) = result.cwd.strip_prefix(&repo_root).ok().and_then(git_path) else {
+        result.working = include_working.then(load_working);
         return result;
     };
     let rel_prefix = relative.as_ref();
+    let mut can_seed_log = rel_prefix.is_empty();
     result.rel_prefix = rel_prefix.to_owned();
 
     // An ignore rule can match a directory that already has tracked files.
@@ -323,7 +323,10 @@ pub fn scan_status_with_repo(
 
     let statuses = match repo.statuses(Some(&mut opts)) {
         Ok(s) => s,
-        Err(_) => return result,
+        Err(_) => {
+            result.working = include_working.then(load_working);
+            return result;
+        }
     };
 
     let mut status_map: HashMap<String, GitFileStatus> = HashMap::new();
@@ -333,7 +336,6 @@ pub fn scan_status_with_repo(
     // Let the log's full diff walks enumerate both sides in those cases.
     let ordinary = git2::Status::INDEX_NEW | git2::Status::INDEX_MODIFIED | git2::Status::INDEX_DELETED
         | git2::Status::WT_NEW | git2::Status::WT_MODIFIED | git2::Status::WT_DELETED | git2::Status::IGNORED;
-    let mut can_seed_log = !include_working && rel_prefix.is_empty();
     for entry in statuses.iter() {
         let path = match entry.path() {
             Ok(p) => p.to_owned(),
@@ -365,6 +367,13 @@ pub fn scan_status_with_repo(
         status_map.insert(status_path, gs);
     }
     drop(statuses);
+
+    // At the worktree root, ordinary status entries already enumerate both
+    // working groups. Do separate diff walks only if that list is incomplete.
+    can_seed_log &= untracked_dirs.is_empty();
+    if include_working && !can_seed_log {
+        result.working = Some(load_working());
+    }
 
     // Bucket every status path into each of its cwd-relative ancestor dirs.
     let mut dir_counts: HashMap<String, HashMap<GitFileStatus, usize>> = HashMap::new();
@@ -444,7 +453,7 @@ pub fn scan_status_with_repo(
         }
     }
 
-    if can_seed_log && untracked_dirs.is_empty() {
+    if can_seed_log {
         let mut staged: Vec<_> = staged_files.iter().map(|(path, status, counts)| {
             CommitFile::new(path.clone(), *status, *counts)
         }).collect();
