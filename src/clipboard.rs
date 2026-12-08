@@ -3,7 +3,12 @@ use ratatui::{
     layout::{Position, Rect},
     style::Modifier,
 };
-use std::ops::Range;
+use std::{
+    env,
+    io::{self, Write},
+    ops::Range,
+    process::{Command, Stdio},
+};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct Selection {
@@ -145,9 +150,56 @@ impl SelectableText {
     }
 }
 
+pub(crate) fn write_clipboard(text: &[u8]) -> io::Result<()> {
+    let tmux = env::var_os("TMUX").is_some_and(|value| !value.is_empty());
+    if tmux && write_tmux_clipboard(text)? {
+        return Ok(());
+    }
+    let mut out = io::stdout().lock();
+    out.write_all(&osc52_sequence(text, tmux))?;
+    out.flush()
+}
+
+/// Store the bytes in tmux and ask it to forward OSC 52 to the attached client.
+/// Return false if the tmux executable or its clipboard flag is unavailable.
+fn write_tmux_clipboard(text: &[u8]) -> io::Result<bool> {
+    let mut child = match Command::new("tmux")
+        .args(["load-buffer", "-w", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+
+    let written = child.stdin.take().expect("piped tmux stdin").write_all(text);
+    let output = child.wait_with_output()?;
+    if output.status.success() {
+        written?;
+        return Ok(true);
+    }
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    // tmux before 3.2 prints the load-buffer usage for the unknown -w flag.
+    if stderr.lines().any(|line| line.starts_with("usage: load-buffer ")) {
+        return Ok(false);
+    }
+    let detail = stderr.trim();
+    if detail.is_empty() {
+        return Err(io::Error::other(format!(
+            "tmux load-buffer exited with {}",
+            output.status
+        )));
+    }
+    Err(io::Error::other(format!("tmux load-buffer: {detail}")))
+}
+
 /// OSC 52 accepts standard padded Base64. In tmux passthrough, double
 /// the OSC introducer's ESC and enclose the sequence in DCS.
-pub(crate) fn osc52_sequence(text: &[u8], tmux: bool) -> Vec<u8> {
+fn osc52_sequence(text: &[u8], tmux: bool) -> Vec<u8> {
     let mut sequence = if tmux {
         String::from("\x1bPtmux;\x1b\x1b]52;c;")
     } else {

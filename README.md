@@ -49,6 +49,8 @@ You can also click folders to expand them, scroll either pane with the mouse whe
 
 Click a line number to copy `path:line` from a file preview or the worktree side of an unstaged diff. In a commit diff, either numbered side copies `SHA:path:line` for that version. Paths use the same base as `y`.
 
+Inside tmux 3.2 or later, copy actions also save a tmux paste buffer when `tmux` is available on `PATH`. The system clipboard works when tmux detects OSC 52 support in the outer terminal.
+
 ## Quit to the current directory
 
 To make `t` quit and change your shell to the directory you browsed to, add the matching line to your shell configuration. Start a new shell and launch the browser with `noide`.

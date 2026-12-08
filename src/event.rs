@@ -131,9 +131,7 @@ fn copy_to_clipboard(app: &mut App, buffer: &Buffer, request: CopyRequest) -> bo
         }
     };
     let Some(bytes) = bytes else { return false };
-    let sequence = crate::clipboard::osc52_sequence(&bytes, env::var_os("TMUX").is_some());
-    let mut out = io::stdout().lock();
-    if let Err(error) = out.write_all(&sequence).and_then(|()| out.flush()) {
+    if let Err(error) = crate::clipboard::write_clipboard(&bytes) {
         app.dialog.error = Some(format!("Could not copy {target}: {error}"));
         return true;
     }
